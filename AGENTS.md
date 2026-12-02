@@ -171,6 +171,11 @@ When a structural change here affects protocol docs, update them in the same pas
   grammers source. The committed Cargo.lock retains rc0. After an unrestricted
   cargo update, restore it with:
   cargo update -p glass_pumpkin --precise 2.0.0-rc0
+- Keep all four grammers crates (grammers-client, grammers-session,
+  grammers-tl-types, grammers-mtsender) on the same 0.x line (currently 0.10).
+  Bumping any one to 0.12 pulls grammers-crypto 0.12, which requires
+  glass_pumpkin 2.0.0, and the rc0 pin then cannot resolve. This broke Rust CI
+  twice: first via grammers-mtsender (PR #78), then via grammers-client.
 - rust-toolchain.toml selects stable Rust (1.99.0 during verification), since the
   former local native-pgo 1.95 compiler cannot build the updated dependency graph.
 - CI uses Cargo --locked and uv --frozen. The old ignore rules for both lockfiles
