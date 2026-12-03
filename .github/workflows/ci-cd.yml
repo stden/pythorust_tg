@@ -37,7 +37,7 @@ jobs:
 
       - name: Filter changed files
         id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           filters: |
             workflows:
@@ -79,7 +79,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -190,7 +190,7 @@ jobs:
         uses: rui314/setup-mold@v1
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.12
         with:
           tool: cargo-nextest
 
@@ -239,7 +239,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.12
         with:
           tool: cargo-llvm-cov
 
@@ -297,7 +297,7 @@ jobs:
           tar -czf artifacts/telegram-reader-linux-x86_64.tar.gz -C artifacts/rust .
 
       - name: Upload Rust artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rust-binaries
           path: artifacts/telegram-reader-linux-x86_64.tar.gz
@@ -317,7 +317,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -336,7 +336,7 @@ jobs:
           uv build
 
       - name: Upload Python distributions
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-dist
           path: dist/*
@@ -351,19 +351,19 @@ jobs:
       contents: write
     steps:
       - name: Download Rust artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: rust-binaries
           path: artifacts
 
       - name: Download Python artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: python-dist
           path: artifacts/python-dist
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/telegram-reader-linux-x86_64.tar.gz

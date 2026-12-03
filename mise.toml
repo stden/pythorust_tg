@@ -2,7 +2,7 @@
 python = "3.11"
 node = "26"
 rust = "1.100.0"
-uv = "0.13.9"
+uv = "0.13.12"
 
 [tasks.check]
 run = "git diff --check"
