@@ -113,10 +113,44 @@ struct LimitsConfig {
 #[allow(dead_code)]
 struct ChatConfig {
     #[serde(rename = "type")]
-    chat_type: String,
+    chat_type: ChatKind,
     id: Option<i64>,
     username: Option<String>,
     title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(from = "String")]
+enum ChatKind {
+    Channel,
+    Group,
+    User,
+    Username,
+    Unknown,
+}
+
+impl From<String> for ChatKind {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "channel" => Self::Channel,
+            "group" => Self::Group,
+            "user" => Self::User,
+            "username" => Self::Username,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl ChatConfig {
+    fn into_entity(self) -> Option<ChatEntity> {
+        match self.chat_type {
+            ChatKind::Channel => self.id.map(ChatEntity::Channel),
+            ChatKind::Group => self.id.map(ChatEntity::Chat),
+            ChatKind::User => self.id.map(ChatEntity::UserId),
+            ChatKind::Username => self.username.map(ChatEntity::Username),
+            ChatKind::Unknown => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -283,38 +317,9 @@ impl Config {
         let mut chats = HashMap::new();
         if let Some(yaml_chats) = yaml.chats {
             for (name, chat_config) in yaml_chats {
-                let entity = match chat_config.chat_type.as_str() {
-                    "channel" => {
-                        if let Some(id) = chat_config.id {
-                            ChatEntity::Channel(id)
-                        } else {
-                            continue;
-                        }
-                    }
-                    "group" => {
-                        if let Some(id) = chat_config.id {
-                            ChatEntity::Chat(id)
-                        } else {
-                            continue;
-                        }
-                    }
-                    "user" => {
-                        if let Some(id) = chat_config.id {
-                            ChatEntity::UserId(id)
-                        } else {
-                            continue;
-                        }
-                    }
-                    "username" => {
-                        if let Some(username) = chat_config.username {
-                            ChatEntity::Username(username)
-                        } else {
-                            continue;
-                        }
-                    }
-                    _ => continue,
-                };
-                chats.insert(name, entity);
+                if let Some(entity) = chat_config.into_entity() {
+                    chats.insert(name, entity);
+                }
             }
         }
 
