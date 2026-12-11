@@ -15,10 +15,10 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 # Telegram MTProto client
-grammers-client = "0.10.0"
-grammers-session = "0.10.0"
-grammers-tl-types = "0.10.0"
-grammers-mtsender = "0.10.0"
+grammers-client = "0.12.0"
+grammers-session = "0.12.0"
+grammers-tl-types = "0.12.0"
+grammers-mtsender = "0.12.0"
 
 # Async runtime
 tokio = { version = "1.54.1", features = ["full", "signal"] }
@@ -27,8 +27,8 @@ tokio = { version = "1.54.1", features = ["full", "signal"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 
 # Error handling
@@ -40,19 +40,19 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # Date/time
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 
 # Metrics & monitoring
 prometheus = { version = "0.14.0", features = ["process"] }
 http-body-util = "0.1.5"
-hyper-util = { version = "0.1.21", features = ["server", "tokio"] }
+hyper-util = { version = "0.1.22", features = ["server", "tokio"] }
 bytes = "1.12.2"
 
 # File locking (cross-platform)
 fs2 = "0.4.3"
 
 # Directory traversal
-walkdir = "2.5.1"
+walkdir = "3.1.0"
 
 # HTTP client for OpenAI
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream", "form"] }
@@ -70,13 +70,13 @@ regex = "1.13.2"
 base64 = "0.23.1"
 
 # HTTP server (for metrics endpoint)
-hyper = { version = "1.13.0", features = ["server", "http1"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
 
 # Vector database (Qdrant)
 qdrant-client = { version = "1.20.0", default-features = false, features = ["download_snapshots", "serde"] }
 
 # Graph database (Neo4j)
-neo4rs = "0.8.0"
+neo4rs = "0.8.1"
 
 # UUID generation
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
@@ -99,10 +99,10 @@ mysql_async = { version = "0.37.1", features = ["chrono"] }
 # Telegram bot framework (polling mode)
 teloxide = { version = "0.17.0", default-features = true }
 # Random prompt selection
-rand = "0.10.4"
+rand = "0.10.5"
 
 # Kubernetes client
-kube = { version = "5.2.0", features = ["client", "config", "runtime", "derive"] }
+kube = { version = "5.3.0", features = ["client", "config", "runtime", "derive"] }
 k8s-openapi = { version = "0.29.0", features = ["v1_33"] }
 
 # Python bindings (PyO3)
