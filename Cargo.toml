@@ -21,7 +21,7 @@ grammers-tl-types = "0.12.0"
 grammers-mtsender = "0.12.0"
 
 # Async runtime
-tokio = { version = "1.54.1", features = ["full", "signal"] }
+tokio = { version = "1.54.2", features = ["full", "signal"] }
 
 # CLI argument parsing
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -52,7 +52,7 @@ bytes = "1.12.2"
 fs2 = "0.4.3"
 
 # Directory traversal
-walkdir = "3.1.0"
+walkdir = "3.1.1"
 
 # HTTP client for OpenAI
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream", "form"] }

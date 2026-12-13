@@ -121,7 +121,7 @@ jobs:
       - name: Install Rust formatter
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: rustfmt
 
       - name: Check formatting
@@ -146,7 +146,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: clippy
 
       - name: Setup mold linker
@@ -184,13 +184,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       - name: Setup mold linker
         uses: rui314/setup-mold@v1
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2.90.13
+        uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
 
@@ -226,7 +226,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: llvm-tools-preview
 
       - name: Setup mold linker
@@ -239,7 +239,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.13
+        uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-llvm-cov
 
@@ -278,7 +278,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
