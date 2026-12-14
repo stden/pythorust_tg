@@ -63,7 +63,7 @@ uv run pytest tests/ -v
 
 ### Session management
 
-`src/session.rs` provides file-based exclusive locking (`SessionLock`) via `fs2` to prevent parallel Telegram connections. `get_client()` creates a `grammers_client::Client` using `SqliteSession` storage. The session file is `telegram_session.session`; lock file is `telegram_reader.lock`. **Only one process can use the Telegram session at a time.**
+`src/session.rs` provides file-based exclusive locking (`SessionLock`) via `fs2` to prevent parallel Telegram connections. `get_client()` creates a `grammers_client::Client` using `SqliteSession` storage. The session file is `telegram_session.session`; lock file is `telegram_session.lock` (`TELEGRAM_LOCK_FILE`, resolved in the session file's directory). **Only one process can use the Telegram session at a time.**
 
 ### Library modules (`src/lib.rs`)
 

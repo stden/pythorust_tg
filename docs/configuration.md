@@ -65,7 +65,7 @@ MAX_BACKUPS=50
 TELEGRAM_API_ID=your_api_id
 TELEGRAM_API_HASH=your_api_hash
 TASK_ASSISTANT_BOT_TOKEN=123:bot-token
-ALLOWED_USERS=comma_separated_user_ids
+ALLOWED_USERS=comma_separated_user_ids   # required: at least one Telegram user id
 
 OPENAI_API_KEY=sk-...
 OPENAI_MODEL=gpt-4o-mini
@@ -88,6 +88,10 @@ MYSQL_PASSWORD=...
 - Required: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE`
 - Recommended: `USER_ID` (your Telegram user id; used by some commands/filters)
 - The Rust CLI uses a fixed session filename: `telegram_session.session`.
+- The session file is created and kept owner-only (mode `0600`) on Unix.
+- `TELEGRAM_LOCK_FILE` names the lock file (default `telegram_session.lock`). A relative
+  name is resolved in the directory of the session file, not the working directory.
+  A second process gets `SessionLocked` at once instead of waiting.
 - `TELEGRAM_SESSION_NAME` / `TELEGRAM_SESSION_FILE` name the Telegram session;
   leave as `telegram_session` unless you need a different one (also used by the
   remaining Python tools, e.g. `mcp_telegram_server.py`).
@@ -107,13 +111,14 @@ Rust CLI (`telegram_reader n8n-monitor` / `telegram_reader n8n-backup ...`):
 - Monitor tuning (optional; Rust has defaults): `CHECK_INTERVAL`, `MAX_RETRIES`, `TIMEOUT`
 - Backup tuning (optional; Rust has defaults): `BACKUP_DIR`, `RETENTION_DAYS`, `MAX_BACKUPS`
 - Optional alerts: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
+- `N8N_INSECURE_TLS=1` (or `true`) turns off certificate verification for an N8N host with a self-signed certificate. Verification is on by default; any other value keeps it on.
 
 See [operations.md](operations.md) for runbooks and the `scripts/ops/` templates.
 
 ### Task Assistant / DevOps bots (Rust)
 - `TASK_ASSISTANT_BOT_TOKEN` (Task Assistant bot)
-- `DEVOPS_BOT_TOKEN` or `TELEGRAM_BOT_TOKEN` (DevOps AI bot token fallback)
-- `ALLOWED_USERS` / `DEVOPS_ALLOWED_USERS` (optional allowlist; comma-separated ids)
+- `DEVOPS_BOT_TOKEN` (DevOps AI bot; falls back to `TASK_ASSISTANT_BOT_TOKEN`, then `TELEGRAM_BOT_TOKEN`)
+- `ALLOWED_USERS` (Task Assistant) and `DEVOPS_ALLOWED_USERS` (DevOps AI) are required allowlists of comma-separated ids. A bot refuses to start with no id, or with an entry that is not a positive integer. The DevOps bot merges them with `bot.allowed_users` in `devops_bot.yml`.
 - `OPENAI_API_KEY`, `OPENAI_MODEL` (for AI answers)
 
 ### MySQL-backed bots / analytics

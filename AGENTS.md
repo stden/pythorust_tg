@@ -150,6 +150,14 @@ sound DRY layout — no change planned.
   bins). Fresh docs-pass verification: `cargo check --workspace --all-features`
   and `uv run pytest -q` pass. Remaining gate: `clippy -D warnings` and
   `cargo test`.
+- [x] **Reliability hardening** (local branch `reliability/hardening-2026-12-14`, not pushed):
+  the Telegram session lock belongs to the client and is keyed to the session directory;
+  both operator bots fail closed on access; bot commands run with deadlines, output limits
+  and process-group kill; Telegram and log text is cut on character boundaries; N8N TLS
+  verification is on by default (`N8N_INSECURE_TLS` opts out). Verified on the final tree:
+  `cargo fmt --check`, clippy `-D warnings`, nextest 1347 passed / 5 skipped, lib coverage
+  gate (94.09% lines). Python checks were not run (no `.venv`). Dispositions for all 192
+  audit findings: `docs/reliability-hardening-checklist.md`.
 
 ---
 

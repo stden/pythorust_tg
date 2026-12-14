@@ -142,7 +142,7 @@ sequenceDiagram
     actor U as Operator
     participant P1 as Process A
     participant L as SessionLock (fs2)
-    participant FS as telegram_reader.lock
+    participant FS as telegram_session.lock
     participant C as Client (grammers)
     participant S as telegram_session.session
     participant TG as Telegram (MTProto)
@@ -165,10 +165,9 @@ sequenceDiagram
     par Contending process
         P2->>L: acquire()
         L->>FS: flock (exclusive)
-        FS-->>P2: BLOCKED (lock busy)
+        FS-->>P2: busy ⇒ SessionLocked (returns at once)
     end
-    P1-->>L: drop ⇒ release
-    FS-->>P2: now granted
+    P1-->>L: drop ⇒ release (file kept, lock freed)
 ```
 
 ---
