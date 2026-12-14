@@ -43,7 +43,7 @@ Meta
 ├── codev/                SPIDER-SOLO protocol, specs, plans, reviews
 ├── features/             behave BDD suites
 ├── tests/                Rust integration + Python pytest + Playwright (mixed)
-├── benches/              Rust criterion (serialization, text_processing) + a stray .py
+├── benches/              Rust criterion (config, export, lightrag, moderation, serialization, text_processing) + a stray .py
 ├── migrations/           SQL migrations: viral questions + bot tables
 └── .github/, .githooks/, scripts/
 ```
@@ -68,9 +68,9 @@ sound DRY layout — no change planned.
 | F7 | Data | `bot_users` is INSERT-ed by `sales_bot`/`community_game_bot`/`credit_expert_bot` but **never created** (no `CREATE TABLE bot_users` anywhere); other bot DDL lives only inside `ensure_tables()` in Rust + duplicated in `ab_testing.py` | high (latent bug) |
 | F8 | Tests | `tests/` mixes Rust, Python, and Playwright artifacts flatly; behave suites live in top-level `features/` | low-med |
 | F9 | Build | ✅ **RESOLVED** — was: no committed `Cargo.lock` + a fully-yanked `core2` (via `grammers-crypto`→`glass_pumpkin`) made clean builds non-reproducible and failing. Fixed by vendoring `core2 0.4.0` + `[patch.crates-io]` + committing `Cargo.lock`; current verification and remaining full-gate follow-up are in §6. | resolved |
+| F10 | Cargo | ✅ **RESOLVED** — was: `benches/serialization.rs` had no `[[bench]]` entry. Auto-discovered benches get the libtest harness, so `criterion_main!` never ran and `cargo bench` measured 0 serialization benchmarks. Every `benches/*.rs` now has a `[[bench]]` entry with `harness = false`; `cargo test --benches` runs each benchmark once. | resolved |
 
 ### False positives caught during verification (no action)
-- "serialization bench not registered" — it **is** auto-discovered (`autobins=false` doesn't disable bench discovery). Adding `[[bench]]` would duplicate it.
 - "Rust imports `ab_testing.py`" — impossible; Rust cannot import Python. `ab_testing.py` only *consumes* the PyO3 binding.
 
 ---
@@ -166,16 +166,17 @@ When a structural change here affects protocol docs, update them in the same pas
   yanked core2 crate. The original workaround vendored core2 0.4.0.
 - grammers 0.10 no longer uses core2. The unused vendor directory and Cargo
   patch have been removed; Cargo.lock and uv.lock are now tracked.
-- grammers-crypto 0.10.0 requires glass_pumpkin 2.0.0-rc0. Cargo otherwise selects
-  rc1, which changes BigUint and safe_prime::check incompatibly with the published
-  grammers source. The committed Cargo.lock retains rc0. After an unrestricted
-  cargo update, restore it with:
-  cargo update -p glass_pumpkin --precise 2.0.0-rc0
+- grammers 0.12 (2026-12-14) depends on the stable glass_pumpkin 2.0.0, so the
+  former `cargo update -p glass_pumpkin --precise 2.0.0-rc0` pin is gone and a
+  plain `cargo update` is safe again.
 - Keep all four grammers crates (grammers-client, grammers-session,
-  grammers-tl-types, grammers-mtsender) on the same 0.x line (currently 0.10).
-  Bumping any one to 0.12 pulls grammers-crypto 0.12, which requires
-  glass_pumpkin 2.0.0, and the rc0 pin then cannot resolve. This broke Rust CI
-  twice: first via grammers-mtsender (PR #78), then via grammers-client.
+  grammers-tl-types, grammers-mtsender) on the same 0.x line (currently 0.12);
+  their session, sender and TL types only fit together within one line.
+- grammers 0.12 API notes: `Message::date()` returns `jiff::Timestamp` (convert
+  with `chat::message_date`), `Peer`/`tl::enums::Chat`/`tl::enums::Dialog` gained
+  `Community` variants (communities are skipped wherever a command filters
+  chats), `UpdatesConfiguration` moved to grammers-mtsender, and the updates
+  channel is bounded (100 by default; overflow is dropped with a warning).
 - rust-toolchain.toml selects stable Rust (1.99.0 during verification), since the
   former local native-pgo 1.95 compiler cannot build the updated dependency graph.
 - CI uses Cargo --locked and uv --frozen. The old ignore rules for both lockfiles

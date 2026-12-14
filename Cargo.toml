@@ -15,10 +15,10 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 # Telegram MTProto client
-grammers-client = "0.10.0"
-grammers-session = "0.10.0"
-grammers-tl-types = "0.10.0"
-grammers-mtsender = "0.10.0"
+grammers-client = "0.12.0"
+grammers-session = "0.12.0"
+grammers-tl-types = "0.12.0"
+grammers-mtsender = "0.12.0"
 
 # Async runtime
 tokio = { version = "1.54.2", features = ["full", "signal"] }
@@ -166,8 +166,30 @@ lto = false               # Faster compilation for benchmarks
 incremental = true
 
 # =============================================================================
-# Benchmarks (criterion; benches/*.rs are auto-discovered, harness=false here)
+# Benchmarks (criterion). Auto-discovered benches get the default libtest
+# harness and silently run 0 criterion benchmarks, so every benches/*.rs file
+# needs its own entry with `harness = false`.
 # =============================================================================
+[[bench]]
+name = "config"
+harness = false
+
+[[bench]]
+name = "export"
+harness = false
+
+[[bench]]
+name = "lightrag"
+harness = false
+
+[[bench]]
+name = "moderation"
+harness = false
+
+[[bench]]
+name = "serialization"
+harness = false
+
 [[bench]]
 name = "text_processing"
 harness = false

@@ -42,6 +42,9 @@ pub use mysql_async;
 pub mod commands;
 
 #[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -90,27 +93,26 @@ mod tests {
         let _ = SessionLock::acquire; // Method exists
     }
 
+    // The compiler checks each re-export: the test does not compile if a name
+    // does not resolve to the expected type.
     #[test]
     fn test_integration_clients_re_exported() {
-        // Verify integration clients are re-exported
-        fn _uses_openai(_: OpenAIClient) {}
-        fn _uses_gemini(_: GeminiClient) {}
-        fn _uses_ollama(_: OllamaClient) {}
-        fn _uses_claude(_: ClaudeClient) {}
-        fn _uses_yandex(_: YandexTTSClient) {}
+        let _: Option<OpenAIClient> = None;
+        let _: Option<GeminiClient> = None;
+        let _: Option<OllamaClient> = None;
+        let _: Option<ClaudeClient> = None;
+        let _: Option<YandexTTSClient> = None;
     }
 
     #[test]
     fn test_grammers_client_re_export() {
-        // Verify grammers_client is re-exported for binaries
-        use grammers_client::Client;
-        fn _uses_client(_: &Client) {}
+        // Binaries reach grammers through the crate root.
+        let _: Option<crate::grammers_client::Client> = None;
     }
 
     #[test]
     fn test_mysql_async_re_export() {
-        // Verify mysql_async is re-exported for binaries
-        use mysql_async::Pool;
-        fn _uses_pool(_: &Pool) {}
+        // Binaries reach mysql_async through the crate root.
+        let _: Option<crate::mysql_async::Pool> = None;
     }
 }

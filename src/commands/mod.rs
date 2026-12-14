@@ -25,6 +25,7 @@ pub mod list_chats;
 pub mod moderate;
 pub mod monitor;
 pub mod n8n;
+mod peer_info;
 pub mod react;
 pub mod read;
 pub mod search;

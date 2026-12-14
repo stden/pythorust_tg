@@ -153,7 +153,7 @@ impl IdeaCollector {
         let mut message_count = 0;
 
         while let Some(message) = messages.next().await? {
-            if message.date() < offset_date {
+            if telegram_reader::chat::message_date(&message) < offset_date {
                 break;
             }
 
@@ -174,7 +174,7 @@ impl IdeaCollector {
                         .or_default()
                         .push(Entry {
                             text: text.to_string(),
-                            date: message.date(),
+                            date: telegram_reader::chat::message_date(&message),
                             sender,
                         });
                     break;
@@ -190,7 +190,7 @@ impl IdeaCollector {
                         .or_default()
                         .push(Entry {
                             text: text.to_string(),
-                            date: message.date(),
+                            date: telegram_reader::chat::message_date(&message),
                             sender,
                         });
                     break;

@@ -6,6 +6,7 @@ use mysql_async::{prelude::*, Pool};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::integrations::openai::ChatMessage;
 use crate::integrations::OpenAIClient;
 use crate::{Error, Result};
 
@@ -65,12 +66,16 @@ pub struct DialogEvaluator {
 impl DialogEvaluator {
     /// Create new dialog evaluator.
     pub fn new(pool: Pool) -> Result<Self> {
-        let ai_client = OpenAIClient::from_env()?;
-        Ok(Self {
+        Ok(Self::with_client(pool, OpenAIClient::from_env()?))
+    }
+
+    /// Create evaluator around an existing OpenAI client, using the default model.
+    fn with_client(pool: Pool, ai_client: OpenAIClient) -> Self {
+        Self {
             pool,
             ai_client,
             model: "gpt-4o".to_string(),
-        })
+        }
     }
 
     /// Create evaluator with custom model.
@@ -100,13 +105,17 @@ impl DialogEvaluator {
             )
             .await?;
 
-        Ok(rows
-            .into_iter()
+        Ok(Self::dialog_messages(rows))
+    }
+
+    /// Convert `(direction, message_text)` rows into dialog messages.
+    fn dialog_messages(rows: Vec<(String, String)>) -> Vec<DialogMessage> {
+        rows.into_iter()
             .map(|(direction, message_text)| DialogMessage {
                 direction: MessageDirection::from(direction.as_str()),
                 message_text,
             })
-            .collect())
+            .collect()
     }
 
     /// Build transcript from messages.
@@ -124,6 +133,23 @@ impl DialogEvaluator {
             .join("\n")
     }
 
+    /// Chat messages asking the model to grade the dialog transcript.
+    fn evaluation_request(messages: &[DialogMessage]) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: Some(EVALUATION_PROMPT.to_string()),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: Some(format!(
+                    "Вот диалог для анализа:\n\n{}",
+                    Self::build_transcript(messages)
+                )),
+            },
+        ]
+    }
+
     /// Evaluate a single session.
     pub async fn evaluate_session(
         &self,
@@ -138,28 +164,15 @@ impl DialogEvaluator {
             )));
         }
 
-        let transcript = Self::build_transcript(messages);
-
         info!(
             session_id = session_id,
             message_count = messages.len(),
             "Evaluating session"
         );
 
-        let ai_messages = vec![
-            crate::integrations::openai::ChatMessage {
-                role: "system".to_string(),
-                content: Some(EVALUATION_PROMPT.to_string()),
-            },
-            crate::integrations::openai::ChatMessage {
-                role: "user".to_string(),
-                content: Some(format!("Вот диалог для анализа:\n\n{}", transcript)),
-            },
-        ];
-
         let evaluation = self
             .ai_client
-            .chat_completion(ai_messages, &self.model, 0.3, 2000)
+            .chat_completion(Self::evaluation_request(messages), &self.model, 0.3, 2000)
             .await?;
 
         Ok(EvaluationResult {
@@ -397,5 +410,86 @@ mod tests {
 
         let transcript = DialogEvaluator::build_transcript(&messages);
         assert!(transcript.contains("Line 1\nLine 2"));
+    }
+
+    fn evaluator() -> DialogEvaluator {
+        DialogEvaluator::with_client(
+            crate::test_support::unreachable_mysql_pool(),
+            OpenAIClient::new("test-key").expect("client"),
+        )
+    }
+
+    #[test]
+    fn test_with_client_uses_default_model_until_overridden() {
+        let evaluator = evaluator();
+        assert_eq!(evaluator.model, "gpt-4o");
+
+        let evaluator = evaluator.with_model("gpt-4o-mini");
+        assert_eq!(evaluator.model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn test_dialog_messages_maps_direction_and_keeps_order() {
+        let rows = vec![
+            ("outgoing".to_string(), "Здравствуйте!".to_string()),
+            ("incoming".to_string(), "Помогите с долгом".to_string()),
+        ];
+
+        let messages = DialogEvaluator::dialog_messages(rows);
+
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(messages[0].direction, MessageDirection::Outgoing));
+        assert_eq!(messages[0].message_text, "Здравствуйте!");
+        assert!(matches!(messages[1].direction, MessageDirection::Incoming));
+        assert_eq!(messages[1].message_text, "Помогите с долгом");
+    }
+
+    #[test]
+    fn test_evaluation_request_sends_prompt_then_transcript() {
+        let messages = vec![
+            DialogMessage {
+                direction: MessageDirection::Outgoing,
+                message_text: "Чем помочь?".to_string(),
+            },
+            DialogMessage {
+                direction: MessageDirection::Incoming,
+                message_text: "Нужна консультация".to_string(),
+            },
+        ];
+
+        let request = DialogEvaluator::evaluation_request(&messages);
+
+        assert_eq!(request.len(), 2);
+        assert_eq!(request[0].role, "system");
+        assert_eq!(request[0].content.as_deref(), Some(EVALUATION_PROMPT));
+        assert_eq!(request[1].role, "user");
+        assert_eq!(
+            request[1].content.as_deref(),
+            Some("Вот диалог для анализа:\n\nБот: Чем помочь?\nКлиент: Нужна консультация")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_evaluate_session_without_messages_is_rejected() {
+        let result = evaluator().evaluate_session(17, &[]).await;
+
+        assert!(matches!(
+            result,
+            Err(Error::InvalidArgument(msg)) if msg == "Session 17 has no messages"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_get_conversation_history_unreachable_db_returns_mysql_error() {
+        let result = evaluator().get_conversation_history(42, 50).await;
+
+        assert!(matches!(result, Err(Error::MySqlError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_evaluate_recent_sessions_unreachable_db_returns_mysql_error() {
+        let result = evaluator().evaluate_recent_sessions(5).await;
+
+        assert!(matches!(result, Err(Error::MySqlError(_))));
     }
 }

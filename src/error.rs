@@ -221,10 +221,9 @@ mod tests {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "test");
         let err: Error = io_err.into();
 
-        // IoError should have a source
-        if let Error::IoError(ref inner) = err {
-            assert!(inner.source().is_none() || inner.source().is_some());
-        }
+        // `#[from]` exposes the wrapped io::Error as the source
+        let source = err.source().expect("IoError has a source");
+        assert_eq!(source.to_string(), "test");
     }
 
     #[test]
@@ -314,5 +313,25 @@ mod tests {
         let err: Error = json_err.into();
 
         assert!(matches!(err, Error::SerializationError(_)));
+    }
+
+    #[test]
+    fn test_error_from_telegram_invocation_error() {
+        let err: Error = grammers_client::InvocationError::Dropped("test").into();
+
+        assert!(matches!(
+            &err,
+            Error::TelegramError(msg) if msg == "request error: dropped: test"
+        ));
+    }
+
+    #[test]
+    fn test_error_from_mysql_error() {
+        let mysql_err = mysql_async::Error::Driver(mysql_async::DriverError::PoolDisconnected);
+        let expected = mysql_err.to_string();
+
+        let err: Error = mysql_err.into();
+
+        assert!(matches!(&err, Error::MySqlError(msg) if *msg == expected));
     }
 }

@@ -12,6 +12,7 @@ use tokio::time::sleep;
 use tracing::warn;
 
 use crate::chat::find_chat;
+use crate::chat::sender_raw_id;
 use crate::error::{Error, Result};
 use crate::session::{get_client, SessionLock};
 
@@ -43,6 +44,10 @@ fn peer_to_input(peer: &Peer) -> tl::enums::InputPeer {
         Peer::Channel(channel) => tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
             channel_id: channel.raw.id,
             access_hash: channel.raw.access_hash.unwrap_or(0),
+        }),
+        Peer::Community(community) => tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+            channel_id: community.raw.id,
+            access_hash: community.raw.access_hash.unwrap_or(0),
         }),
         Peer::Group(group) => match &group.raw {
             tl::enums::Chat::Chat(c) => {
@@ -111,16 +116,17 @@ fn collect_message_ids(ids: &[String], file: Option<&Path>) -> Result<Vec<i32>> 
         }
     }
 
-    let mut ids: Vec<i32> = Vec::new();
+    let ids = tokens
+        .iter()
+        .filter_map(|token| parse_message_token(token))
+        .collect();
+    Ok(dedup_in_order(ids))
+}
+
+/// Drop repeated ids, keeping the first occurrence of each.
+fn dedup_in_order(ids: Vec<i32>) -> Vec<i32> {
     let mut seen = std::collections::HashSet::new();
-    for token in tokens {
-        if let Some(id) = parse_message_token(&token) {
-            if seen.insert(id) {
-                ids.push(id);
-            }
-        }
-    }
-    Ok(ids)
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
 }
 
 /// Fetch the latest N message ids, optionally filtered by sender id.
@@ -140,18 +146,7 @@ async fn fetch_recent_ids(
         }
 
         if let Some(expected) = user_id {
-            let sender_id = match msg.sender() {
-                Some(Peer::User(u)) => u.raw.id(),
-                Some(Peer::Channel(c)) => c.raw.id,
-                Some(Peer::Group(g)) => match &g.raw {
-                    tl::enums::Chat::Chat(ch) => ch.id,
-                    tl::enums::Chat::Channel(ch) => ch.id,
-                    tl::enums::Chat::Forbidden(ch) => ch.id,
-                    tl::enums::Chat::ChannelForbidden(ch) => ch.id,
-                    tl::enums::Chat::Empty(ch) => ch.id,
-                },
-                None => 0,
-            };
+            let sender_id = sender_raw_id(&msg);
             if sender_id != expected {
                 continue;
             }
@@ -194,22 +189,34 @@ pub async fn run(args: ReactArgs) -> Result<()> {
     let client = get_client().await?;
 
     let chat = find_chat(&client, &args.chat).await?;
-    let input_peer = peer_to_input(&chat);
+    react_in_chat(&client, &chat, &args).await?;
+    Ok(())
+}
+
+/// Reactions sent and failed by [`react_in_chat`].
+#[derive(Debug, Default, PartialEq)]
+struct ReactOutcome {
+    sent: usize,
+    errors: usize,
+}
+
+/// Whether a reaction error means Telegram wants us to slow down.
+fn is_rate_limit_error(error: &str) -> bool {
+    error.contains("FLOOD") || error.contains("wait")
+}
+
+/// React with `args.emoji` to the requested messages of `chat`, stopping at the first rate limit.
+async fn react_in_chat(client: &Client, chat: &Peer, args: &ReactArgs) -> Result<ReactOutcome> {
+    let input_peer = peer_to_input(chat);
 
     let mut ids = collect_message_ids(&args.ids, args.file.as_deref())?;
     if args.recent > 0 {
-        let recent_ids = fetch_recent_ids(&client, &chat, args.recent, args.user_id).await?;
+        let recent_ids = fetch_recent_ids(client, chat, args.recent, args.user_id).await?;
         ids.extend(recent_ids);
     }
 
     // Deduplicate while preserving order.
-    let mut unique: Vec<i32> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for id in ids {
-        if seen.insert(id) {
-            unique.push(id);
-        }
-    }
+    let unique = dedup_in_order(ids);
 
     if unique.is_empty() {
         return Err(Error::InvalidArgument(
@@ -225,8 +232,7 @@ pub async fn run(args: ReactArgs) -> Result<()> {
     }
     println!();
 
-    let mut sent = 0usize;
-    let mut errors = 0usize;
+    let mut outcome = ReactOutcome::default();
 
     for msg_id in unique {
         println!("{} -> {}", args.emoji, msg_id);
@@ -235,16 +241,16 @@ pub async fn run(args: ReactArgs) -> Result<()> {
             continue;
         }
 
-        match send_reaction(&client, &input_peer, msg_id, &args.emoji).await {
+        match send_reaction(client, &input_peer, msg_id, &args.emoji).await {
             Ok(()) => {
-                sent += 1;
+                outcome.sent += 1;
                 sleep(Duration::from_millis(args.delay_ms)).await;
             }
             Err(e) => {
-                errors += 1;
+                outcome.errors += 1;
                 let err_str = e.to_string();
                 warn!("Error on {}: {}", msg_id, err_str);
-                if err_str.contains("FLOOD") || err_str.contains("wait") {
+                if is_rate_limit_error(&err_str) {
                     warn!("Rate limit detected, stopping early.");
                     break;
                 }
@@ -254,10 +260,10 @@ pub async fn run(args: ReactArgs) -> Result<()> {
 
     println!();
     println!("Done.");
-    println!("Sent: {}", sent);
-    println!("Errors: {}", errors);
+    println!("Sent: {}", outcome.sent);
+    println!("Errors: {}", outcome.errors);
 
-    Ok(())
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -300,5 +306,151 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids, vec![123, 124, 125]);
+    }
+
+    // --- group C2 tests ---
+
+    use crate::test_support::{
+        chat_peer, offline_telegram_client, tl_channel, tl_chat, tl_community, tl_megagroup,
+        tl_user, user_peer,
+    };
+
+    fn args(ids: &[&str], recent: usize, dry_run: bool) -> ReactArgs {
+        ReactArgs {
+            chat: "News".to_string(),
+            emoji: "🔥".to_string(),
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            file: None,
+            recent,
+            user_id: Some(5),
+            delay_ms: 0,
+            dry_run,
+        }
+    }
+
+    #[test]
+    fn test_peer_to_input_for_every_peer_kind() {
+        let client = offline_telegram_client();
+        let forbidden = tl::types::ChatForbidden {
+            id: 6,
+            title: "Kicked".to_string(),
+        };
+
+        let inputs = [
+            peer_to_input(&user_peer(&client, tl_user(1))),
+            peer_to_input(&user_peer(&client, tl::types::UserEmpty { id: 2 })),
+            peer_to_input(&chat_peer(&client, tl_channel(3, "News"))),
+            peer_to_input(&chat_peer(&client, tl_community(4, "Hub"))),
+            peer_to_input(&chat_peer(&client, tl_chat(5, "Family"))),
+            peer_to_input(&chat_peer(&client, forbidden)),
+            peer_to_input(&chat_peer(&client, tl_megagroup(7, "Devs"))),
+        ];
+
+        let user = |user_id, access_hash| {
+            tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                user_id,
+                access_hash,
+            })
+        };
+        let channel = |channel_id| {
+            tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                channel_id,
+                access_hash: 1,
+            })
+        };
+        assert_eq!(
+            inputs,
+            [
+                user(1, 1),
+                user(2, 0),
+                channel(3),
+                channel(4),
+                tl::enums::InputPeer::Chat(tl::types::InputPeerChat { chat_id: 5 }),
+                tl::enums::InputPeer::Empty,
+                channel(7),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_collect_message_ids_merges_file_after_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ids.txt");
+        std::fs::write(&file, "7, 8\nhttps://t.me/c/1/9 nonsense\n7\n").unwrap();
+
+        let ids = collect_message_ids(&["8 10".to_string()], Some(&file)).unwrap();
+
+        assert_eq!(ids, vec![8, 10, 7, 9]);
+    }
+
+    #[test]
+    fn test_collect_message_ids_reports_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = collect_message_ids(&[], Some(&dir.path().join("missing.txt")))
+            .expect_err("missing file");
+
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_parse_message_token_rejects_non_numeric_link_tail() {
+        assert_eq!(parse_message_token("https://t.me/channel/post?x=1"), None);
+        assert_eq!(parse_message_token(" 42/ "), Some(42));
+    }
+
+    #[test]
+    fn test_is_rate_limit_error_detects_flood_and_wait() {
+        assert!(is_rate_limit_error("rpc error 420: FLOOD_WAIT_30"));
+        assert!(is_rate_limit_error("please wait 5 seconds"));
+        assert!(!is_rate_limit_error("MESSAGE_ID_INVALID"));
+    }
+
+    #[tokio::test]
+    async fn test_react_in_chat_requires_message_ids() {
+        let client = offline_telegram_client();
+        let chat = chat_peer(&client, tl_channel(1, "News"));
+
+        let err = react_in_chat(&client, &chat, &args(&["abc"], 0, false))
+            .await
+            .expect_err("no ids");
+
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_react_in_chat_dry_run_sends_nothing() {
+        let client = offline_telegram_client();
+        let chat = chat_peer(&client, tl_channel(1, "News"));
+
+        let outcome = react_in_chat(&client, &chat, &args(&["1,2", "2"], 0, true))
+            .await
+            .expect("dry run");
+
+        assert_eq!(outcome, ReactOutcome::default());
+    }
+
+    #[tokio::test]
+    async fn test_react_in_chat_counts_failed_reactions() {
+        let client = offline_telegram_client();
+        let chat = chat_peer(&client, tl_channel(1, "News"));
+
+        let outcome = react_in_chat(&client, &chat, &args(&["1", "2"], 0, false))
+            .await
+            .expect("errors are counted, not returned");
+
+        assert_eq!(outcome, ReactOutcome { sent: 0, errors: 2 });
+    }
+
+    #[tokio::test]
+    async fn test_react_in_chat_reports_errors_fetching_recent_messages() {
+        let client = offline_telegram_client();
+        let chat = chat_peer(&client, tl_channel(1, "News"));
+
+        let err = react_in_chat(&client, &chat, &args(&[], 3, false))
+            .await
+            .expect_err("offline client cannot read messages");
+
+        assert!(matches!(err, Error::TelegramError(_)), "{err:?}");
     }
 }

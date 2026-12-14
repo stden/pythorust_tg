@@ -16,18 +16,23 @@ use grammers_client::peer::Dialog;
 use grammers_client::peer::Peer;
 use serde::{Deserialize, Serialize};
 
+use super::peer_info::extract_unread_count;
+use crate::chat::{peer_raw_id, peer_title};
+
 const DEFAULT_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const DEFAULT_PARALLEL_FETCH: usize = 8;
 const DEFAULT_MAX_DIALOGS: usize = 200;
 const DEFAULT_CACHE_PATH: &str = ".cache/list_chats_cache.json";
+const YAML_PATH: &str = "chats.yml";
 
+/// One listed chat; also the on-disk cache entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ChatInfo {
-    title: String,
-    id: i64,
-    last_message: DateTime<Utc>,
-    unread: i32,
-    chat_type: String,
+pub(super) struct ChatInfo {
+    pub(super) title: String,
+    pub(super) id: i64,
+    pub(super) last_message: DateTime<Utc>,
+    pub(super) unread: i32,
+    pub(super) chat_type: String,
 }
 
 /// Filter for chat types
@@ -108,67 +113,87 @@ pub async fn run_with_filter(limit: usize, filter: ChatFilter) -> Result<()> {
     // Connect to Telegram
     let client = get_client().await?;
 
-    let maybe_cached = if settings.cache_enabled {
-        match load_cache(&settings.cache_path, settings.cache_ttl) {
-            Ok(Some(cache)) => {
-                let age = Utc::now() - cache.generated_at;
-                println!(
-                    "Использую кэш диалогов ({} сек назад, {} чатов)",
-                    age.num_seconds(),
-                    cache.chats.len()
-                );
-                Some(cache)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                eprintln!("Не удалось прочитать кэш диалогов: {}", err);
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let chats = load_or_fetch_chats(&client, &settings).await?;
+    let chat_activity = newest_first(filter_chats(chats, filter));
 
-    let mut chat_activity = if let Some(cache) = maybe_cached {
-        cache.chats
-    } else {
-        let fresh_dialogs = fetch_dialogs(&client, &settings).await?;
-        if settings.cache_enabled {
-            if let Err(err) = save_cache(&settings.cache_path, &fresh_dialogs) {
-                eprintln!("Не удалось сохранить кэш диалогов: {}", err);
-            }
-        }
-        fresh_dialogs
-    };
-
-    chat_activity = filter_chats(chat_activity, filter);
-
-    // Sort by last message date (newest first)
-    chat_activity.sort_by_key(|c| std::cmp::Reverse(c.last_message));
-
-    println!("Наиболее активные чаты:\n");
-
-    for (i, chat) in chat_activity.iter().take(limit).enumerate() {
-        println!("{}. {}", i + 1, chat.title);
-        println!(
-            "   ID: {} | Тип: {} | Непрочитано: {}",
-            chat.id, chat.chat_type, chat.unread
-        );
-        println!(
-            "   Последнее сообщение: {}",
-            chat.last_message.format("%d.%m.%Y %H:%M")
-        );
-        println!();
-    }
-
-    write_yaml(&chat_activity)?;
+    print!("{}", render_top_chats(&chat_activity, limit));
+    write_yaml(Path::new(YAML_PATH), &chat_activity)?;
 
     println!(
-        "\nИнформация сохранена в chats.yml ({} чатов)",
+        "\nИнформация сохранена в {} ({} чатов)",
+        YAML_PATH,
         chat_activity.len()
     );
 
     Ok(())
+}
+
+/// Dialogs from a fresh cache, or fetched from Telegram (and cached) otherwise.
+async fn load_or_fetch_chats(
+    client: &grammers_client::Client,
+    settings: &ListChatsSettings,
+) -> Result<Vec<ChatInfo>> {
+    if let Some(cache) = fresh_cache(settings) {
+        return Ok(cache.chats);
+    }
+
+    let fresh_dialogs =
+        fetch_dialogs(client, settings.max_dialogs, settings.parallel_fetch).await?;
+    if settings.cache_enabled {
+        if let Err(err) = save_cache(&settings.cache_path, &fresh_dialogs) {
+            eprintln!("Не удалось сохранить кэш диалогов: {}", err);
+        }
+    }
+    Ok(fresh_dialogs)
+}
+
+/// Cached dialogs that are still fresh; a cache that cannot be read is reported and skipped.
+fn fresh_cache(settings: &ListChatsSettings) -> Option<CachedDialogs> {
+    if !settings.cache_enabled {
+        return None;
+    }
+
+    match load_cache(&settings.cache_path, settings.cache_ttl) {
+        Ok(Some(cache)) => {
+            let age = Utc::now() - cache.generated_at;
+            println!(
+                "Использую кэш диалогов ({} сек назад, {} чатов)",
+                age.num_seconds(),
+                cache.chats.len()
+            );
+            Some(cache)
+        }
+        Ok(None) => None,
+        Err(err) => {
+            eprintln!("Не удалось прочитать кэш диалогов: {}", err);
+            None
+        }
+    }
+}
+
+/// Sort by last message date, newest first.
+pub(super) fn newest_first(mut chats: Vec<ChatInfo>) -> Vec<ChatInfo> {
+    chats.sort_by_key(|c| std::cmp::Reverse(c.last_message));
+    chats
+}
+
+/// Console listing of the first `limit` chats.
+pub(super) fn render_top_chats(chats: &[ChatInfo], limit: usize) -> String {
+    let mut out = String::from("Наиболее активные чаты:\n\n");
+
+    for (i, chat) in chats.iter().take(limit).enumerate() {
+        out.push_str(&format!("{}. {}\n", i + 1, chat.title));
+        out.push_str(&format!(
+            "   ID: {} | Тип: {} | Непрочитано: {}\n",
+            chat.id, chat.chat_type, chat.unread
+        ));
+        out.push_str(&format!(
+            "   Последнее сообщение: {}\n\n",
+            chat.last_message.format("%d.%m.%Y %H:%M")
+        ));
+    }
+
+    out
 }
 
 fn filter_chats(chats: Vec<ChatInfo>, filter: ChatFilter) -> Vec<ChatInfo> {
@@ -240,9 +265,12 @@ fn env_flag(key: &str) -> bool {
     matches!(std::env::var(key), Ok(v) if v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-async fn fetch_dialogs(
+/// Scan up to `max_dialogs` user, group and channel dialogs (bots and communities
+/// are skipped), fetching missing last messages with `parallel_fetch` requests at a time.
+pub(super) async fn fetch_dialogs(
     client: &grammers_client::Client,
-    settings: &ListChatsSettings,
+    max_dialogs: usize,
+    parallel_fetch: usize,
 ) -> Result<Vec<ChatInfo>> {
     let mut chat_activity: Vec<ChatInfo> = Vec::new();
     let mut pending: Vec<PendingChat> = Vec::new();
@@ -250,52 +278,66 @@ async fn fetch_dialogs(
 
     let mut count = 0;
     while let Some(dialog) = dialogs.next().await? {
-        let peer = dialog.peer.clone();
-        let Some(chat_type) = classify_peer(&peer) else {
+        let Some(entry) = dialog_entry(&dialog) else {
             continue;
         };
 
-        let title = chat_title(&peer);
-        let id = peer_id(&peer);
-        let unread = extract_unread_count(&dialog);
-
-        if let Some(last_message) = dialog.last_message.as_ref() {
-            chat_activity.push(ChatInfo {
-                title,
-                id,
-                last_message: last_message.date(),
-                unread,
-                chat_type: chat_type.to_string(),
-            });
-        } else {
-            pending.push(PendingChat {
-                title,
-                id,
-                unread,
-                chat_type: chat_type.to_string(),
-                peer,
-            });
+        match entry {
+            DialogEntry::Ready(chat) => chat_activity.push(chat),
+            DialogEntry::Pending(chat) => pending.push(*chat),
         }
 
         count += 1;
-        if count >= settings.max_dialogs {
+        if count >= max_dialogs {
             break;
         }
     }
 
     if !pending.is_empty() {
-        let mut fetched =
-            fetch_missing_last_messages(client, pending, settings.parallel_fetch).await;
+        let mut fetched = fetch_missing_last_messages(client, pending, parallel_fetch).await;
         chat_activity.append(&mut fetched);
     }
 
     Ok(chat_activity)
 }
 
+/// A dialog ready to list, or one whose last message still has to be fetched.
+enum DialogEntry {
+    Ready(ChatInfo),
+    /// Boxed: a peer is much larger than a chat summary.
+    Pending(Box<PendingChat>),
+}
+
+/// Entry for a dialog, or `None` for bots and communities.
+fn dialog_entry(dialog: &Dialog) -> Option<DialogEntry> {
+    let chat_type = classify_peer(&dialog.peer)?.to_string();
+    let title = peer_title(&dialog.peer);
+    let id = peer_raw_id(&dialog.peer);
+    let unread = extract_unread_count(dialog);
+
+    Some(match dialog.last_message.as_ref() {
+        Some(last_message) => DialogEntry::Ready(ChatInfo {
+            title,
+            id,
+            last_message: crate::chat::message_date(last_message),
+            unread,
+            chat_type,
+        }),
+        None => DialogEntry::Pending(Box::new(PendingChat {
+            title,
+            id,
+            unread,
+            chat_type,
+            peer: dialog.peer.clone(),
+        })),
+    })
+}
+
 fn classify_peer(peer: &Peer) -> Option<&'static str> {
     match peer {
         Peer::Channel(_) => Some("channel"),
         Peer::Group(_) => Some("group"),
+        Peer::Community(_) => None,
         Peer::User(user) => {
             let is_bot = match &user.raw {
                 grammers_tl_types::enums::User::User(u) => u.bot,
@@ -306,37 +348,6 @@ fn classify_peer(peer: &Peer) -> Option<&'static str> {
             } else {
                 Some("user")
             }
-        }
-    }
-}
-
-fn chat_title(chat: &Peer) -> String {
-    match chat {
-        Peer::Channel(c) => c.title().to_string(),
-        Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-        Peer::User(u) => u.full_name(),
-    }
-}
-
-fn peer_id(chat: &Peer) -> i64 {
-    match chat {
-        Peer::Channel(c) => c.raw.id,
-        Peer::Group(g) => match &g.raw {
-            grammers_tl_types::enums::Chat::Empty(c) => c.id,
-            grammers_tl_types::enums::Chat::Chat(c) => c.id,
-            grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-            grammers_tl_types::enums::Chat::Channel(c) => c.id,
-            grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-        },
-        Peer::User(u) => u.raw.id(),
-    }
-}
-
-fn extract_unread_count(dialog: &Dialog) -> i32 {
-    match &dialog.raw {
-        grammers_tl_types::enums::Dialog::Dialog(d) => d.unread_count,
-        grammers_tl_types::enums::Dialog::Folder(folder) => {
-            folder.unread_muted_messages_count + folder.unread_unmuted_messages_count
         }
     }
 }
@@ -366,7 +377,7 @@ async fn fetch_missing_last_messages(
                 Some(Ok(msg)) => Some(ChatInfo {
                     title: chat.title,
                     id: chat.id,
-                    last_message: msg.date(),
+                    last_message: crate::chat::message_date(&msg),
                     unread: chat.unread,
                     chat_type: chat.chat_type,
                 }),
@@ -387,8 +398,13 @@ async fn fetch_missing_last_messages(
     .await
 }
 
-fn write_yaml(chats: &[ChatInfo]) -> Result<()> {
-    let mut file = File::create("chats.yml")?;
+/// Escape text for a double-quoted YAML scalar.
+fn yaml_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn write_yaml(path: &Path, chats: &[ChatInfo]) -> Result<()> {
+    let mut file = File::create(path)?;
     writeln!(file, "# Активные чаты Telegram")?;
     if let Some(first) = chats.first() {
         writeln!(
@@ -400,7 +416,7 @@ fn write_yaml(chats: &[ChatInfo]) -> Result<()> {
     writeln!(file, "chats:")?;
 
     for chat in chats {
-        writeln!(file, "  - title: \"{}\"", chat.title)?;
+        writeln!(file, "  - title: \"{}\"", yaml_escape(&chat.title))?;
         writeln!(file, "    id: {}", chat.id)?;
         writeln!(file, "    type: {}", chat.chat_type)?;
         writeln!(file, "    unread: {}", chat.unread)?;
@@ -679,5 +695,345 @@ mod tests {
 
         save_cache(&cache_path, &chats).unwrap();
         assert!(cache_path.exists());
+    }
+
+    // --- group C2 tests ---
+
+    use crate::test_support::{
+        chat_peer, message_at, offline_telegram_client, tl_channel, tl_chat, tl_community,
+        tl_dialog, tl_megagroup, tl_user, user_peer,
+    };
+    use grammers_client::Client;
+    use grammers_tl_types as tl;
+
+    const LIST_CHATS_VARS: [&str; 5] = [
+        "LIST_CHATS_DISABLE_CACHE",
+        "LIST_CHATS_CACHE_PATH",
+        "LIST_CHATS_CACHE_TTL_SECS",
+        "LIST_CHATS_PARALLEL",
+        "LIST_CHATS_MAX_DIALOGS",
+    ];
+
+    fn chat(title: &str, id: i64, chat_type: &str, hour: u32) -> ChatInfo {
+        ChatInfo {
+            title: title.to_string(),
+            id,
+            last_message: Utc.with_ymd_and_hms(2024, 5, 1, hour, 30, 0).unwrap(),
+            unread: id as i32,
+            chat_type: chat_type.to_string(),
+        }
+    }
+
+    fn settings(cache_enabled: bool, cache_path: PathBuf, ttl_secs: u64) -> ListChatsSettings {
+        ListChatsSettings {
+            cache_enabled,
+            cache_path,
+            cache_ttl: Duration::from_secs(ttl_secs),
+            parallel_fetch: 2,
+            max_dialogs: 10,
+        }
+    }
+
+    fn dialog(client: &Client, peer: Peer, last_message_date: Option<i32>) -> Dialog {
+        Dialog {
+            raw: tl_dialog(4),
+            peer,
+            last_message: last_message_date.map(|date| message_at(client, date)),
+        }
+    }
+
+    #[test]
+    fn test_list_chats_settings_from_env_uses_defaults_when_unset() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        LIST_CHATS_VARS
+            .iter()
+            .for_each(|key| std::env::remove_var(key));
+
+        let settings = ListChatsSettings::from_env();
+
+        assert!(settings.cache_enabled);
+        assert_eq!(settings.cache_path, PathBuf::from(DEFAULT_CACHE_PATH));
+        assert_eq!(
+            settings.cache_ttl,
+            Duration::from_secs(DEFAULT_CACHE_TTL_SECS)
+        );
+        assert_eq!(settings.parallel_fetch, DEFAULT_PARALLEL_FETCH);
+        assert_eq!(settings.max_dialogs, DEFAULT_MAX_DIALOGS);
+    }
+
+    #[test]
+    fn test_list_chats_settings_from_env_reads_overrides() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let values = ["true", "/tmp/dialogs.json", "60", "3", "25"];
+        for (key, value) in LIST_CHATS_VARS.iter().zip(values) {
+            std::env::set_var(key, value);
+        }
+
+        let settings = ListChatsSettings::from_env();
+        LIST_CHATS_VARS
+            .iter()
+            .for_each(|key| std::env::remove_var(key));
+
+        assert!(!settings.cache_enabled);
+        assert_eq!(settings.cache_path, PathBuf::from("/tmp/dialogs.json"));
+        assert_eq!(settings.cache_ttl, Duration::from_secs(60));
+        assert_eq!(settings.parallel_fetch, 3);
+        assert_eq!(settings.max_dialogs, 25);
+    }
+
+    #[tokio::test]
+    async fn test_load_or_fetch_chats_uses_fresh_cache_without_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        save_cache(&cache_path, &[chat("Cached", 7, "group", 9)]).unwrap();
+
+        let chats = load_or_fetch_chats(
+            &offline_telegram_client(),
+            &settings(true, cache_path, 3600),
+        )
+        .await
+        .expect("cached chats");
+
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].title, "Cached");
+        assert_eq!(chats[0].id, 7);
+    }
+
+    #[tokio::test]
+    async fn test_load_or_fetch_chats_fetches_when_cache_is_disabled_expired_or_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = dir.path().join("cached.json");
+        save_cache(&cached, &[chat("Cached", 7, "group", 9)]).unwrap();
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, "not-json").unwrap();
+        let client = offline_telegram_client();
+
+        for settings in [
+            settings(false, cached.clone(), 3600),
+            settings(true, cached.clone(), 0),
+            settings(true, broken.clone(), 3600),
+        ] {
+            let err = load_or_fetch_chats(&client, &settings)
+                .await
+                .expect_err("offline client cannot fetch dialogs");
+            assert!(matches!(err, Error::TelegramError(_)), "{err:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "not-json");
+    }
+
+    #[test]
+    fn test_newest_first_orders_by_last_message() {
+        let chats = vec![
+            chat("Morning", 1, "user", 8),
+            chat("Evening", 2, "user", 20),
+            chat("Noon", 3, "user", 12),
+        ];
+
+        let titles: Vec<String> = newest_first(chats).into_iter().map(|c| c.title).collect();
+
+        assert_eq!(titles, ["Evening", "Noon", "Morning"]);
+    }
+
+    #[test]
+    fn test_render_top_chats_lists_only_the_limit() {
+        let chats = vec![chat("Alpha", 1, "group", 9), chat("Beta", 2, "user", 8)];
+
+        let listing = render_top_chats(&chats, 1);
+
+        assert_eq!(
+            listing,
+            "Наиболее активные чаты:\n\n\
+             1. Alpha\n\
+             \x20  ID: 1 | Тип: group | Непрочитано: 1\n\
+             \x20  Последнее сообщение: 01.05.2024 09:30\n\n"
+        );
+    }
+
+    #[test]
+    fn test_classify_peer_skips_bots_and_communities() {
+        let client = offline_telegram_client();
+        let bot = tl::types::User {
+            bot: true,
+            ..tl_user(5)
+        };
+
+        let kinds = [
+            classify_peer(&chat_peer(&client, tl_channel(1, "News"))),
+            classify_peer(&chat_peer(&client, tl_chat(2, "Family"))),
+            classify_peer(&chat_peer(&client, tl_megagroup(3, "Devs"))),
+            classify_peer(&chat_peer(&client, tl_community(4, "Hub"))),
+            classify_peer(&user_peer(&client, tl_user(5))),
+            classify_peer(&user_peer(&client, bot)),
+            classify_peer(&user_peer(&client, tl::types::UserEmpty { id: 6 })),
+        ];
+
+        assert_eq!(
+            kinds,
+            [
+                Some("channel"),
+                Some("group"),
+                Some("group"),
+                None,
+                Some("user"),
+                None,
+                Some("user")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_dialog_entry_is_ready_when_last_message_is_loaded() {
+        let client = offline_telegram_client();
+        let peer = chat_peer(&client, tl_channel(10, "News"));
+
+        let Some(DialogEntry::Ready(info)) =
+            dialog_entry(&dialog(&client, peer, Some(1_700_000_000)))
+        else {
+            panic!("expected a ready entry");
+        };
+
+        assert_eq!(info.title, "News");
+        assert_eq!(info.id, 10);
+        assert_eq!(info.unread, 4);
+        assert_eq!(info.chat_type, "channel");
+        assert_eq!(info.last_message.timestamp(), 1_700_000_000);
+    }
+
+    #[test]
+    fn test_dialog_entry_is_pending_without_last_message() {
+        let client = offline_telegram_client();
+        let peer = chat_peer(&client, tl_chat(11, "Family"));
+
+        let Some(DialogEntry::Pending(pending)) = dialog_entry(&dialog(&client, peer, None)) else {
+            panic!("expected a pending entry");
+        };
+
+        assert_eq!(pending.title, "Family");
+        assert_eq!(pending.id, 11);
+        assert_eq!(pending.unread, 4);
+        assert_eq!(pending.chat_type, "group");
+    }
+
+    #[test]
+    fn test_dialog_entry_skips_bots_and_communities() {
+        let client = offline_telegram_client();
+        let bot = user_peer(
+            &client,
+            tl::types::User {
+                bot: true,
+                ..tl_user(12)
+            },
+        );
+        let community = chat_peer(&client, tl_community(13, "Hub"));
+
+        assert!(dialog_entry(&dialog(&client, bot, Some(0))).is_none());
+        assert!(dialog_entry(&dialog(&client, community, None)).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_dialogs_reports_telegram_errors() {
+        let err = fetch_dialogs(&offline_telegram_client(), 5, 2)
+            .await
+            .expect_err("offline client cannot list dialogs");
+
+        assert!(matches!(err, Error::TelegramError(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_missing_last_messages_skips_chats_that_fail() {
+        let client = offline_telegram_client();
+        let no_access_hash = tl::types::User {
+            access_hash: None,
+            ..tl_user(21)
+        };
+        let pending = [
+            chat_peer(&client, tl_channel(20, "News")),
+            user_peer(&client, no_access_hash),
+        ]
+        .into_iter()
+        .map(|peer| PendingChat {
+            title: peer_title(&peer),
+            id: peer_raw_id(&peer),
+            unread: 0,
+            chat_type: "channel".to_string(),
+            peer,
+        })
+        .collect();
+
+        let fetched = fetch_missing_last_messages(&client, pending, 0).await;
+
+        assert!(fetched.is_empty());
+    }
+
+    #[test]
+    fn test_write_yaml_lists_every_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.yml");
+
+        write_yaml(&path, &[chat("Alpha", 1, "group", 9)]).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# Активные чаты Telegram\n\
+             # Обновлено: 01.05.2024 09:30\n\n\
+             chats:\n\
+             \x20 - title: \"Alpha\"\n\
+             \x20   id: 1\n\
+             \x20   type: group\n\
+             \x20   unread: 1\n\
+             \x20   last_message: \"01.05.2024 09:30:00\"\n\n"
+        );
+    }
+
+    #[test]
+    fn test_write_yaml_escapes_quotes_and_backslashes_in_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.yml");
+        let title = r#"Клуб "Ромашка" \ C:\chats"#;
+
+        write_yaml(&path, &[chat(title, 1, "group", 9)]).unwrap();
+
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).expect("valid YAML");
+        assert_eq!(parsed["chats"][0]["title"].as_str(), Some(title));
+    }
+
+    #[test]
+    fn test_write_yaml_without_chats_has_no_update_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.yml");
+
+        write_yaml(&path, &[]).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# Активные чаты Telegram\nchats:\n"
+        );
+    }
+
+    #[test]
+    fn test_write_yaml_reports_unwritable_path() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = write_yaml(dir.path(), &[]).expect_err("a directory is not a file");
+
+        assert!(matches!(err, Error::IoError(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_save_cache_reports_unwritable_path() {
+        let err =
+            save_cache(Path::new(""), &[chat("Alpha", 1, "group", 9)]).expect_err("empty path");
+
+        assert!(matches!(err, Error::IoError(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_load_cache_reports_unreadable_path() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = load_cache(dir.path(), Duration::from_secs(60)).expect_err("directory");
+
+        assert!(matches!(err, Error::IoError(_)), "{err:?}");
     }
 }

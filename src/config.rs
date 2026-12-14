@@ -432,6 +432,8 @@ mod tests {
 
     #[test]
     fn test_config_default() {
+        // Other tests set TELEGRAM_SESSION_NAME while holding the lock.
+        let _lock = ENV_LOCK.lock().unwrap();
         let config = Config::default();
         assert_eq!(config.session_name, SESSION_NAME);
         // Config loads from yml or uses defaults
@@ -494,7 +496,8 @@ chats:
     type: username
     username: "testuser"
 "#;
-        let temp_file = std::env::temp_dir().join("test_config_yaml.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("test_config_yaml.yml");
         std::fs::write(&temp_file, yaml).unwrap();
 
         let config = Config::load_from_file(&temp_file).unwrap();
@@ -504,12 +507,14 @@ chats:
         assert!(config.chats.contains_key("test_user"));
 
         // Verify chat entity types
-        if let Some(entity) = config.chats.get("test_channel") {
-            assert!(matches!(entity, ChatEntity::Channel(123456)));
-        }
-        if let Some(entity) = config.chats.get("test_user") {
-            assert!(matches!(entity, ChatEntity::Username(ref s) if s == "testuser"));
-        }
+        assert!(matches!(
+            config.chats.get("test_channel"),
+            Some(ChatEntity::Channel(123456))
+        ));
+        assert!(matches!(
+            config.chats.get("test_user"),
+            Some(ChatEntity::Username(s)) if s == "testuser"
+        ));
 
         std::fs::remove_file(temp_file).ok();
     }
@@ -521,7 +526,8 @@ chats:
 telegram:
   api_id: 54321
 "#;
-        let temp_file = std::env::temp_dir().join("test_api_id.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("test_api_id.yml");
         std::fs::write(&temp_file, yaml).unwrap();
 
         // If TELEGRAM_API_ID env var is NOT set, YAML value should be used
@@ -544,7 +550,8 @@ user:
   id: "${USER_ID}"
   name: "Ignored"
 "#;
-        let temp_file = std::env::temp_dir().join("config_env_override.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("config_env_override.yml");
         std::fs::write(&temp_file, yaml).unwrap();
 
         let _guards = set_envs(&[
@@ -572,7 +579,8 @@ telegram:
   api_id: 321
   phone: "from_yaml"
 "#;
-        let temp_file = std::env::temp_dir().join("config_numeric_priority.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("config_numeric_priority.yml");
         std::fs::write(&temp_file, yaml).unwrap();
 
         let _guards = set_envs(&[("TELEGRAM_API_ID", "9999"), ("TELEGRAM_PHONE", "+8888")]);
@@ -605,7 +613,8 @@ chats:
     type: random
     id: 999
 "#;
-        let temp_file = std::env::temp_dir().join("config_invalid_chats.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("config_invalid_chats.yml");
         std::fs::write(&temp_file, yaml).unwrap();
 
         let config = Config::load_from_file(&temp_file).unwrap();
@@ -657,10 +666,10 @@ chats:
         let original = ChatEntity::Channel(111);
         let cloned = original.clone();
 
-        match cloned {
-            ChatEntity::Channel(id) => assert_eq!(id, 111),
-            _ => panic!("Expected Channel variant"),
-        }
+        assert!(
+            matches!(cloned, ChatEntity::Channel(111)),
+            "Expected Channel variant"
+        );
     }
 
     #[test]
@@ -668,10 +677,10 @@ chats:
         let original = ChatEntity::Username("clone_test".into());
         let cloned = original.clone();
 
-        match cloned {
-            ChatEntity::Username(s) => assert_eq!(s, "clone_test"),
-            _ => panic!("Expected Username variant"),
-        }
+        assert!(
+            matches!(cloned, ChatEntity::Username(ref s) if s == "clone_test"),
+            "Expected Username variant"
+        );
     }
 
     #[test]
@@ -712,20 +721,20 @@ chats:
     fn chat_entity_user_id_constructor() {
         let entity = ChatEntity::user_id(999);
 
-        match entity {
-            ChatEntity::UserId(id) => assert_eq!(id, 999),
-            _ => panic!("Expected UserId variant"),
-        }
+        assert!(
+            matches!(entity, ChatEntity::UserId(999)),
+            "Expected UserId variant"
+        );
     }
 
     #[test]
     fn chat_entity_chat_constructor() {
         let entity = ChatEntity::chat(-12345);
 
-        match entity {
-            ChatEntity::Chat(id) => assert_eq!(id, -12345),
-            _ => panic!("Expected Chat variant"),
-        }
+        assert!(
+            matches!(entity, ChatEntity::Chat(-12345)),
+            "Expected Chat variant"
+        );
     }
 
     #[test]
@@ -757,16 +766,17 @@ chats:
     type: group
     id: -1001
 "#;
-        let temp_file = std::env::temp_dir().join("config_group_chat.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("config_group_chat.yml");
         std::fs::write(&temp_file, yaml).unwrap();
 
         let config = Config::load_from_file(&temp_file).unwrap();
 
         assert!(config.chats.contains_key("my_group"));
-        match config.chats.get("my_group") {
-            Some(ChatEntity::Chat(id)) => assert_eq!(*id, -1001),
-            _ => panic!("Expected Chat variant"),
-        }
+        assert!(
+            matches!(config.chats.get("my_group"), Some(ChatEntity::Chat(-1001))),
+            "Expected Chat variant"
+        );
 
         std::fs::remove_file(temp_file).ok();
     }
@@ -782,16 +792,17 @@ chats:
     type: user
     id: 5555
 "#;
-        let temp_file = std::env::temp_dir().join("config_user_type.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("config_user_type.yml");
         std::fs::write(&temp_file, yaml).unwrap();
 
         let config = Config::load_from_file(&temp_file).unwrap();
 
         assert!(config.chats.contains_key("my_user"));
-        match config.chats.get("my_user") {
-            Some(ChatEntity::UserId(id)) => assert_eq!(*id, 5555),
-            _ => panic!("Expected UserId variant"),
-        }
+        assert!(
+            matches!(config.chats.get("my_user"), Some(ChatEntity::UserId(5555))),
+            "Expected UserId variant"
+        );
 
         std::fs::remove_file(temp_file).ok();
     }
@@ -804,12 +815,108 @@ chats:
 
     #[test]
     fn load_from_file_fails_on_invalid_yaml() {
-        let temp_file = std::env::temp_dir().join("config_invalid_yaml.yml");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("config_invalid_yaml.yml");
         std::fs::write(&temp_file, "{ invalid yaml [").unwrap();
 
         let result = Config::load_from_file(&temp_file);
         assert!(result.is_err());
 
         std::fs::remove_file(temp_file).ok();
+    }
+
+    /// Variable names no test ever sets, so lookups through them always miss.
+    const UNSET_VAR: &str = "TELEGRAM_READER_TEST_NEVER_SET";
+    const UNSET_FALLBACK: &str = "TELEGRAM_READER_TEST_NEVER_SET_FALLBACK";
+
+    #[test]
+    fn test_resolve_env_string_keeps_placeholder_when_variable_missing() {
+        let placeholder = Some(format!("${{{UNSET_VAR}}}"));
+
+        assert_eq!(
+            Config::resolve_env_string(placeholder, UNSET_FALLBACK),
+            "${TELEGRAM_READER_TEST_NEVER_SET}"
+        );
+        assert_eq!(Config::resolve_env_string(None, UNSET_FALLBACK), "");
+    }
+
+    #[test]
+    fn test_resolve_env_numbers_default_to_zero_when_unresolvable() {
+        let placeholder = Some(format!("${{{UNSET_VAR}}}"));
+
+        assert_eq!(
+            Config::resolve_env_i32(placeholder.clone(), UNSET_FALLBACK),
+            0
+        );
+        assert_eq!(Config::resolve_env_i64(placeholder, UNSET_FALLBACK), 0);
+        assert_eq!(
+            Config::resolve_env_i32(Some("not a number".to_string()), UNSET_FALLBACK),
+            0
+        );
+        assert_eq!(Config::resolve_env_i64(None, UNSET_FALLBACK), 0);
+    }
+
+    #[test]
+    fn test_resolve_env_numbers_skip_non_numeric_variables() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guards = set_envs(&[
+            ("TELEGRAM_READER_TEST_WORD", "forty-two"),
+            ("TELEGRAM_READER_TEST_NUMBER", "42"),
+        ]);
+        let word = Some("${TELEGRAM_READER_TEST_WORD}".to_string());
+
+        // A non-numeric placeholder falls through to the explicit fallback key...
+        assert_eq!(
+            Config::resolve_env_i32(word.clone(), "TELEGRAM_READER_TEST_NUMBER"),
+            42
+        );
+        assert_eq!(
+            Config::resolve_env_i64(word.clone(), "TELEGRAM_READER_TEST_NUMBER"),
+            42
+        );
+        // ...and a non-numeric fallback is ignored as well.
+        assert_eq!(
+            Config::resolve_env_i32(word.clone(), "TELEGRAM_READER_TEST_WORD"),
+            0
+        );
+        assert_eq!(
+            Config::resolve_env_i64(word, "TELEGRAM_READER_TEST_WORD"),
+            0
+        );
+    }
+
+    #[test]
+    fn test_user_config_id_accepts_null_string_and_number() {
+        let null: UserConfig = serde_yaml::from_str("id: ~").unwrap();
+        let text: UserConfig = serde_yaml::from_str("id: \"42\"").unwrap();
+        let number: UserConfig = serde_yaml::from_str("id: 42").unwrap();
+
+        assert_eq!(null.id, None);
+        assert_eq!(text.id.as_deref(), Some("42"));
+        assert_eq!(number.id.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn test_user_config_id_rejects_other_types() {
+        let err = serde_yaml::from_str::<UserConfig>("id: [1, 2]").unwrap_err();
+
+        assert!(
+            err.to_string().contains("expected string or number"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_load_from_file_env_overrides_session_name() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = set_envs(&[("TELEGRAM_SESSION_NAME", "env_session")]);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("session.yml");
+        std::fs::write(&path, "telegram:\n  session_name: yaml_session\n").unwrap();
+
+        let config = Config::load_from_file(&path).unwrap();
+
+        // dotenv does not replace a variable that is already set.
+        assert_eq!(config.session_name, "env_session");
     }
 }

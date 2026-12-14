@@ -359,58 +359,61 @@ impl N8NBackup {
         let temp_dir = self.config.backup_dir.join("restore_temp");
         fs::create_dir_all(&temp_dir).await?;
 
-        // Extract archive
-        let status = std::process::Command::new("tar")
-            .arg("-xzf")
-            .arg(backup_file)
-            .arg("-C")
-            .arg(&temp_dir)
-            .status()
-            .map_err(|e| Error::InvalidArgument(format!("Failed to extract archive: {}", e)))?;
-
-        if !status.success() {
-            fs::remove_dir_all(&temp_dir).await.ok();
-            return Err(Error::InvalidArgument(
-                "Failed to extract tar archive".to_string(),
-            ));
-        }
-
-        // Find extracted directory
-        let mut entries = fs::read_dir(&temp_dir).await?;
-        let mut backup_data_dir = None;
-
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("n8n_backup_"))
-            {
-                backup_data_dir = Some(path);
-                break;
-            }
-        }
-
-        let backup_data_dir = backup_data_dir
-            .ok_or_else(|| Error::InvalidArgument("No backup data found in archive".to_string()))?;
-
-        // Check workflows file
-        let workflows_file = backup_data_dir.join("workflows.json");
-        if workflows_file.exists() {
-            let content = fs::read_to_string(&workflows_file).await?;
-            let workflows: Vec<Workflow> = serde_json::from_str(&content)?;
-            info!(count = workflows.len(), "🔄 Found workflows in backup");
-            warn!("⚠️ Workflow restoration via API not yet implemented");
-            info!(file = %workflows_file.display(), "ℹ️ You can manually import workflows from this file");
-        }
-
-        info!("✅ Backup extracted successfully");
-
-        // Cleanup
+        // Remove the temporary directory on every path, also after an error.
+        let result = extract_and_inspect(backup_file, &temp_dir).await;
         fs::remove_dir_all(&temp_dir).await.ok();
-
-        Ok(())
+        result
     }
+}
+
+/// Extract the archive into `temp_dir` and report the workflows it contains.
+async fn extract_and_inspect(backup_file: &Path, temp_dir: &Path) -> Result<()> {
+    // Extract archive
+    let status = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(backup_file)
+        .arg("-C")
+        .arg(temp_dir)
+        .status()
+        .map_err(|e| Error::InvalidArgument(format!("Failed to extract archive: {}", e)))?;
+
+    if !status.success() {
+        return Err(Error::InvalidArgument(
+            "Failed to extract tar archive".to_string(),
+        ));
+    }
+
+    // Find extracted directory
+    let mut entries = fs::read_dir(temp_dir).await?;
+    let mut backup_data_dir = None;
+
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("n8n_backup_"))
+        {
+            backup_data_dir = Some(path);
+            break;
+        }
+    }
+
+    let backup_data_dir = backup_data_dir
+        .ok_or_else(|| Error::InvalidArgument("No backup data found in archive".to_string()))?;
+
+    // Check workflows file
+    let workflows_file = backup_data_dir.join("workflows.json");
+    if workflows_file.exists() {
+        let content = fs::read_to_string(&workflows_file).await?;
+        let workflows: Vec<Workflow> = serde_json::from_str(&content)?;
+        info!(count = workflows.len(), "🔄 Found workflows in backup");
+        warn!("⚠️ Workflow restoration via API not yet implemented");
+        info!(file = %workflows_file.display(), "ℹ️ You can manually import workflows from this file");
+    }
+
+    info!("✅ Backup extracted successfully");
+    Ok(())
 }
 
 /// Backup entry for listing.
@@ -437,12 +440,12 @@ impl std::fmt::Display for BackupEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::n8n::monitor::tests::ENV_LOCK;
+    use crate::test_support::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
-    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, SystemTime};
     use tempfile::tempdir;
-
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct EnvGuard {
         key: String,
@@ -746,5 +749,329 @@ mod tests {
 
         assert_eq!(kept, 2);
         assert!(tmp.path().join("unrelated.gz").exists());
+    }
+
+    fn offline_backup(backup_dir: &Path, retention_days: u32, max_backups: u32) -> N8NBackup {
+        N8NBackup::new(BackupConfig {
+            n8n_url: unreachable_url(),
+            api_key: None,
+            backup_dir: backup_dir.to_path_buf(),
+            retention_days,
+            max_backups,
+        })
+        .expect("backup")
+    }
+
+    fn write_aged_file(dir: &Path, name: &str, size: usize, age_days: u64) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![b'x'; size]).expect("write");
+        let mtime = SystemTime::now() - Duration::from_secs(age_days * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(mtime)
+            .expect("set mtime");
+        path
+    }
+
+    fn tar_dir(archive: &Path, parent: &Path, member: &str) {
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(archive)
+            .arg("-C")
+            .arg(parent)
+            .arg(member)
+            .status()
+            .expect("tar");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn test_n8n_backup_from_env_uses_defaults() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guards = [
+            EnvGuard::set("N8N_URL", "http://n8n.local:5678"),
+            EnvGuard::unset("N8N_API_KEY"),
+            EnvGuard::unset("BACKUP_DIR"),
+            EnvGuard::unset("RETENTION_DAYS"),
+            EnvGuard::unset("MAX_BACKUPS"),
+        ];
+
+        let backup = N8NBackup::from_env().expect("backup");
+
+        assert_eq!(backup.config.n8n_url, "http://n8n.local:5678");
+        assert!(backup.config.api_key.is_none());
+        assert_eq!(backup.config.backup_dir, PathBuf::from("/srv/backups/n8n"));
+        assert_eq!(backup.config.retention_days, 30);
+        assert_eq!(backup.config.max_backups, 10);
+    }
+
+    #[test]
+    fn test_n8n_backup_from_env_requires_n8n_url() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _unset = EnvGuard::unset("N8N_URL");
+
+        assert!(N8NBackup::from_env().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_get_workflows_unreachable_returns_error() {
+        let tmp = tempdir().expect("tempdir");
+
+        let err = offline_backup(tmp.path(), 30, 10)
+            .get_workflows()
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to get workflows"));
+    }
+
+    #[tokio::test]
+    async fn test_get_workflows_invalid_json_returns_error() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/workflows");
+            then.status(200).body("<html>login</html>");
+        });
+        let tmp = tempdir().expect("tempdir");
+
+        let err = backup_for(&server, tmp.path())
+            .get_workflows()
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to parse workflows"));
+    }
+
+    #[tokio::test]
+    async fn test_get_credentials_parses_metadata() {
+        let server = MockServer::start_async().await;
+        let creds_mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/credentials")
+                .header("X-N8N-API-KEY", "k");
+            then.status(200).json_body(json!({
+                "data": [{ "id": "c1", "name": "Slack", "type": "slackApi", "createdAt": "2025" }]
+            }));
+        });
+        let tmp = tempdir().expect("tempdir");
+
+        let creds = backup_for(&server, tmp.path())
+            .get_credentials()
+            .await
+            .unwrap();
+
+        creds_mock.assert_calls(1);
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].id, "c1");
+        assert_eq!(creds[0].name, "Slack");
+        assert_eq!(creds[0].cred_type, "slackApi");
+        assert_eq!(creds[0].extra["createdAt"], "2025");
+    }
+
+    #[tokio::test]
+    async fn test_get_credentials_invalid_json_returns_error() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/credentials");
+            then.status(200).json_body(json!({ "data": [{ "id": 1 }] }));
+        });
+        let tmp = tempdir().expect("tempdir");
+
+        let err = backup_for(&server, tmp.path())
+            .get_credentials()
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to parse credentials"));
+    }
+
+    #[tokio::test]
+    async fn test_get_credentials_unreachable_returns_empty() {
+        let tmp = tempdir().expect("tempdir");
+
+        let creds = offline_backup(tmp.path(), 30, 10)
+            .get_credentials()
+            .await
+            .unwrap();
+
+        assert!(creds.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_create_backup_without_data_archives_only_info() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/workflows");
+            then.status(200).json_body(json!({ "data": [] }));
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/credentials");
+            then.status(404);
+        });
+        let tmp = tempdir().expect("tempdir");
+
+        let archive = backup_for(&server, tmp.path())
+            .create_backup()
+            .await
+            .unwrap();
+
+        let output = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(&archive)
+            .output()
+            .expect("tar list");
+        let listing = String::from_utf8_lossy(&output.stdout);
+        assert!(listing.contains("backup_info.json"));
+        assert!(!listing.contains("workflows.json"));
+        assert!(!listing.contains("credentials_meta.json"));
+    }
+
+    #[tokio::test]
+    async fn test_create_tar_gz_missing_source_returns_error() {
+        let tmp = tempdir().expect("tempdir");
+        let backup = offline_backup(tmp.path(), 30, 10);
+
+        let err = backup
+            .create_tar_gz(&tmp.path().join("missing"), &tmp.path().join("out.tar.gz"))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to create tar archive"));
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_old_backups_removes_expired_by_age() {
+        let tmp = tempdir().expect("tempdir");
+        let expired = write_aged_file(tmp.path(), "n8n_backup_old.tar.gz", 1, 10);
+        let fresh = write_aged_file(tmp.path(), "n8n_backup_new.tar.gz", 1, 1);
+
+        offline_backup(tmp.path(), 7, 10)
+            .cleanup_old_backups()
+            .await
+            .unwrap();
+
+        assert!(!expired.exists());
+        assert!(fresh.exists());
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_old_backups_keeps_everything_within_policy() {
+        let tmp = tempdir().expect("tempdir");
+        let first = write_aged_file(tmp.path(), "n8n_backup_1.tar.gz", 1, 1);
+        let second = write_aged_file(tmp.path(), "n8n_backup_2.tar.gz", 1, 2);
+
+        offline_backup(tmp.path(), 7, 10)
+            .cleanup_old_backups()
+            .await
+            .unwrap();
+
+        assert!(first.exists());
+        assert!(second.exists());
+    }
+
+    #[tokio::test]
+    async fn test_list_backups_filters_and_sorts_newest_first() {
+        let tmp = tempdir().expect("tempdir");
+        write_aged_file(tmp.path(), "n8n_backup_old.tar.gz", 1024 * 1024, 4);
+        write_aged_file(tmp.path(), "n8n_backup_new.tar.gz", 512 * 1024, 1);
+        write_aged_file(tmp.path(), "notes.tar.gz", 1, 0);
+        write_aged_file(tmp.path(), "n8n_backup_x.zip", 1, 0);
+
+        let backups = offline_backup(tmp.path(), 30, 10)
+            .list_backups()
+            .await
+            .unwrap();
+
+        let names: Vec<String> = backups
+            .iter()
+            .map(|b| b.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["n8n_backup_new.tar.gz", "n8n_backup_old.tar.gz"]);
+        assert!((backups[0].size_mb - 0.5).abs() < 1e-9);
+        assert_eq!(backups[0].age_days, 1);
+        assert!((backups[1].size_mb - 1.0).abs() < 1e-9);
+        assert_eq!(backups[1].age_days, 4);
+    }
+
+    #[test]
+    fn test_backup_entry_display_shows_name_size_and_age() {
+        let entry = BackupEntry {
+            path: PathBuf::from("/backups/n8n_backup_20250101_000000.tar.gz"),
+            modified: Utc::now(),
+            size_mb: 1.5,
+            age_days: 3,
+        };
+
+        assert_eq!(
+            entry.to_string(),
+            "• n8n_backup_20250101_000000.tar.gz (1.50 MB, 3 days old)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_backup_missing_file_returns_error() {
+        let tmp = tempdir().expect("tempdir");
+
+        let err = offline_backup(tmp.path(), 30, 10)
+            .restore_backup(&tmp.path().join("absent.tar.gz"))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Backup file not found"));
+    }
+
+    #[tokio::test]
+    async fn test_restore_backup_corrupt_archive_returns_error_and_cleans_up() {
+        let tmp = tempdir().expect("tempdir");
+        let corrupt = tmp.path().join("n8n_backup_bad.tar.gz");
+        std::fs::write(&corrupt, b"not a tarball").expect("write");
+
+        let err = offline_backup(tmp.path(), 30, 10)
+            .restore_backup(&corrupt)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to extract tar archive"));
+        assert!(!tmp.path().join("restore_temp").exists());
+    }
+
+    #[tokio::test]
+    async fn test_restore_backup_without_backup_dir_returns_error() {
+        let tmp = tempdir().expect("tempdir");
+        let source = tmp.path().join("source");
+        std::fs::create_dir_all(source.join("unrelated")).expect("mkdir");
+        let archive = tmp.path().join("foreign.tar.gz");
+        tar_dir(&archive, &source, "unrelated");
+
+        let err = offline_backup(tmp.path(), 30, 10)
+            .restore_backup(&archive)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("No backup data found in archive"));
+        assert!(
+            !tmp.path().join("restore_temp").exists(),
+            "restore_temp must be removed after a failed restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_backup_without_workflows_file_succeeds() {
+        let tmp = tempdir().expect("tempdir");
+        let source = tmp.path().join("source");
+        let backup_dir = source.join("n8n_backup_20250101_000000");
+        std::fs::create_dir_all(&backup_dir).expect("mkdir");
+        std::fs::write(backup_dir.join("backup_info.json"), b"{}").expect("write");
+        let archive = tmp.path().join("n8n_backup_20250101_000000.tar.gz");
+        tar_dir(&archive, &source, "n8n_backup_20250101_000000");
+
+        offline_backup(tmp.path(), 30, 10)
+            .restore_backup(&archive)
+            .await
+            .unwrap();
+
+        assert!(!tmp.path().join("restore_temp").exists());
     }
 }

@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::session::{get_client, SessionLock};
 use chrono::{DateTime, Utc};
-use futures::stream::{self, StreamExt};
-use grammers_client::peer::Peer;
-use grammers_client::Client;
 use serde::Serialize;
+
+use super::list_chats::{fetch_dialogs, ChatInfo};
 
 const DEFAULT_PARALLEL_FETCH: usize = 8;
 const _: () = assert!(DEFAULT_PARALLEL_FETCH > 0);
@@ -50,15 +49,6 @@ impl OutputFormat {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PendingChat {
-    title: String,
-    id: i64,
-    unread: i32,
-    chat_type: String,
-    peer: Peer,
-}
-
 /// Main CLI entry point.
 pub async fn run(limit: usize, format: &str, output: Option<PathBuf>) -> Result<()> {
     let fmt = OutputFormat::parse(format)?;
@@ -66,17 +56,29 @@ pub async fn run(limit: usize, format: &str, output: Option<PathBuf>) -> Result<
     let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
-    let mut dialogs = fetch_dialogs(&client, limit).await?;
+    let chats = fetch_dialogs(&client, limit, DEFAULT_PARALLEL_FETCH).await?;
+    let mut dialogs: Vec<DialogInfo> = chats.into_iter().map(dialog_info).collect();
     sort_dialogs(&mut dialogs);
 
-    match fmt {
-        OutputFormat::Table => print_table(&dialogs),
-        OutputFormat::Json => print_json(&dialogs)?,
-        OutputFormat::Yaml => print_yaml(&dialogs)?,
+    output_dialogs(&dialogs, fmt, output.as_deref())
+}
+
+fn dialog_info(chat: ChatInfo) -> DialogInfo {
+    DialogInfo {
+        title: chat.title,
+        id: chat.id,
+        chat_type: chat.chat_type,
+        unread: chat.unread,
+        last_message: Some(chat.last_message),
     }
+}
+
+/// Print the dialogs and, when `output` is set, save them there in the same format.
+fn output_dialogs(dialogs: &[DialogInfo], fmt: OutputFormat, output: Option<&Path>) -> Result<()> {
+    print!("{}", console_output(dialogs, fmt)?);
 
     if let Some(path) = output {
-        persist(&path, fmt, &dialogs)?;
+        persist(path, fmt, dialogs)?;
         println!("Сохранено: {}", path.display());
     }
 
@@ -92,44 +94,24 @@ fn sort_dialogs(dialogs: &mut [DialogInfo]) {
     });
 }
 
-fn print_table(dialogs: &[DialogInfo]) {
-    println!("Диалоги: {}\n", dialogs.len());
-    println!(
-        "{:<4} {:<16} {:<9} {:<12} Последнее сообщение | Заголовок",
-        "#", "ID", "Тип", "Непрочитано"
-    );
-    println!("{}", "-".repeat(80));
+/// Console text: a table gets a dialog count header, JSON and YAML a trailing newline.
+fn console_output(dialogs: &[DialogInfo], fmt: OutputFormat) -> Result<String> {
+    let rendered = render(dialogs, fmt)?;
+    Ok(match fmt {
+        OutputFormat::Table => format!("Диалоги: {}\n\n{}", dialogs.len(), rendered),
+        OutputFormat::Json | OutputFormat::Yaml => format!("{rendered}\n"),
+    })
+}
 
-    for (idx, dialog) in dialogs.iter().enumerate() {
-        let ts = dialog
-            .last_message
-            .map(|d| d.format("%d.%m.%Y %H:%M").to_string())
-            .unwrap_or_else(|| "-".to_string());
-
-        println!(
-            "{:<4} {:<16} {:<9} {:<12} {} | {}",
-            idx + 1,
-            dialog.id,
-            dialog.chat_type,
-            dialog.unread,
-            ts,
-            dialog.title
-        );
+fn render(dialogs: &[DialogInfo], fmt: OutputFormat) -> Result<String> {
+    match fmt {
+        OutputFormat::Table => Ok(render_table(dialogs)),
+        OutputFormat::Json => serde_json::to_string_pretty(dialogs)
+            .map_err(|e| Error::SerializationError(e.to_string())),
+        OutputFormat::Yaml => {
+            serde_yaml::to_string(dialogs).map_err(|e| Error::SerializationError(e.to_string()))
+        }
     }
-}
-
-fn print_json(dialogs: &[DialogInfo]) -> Result<()> {
-    let payload = serde_json::to_string_pretty(dialogs)
-        .map_err(|e| Error::SerializationError(e.to_string()))?;
-    println!("{payload}");
-    Ok(())
-}
-
-fn print_yaml(dialogs: &[DialogInfo]) -> Result<()> {
-    let payload =
-        serde_yaml::to_string(dialogs).map_err(|e| Error::SerializationError(e.to_string()))?;
-    println!("{payload}");
-    Ok(())
 }
 
 fn persist(path: &Path, fmt: OutputFormat, dialogs: &[DialogInfo]) -> Result<()> {
@@ -137,16 +119,7 @@ fn persist(path: &Path, fmt: OutputFormat, dialogs: &[DialogInfo]) -> Result<()>
         fs::create_dir_all(parent)?;
     }
 
-    let payload = match fmt {
-        OutputFormat::Table => render_table(dialogs),
-        OutputFormat::Json => serde_json::to_string_pretty(dialogs)
-            .map_err(|e| Error::SerializationError(e.to_string()))?,
-        OutputFormat::Yaml => {
-            serde_yaml::to_string(dialogs).map_err(|e| Error::SerializationError(e.to_string()))?
-        }
-    };
-
-    fs::write(path, payload)?;
+    fs::write(path, render(dialogs, fmt)?)?;
     Ok(())
 }
 
@@ -177,150 +150,6 @@ fn render_table(dialogs: &[DialogInfo]) -> String {
     }
 
     out
-}
-
-async fn fetch_dialogs(client: &Client, limit: usize) -> Result<Vec<DialogInfo>> {
-    let mut chat_activity: Vec<DialogInfo> = Vec::new();
-    let mut pending: Vec<PendingChat> = Vec::new();
-    let mut dialogs = client.iter_dialogs();
-
-    let mut count = 0;
-    while let Some(dialog) = dialogs.next().await? {
-        let peer = dialog.peer.clone();
-        let Some(chat_type) = classify_peer(&peer) else {
-            continue;
-        };
-
-        let title = chat_title(&peer);
-        let id = peer_id(&peer);
-        let unread = extract_unread_count(&dialog);
-
-        if let Some(last_message) = dialog.last_message.as_ref() {
-            chat_activity.push(DialogInfo {
-                title,
-                id,
-                last_message: Some(last_message.date()),
-                unread,
-                chat_type: chat_type.to_string(),
-            });
-        } else {
-            pending.push(PendingChat {
-                title,
-                id,
-                unread,
-                chat_type: chat_type.to_string(),
-                peer,
-            });
-        }
-
-        count += 1;
-        if count >= limit {
-            break;
-        }
-    }
-
-    if !pending.is_empty() {
-        let mut fetched =
-            fetch_missing_last_messages(client, pending, DEFAULT_PARALLEL_FETCH).await;
-        chat_activity.append(&mut fetched);
-    }
-
-    Ok(chat_activity)
-}
-
-fn classify_peer(peer: &Peer) -> Option<&'static str> {
-    match peer {
-        Peer::Channel(_) => Some("channel"),
-        Peer::Group(_) => Some("group"),
-        Peer::User(user) => {
-            let is_bot = match &user.raw {
-                grammers_tl_types::enums::User::User(u) => u.bot,
-                grammers_tl_types::enums::User::Empty(_) => false,
-            };
-            if is_bot {
-                None
-            } else {
-                Some("user")
-            }
-        }
-    }
-}
-
-fn chat_title(chat: &Peer) -> String {
-    match chat {
-        Peer::Channel(c) => c.title().to_string(),
-        Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-        Peer::User(u) => u.full_name(),
-    }
-}
-
-fn peer_id(chat: &Peer) -> i64 {
-    match chat {
-        Peer::Channel(c) => c.raw.id,
-        Peer::Group(g) => match &g.raw {
-            grammers_tl_types::enums::Chat::Empty(c) => c.id,
-            grammers_tl_types::enums::Chat::Chat(c) => c.id,
-            grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-            grammers_tl_types::enums::Chat::Channel(c) => c.id,
-            grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-        },
-        Peer::User(u) => u.raw.id(),
-    }
-}
-
-fn extract_unread_count(dialog: &grammers_client::peer::Dialog) -> i32 {
-    match &dialog.raw {
-        grammers_tl_types::enums::Dialog::Dialog(d) => d.unread_count,
-        grammers_tl_types::enums::Dialog::Folder(folder) => {
-            folder.unread_muted_messages_count + folder.unread_unmuted_messages_count
-        }
-    }
-}
-
-async fn fetch_missing_last_messages(
-    client: &Client,
-    pending: Vec<PendingChat>,
-    parallel_fetch: usize,
-) -> Vec<DialogInfo> {
-    let concurrency = parallel_fetch.max(1);
-
-    stream::iter(pending.into_iter().map(|chat| {
-        let client = client.clone();
-        async move {
-            let reference = match crate::chat::peer_ref(&chat.peer).await {
-                Ok(reference) => reference,
-                Err(err) => {
-                    eprintln!(
-                        "Не удалось загрузить последнее сообщение для {}: {}",
-                        chat.title, err
-                    );
-                    return None;
-                }
-            };
-            let mut messages = client.iter_messages(reference);
-            match messages.next().await.transpose() {
-                Some(Ok(msg)) => Some(DialogInfo {
-                    title: chat.title,
-                    id: chat.id,
-                    last_message: Some(msg.date()),
-                    unread: chat.unread,
-                    chat_type: chat.chat_type,
-                }),
-                Some(Err(err)) => {
-                    eprintln!(
-                        "Не удалось загрузить последнее сообщение для {}: {}",
-                        chat.title, err
-                    );
-                    None
-                }
-                None => None,
-            }
-        }
-    }))
-    .buffer_unordered(concurrency)
-    .filter_map(|res| async move { res })
-    .collect()
-    .await
 }
 
 #[cfg(test)]
@@ -441,5 +270,119 @@ mod tests {
         assert!(json.contains("Test"));
         assert!(json.contains("channel"));
         assert!(!json.contains("last_message")); // skip_serializing_if = None
+    }
+
+    // --- group C2 tests ---
+
+    use chrono::TimeZone;
+
+    fn sample_dialogs() -> Vec<DialogInfo> {
+        vec![
+            DialogInfo {
+                title: "News".to_string(),
+                id: 10,
+                chat_type: "channel".to_string(),
+                unread: 2,
+                last_message: Utc.with_ymd_and_hms(2024, 5, 1, 9, 30, 0).single(),
+            },
+            DialogInfo {
+                title: "Quiet".to_string(),
+                id: 11,
+                chat_type: "user".to_string(),
+                unread: 0,
+                last_message: None,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_run_rejects_unknown_format_before_touching_the_session() {
+        let err = run(5, "xml", None).await.expect_err("xml is unsupported");
+
+        assert!(matches!(err, Error::InvalidArgument(ref msg) if msg.contains("'xml'")));
+    }
+
+    #[test]
+    fn test_dialog_info_from_chat_keeps_every_field() {
+        let last_message = Utc.with_ymd_and_hms(2024, 5, 1, 9, 30, 0).unwrap();
+
+        let info = dialog_info(ChatInfo {
+            title: "News".to_string(),
+            id: 10,
+            last_message,
+            unread: 2,
+            chat_type: "channel".to_string(),
+        });
+
+        assert_eq!(info.title, "News");
+        assert_eq!(info.id, 10);
+        assert_eq!(info.chat_type, "channel");
+        assert_eq!(info.unread, 2);
+        assert_eq!(info.last_message, Some(last_message));
+    }
+
+    #[test]
+    fn test_sort_dialogs_keeps_undated_dialogs_in_place_relative_to_each_other() {
+        let mut dialogs = sample_dialogs();
+        dialogs.reverse();
+        dialogs.push(DialogInfo {
+            title: "Silent".to_string(),
+            ..sample_dialogs().remove(1)
+        });
+
+        sort_dialogs(&mut dialogs);
+
+        let titles: Vec<&str> = dialogs.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["News", "Quiet", "Silent"]);
+    }
+
+    #[test]
+    fn test_console_output_table_has_count_header_and_dash_for_missing_date() {
+        let output = console_output(&sample_dialogs(), OutputFormat::Table).unwrap();
+
+        assert!(output.starts_with("Диалоги: 2\n\n#"));
+        assert!(output.contains("01.05.2024 09:30 | News\n"));
+        assert!(output.ends_with("- | Quiet\n"));
+    }
+
+    #[test]
+    fn test_console_output_json_and_yaml_end_with_newline() {
+        let json = console_output(&sample_dialogs(), OutputFormat::Json).unwrap();
+        let yaml = console_output(&sample_dialogs(), OutputFormat::Yaml).unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed[0]["title"], "News");
+        assert!(parsed[1].get("last_message").is_none());
+        assert!(json.ends_with("}\n]\n"));
+        assert!(yaml.starts_with("- title: News\n"));
+        assert!(yaml.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn test_output_dialogs_saves_each_format_under_new_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let dialogs = sample_dialogs();
+
+        for (fmt, name) in [
+            (OutputFormat::Table, "table.txt"),
+            (OutputFormat::Json, "dialogs.json"),
+            (OutputFormat::Yaml, "dialogs.yml"),
+        ] {
+            let path = dir.path().join("nested").join(name);
+            output_dialogs(&dialogs, fmt, Some(&path)).unwrap();
+
+            let saved = fs::read_to_string(&path).unwrap();
+            assert_eq!(saved, render(&dialogs, fmt).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_output_dialogs_reports_unwritable_path() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = output_dialogs(&sample_dialogs(), OutputFormat::Yaml, Some(dir.path()))
+            .expect_err("a directory is not a file");
+
+        assert!(matches!(err, Error::IoError(_)), "{err:?}");
     }
 }

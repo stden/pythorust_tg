@@ -134,18 +134,7 @@ impl BotAnalytics {
             .query("SELECT DISTINCT bot_name FROM bot_messages")
             .await?;
 
-        let mut all_bots: HashSet<String> = session_bots.into_iter().collect();
-        all_bots.extend(message_bots);
-
-        if all_bots.is_empty() {
-            return Err(Error::InvalidArgument(
-                "No bots found in database".to_string(),
-            ));
-        }
-
-        let mut bots: Vec<String> = all_bots.into_iter().collect();
-        bots.sort();
-        Ok(bots)
+        merge_bot_names(session_bots, message_bots)
     }
 
     /// Fetch sessions from database.
@@ -156,23 +145,7 @@ impl BotAnalytics {
     ) -> Result<Vec<SessionStats>> {
         let mut conn = self.pool.get_conn().await?;
 
-        let placeholders = bot_names.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            r#"
-            SELECT id, user_id, bot_name, state, is_active, session_start, session_end
-            FROM bot_sessions
-            WHERE bot_name IN ({})
-              AND session_start >= ?
-            ORDER BY session_start ASC
-            "#,
-            placeholders
-        );
-
-        let start_str = start_dt.format("%Y-%m-%d %H:%M:%S").to_string();
-        let mut params: Vec<mysql_async::Value> =
-            bot_names.iter().map(|b| b.clone().into()).collect();
-        params.push(start_str.into());
-
+        let (sql, params) = sessions_query(bot_names, start_dt);
         let rows: Vec<Row> = conn.exec(&sql, params).await?;
 
         let sessions = rows
@@ -202,23 +175,7 @@ impl BotAnalytics {
     ) -> Result<Vec<MessageRow>> {
         let mut conn = self.pool.get_conn().await?;
 
-        let placeholders = bot_names.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            r#"
-            SELECT user_id, bot_name, direction, message_text, created_at
-            FROM bot_messages
-            WHERE bot_name IN ({})
-              AND created_at >= ?
-            ORDER BY created_at ASC
-            "#,
-            placeholders
-        );
-
-        let start_str = start_dt.format("%Y-%m-%d %H:%M:%S").to_string();
-        let mut params: Vec<mysql_async::Value> =
-            bot_names.iter().map(|b| b.clone().into()).collect();
-        params.push(start_str.into());
-
+        let (sql, params) = messages_query(bot_names, start_dt);
         let rows: Vec<Row> = conn.exec(&sql, params).await?;
 
         let messages = rows
@@ -251,19 +208,7 @@ impl BotAnalytics {
     ) -> Result<HashMap<String, HashMap<i64, DateTime<Utc>>>> {
         let mut conn = self.pool.get_conn().await?;
 
-        let placeholders = bot_names.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            r#"
-            SELECT bot_name, user_id, MIN(created_at) AS first_message
-            FROM bot_messages
-            WHERE bot_name IN ({})
-            GROUP BY bot_name, user_id
-            "#,
-            placeholders
-        );
-
-        let params: Vec<mysql_async::Value> = bot_names.iter().map(|b| b.clone().into()).collect();
-
+        let (sql, params) = first_messages_query(bot_names);
         let rows: Vec<Row> = conn.exec(&sql, params).await?;
 
         let mut result: HashMap<String, HashMap<i64, DateTime<Utc>>> = HashMap::new();
@@ -309,13 +254,13 @@ impl BotAnalytics {
         }
     }
 
-    /// Compute retention metrics.
+    /// Compute retention metrics as of `today`.
     fn compute_retention(
         messages_by_user: &HashMap<i64, Vec<&MessageRow>>,
         first_message_map: &HashMap<i64, DateTime<Utc>>,
         window_start: DateTime<Utc>,
+        today: NaiveDate,
     ) -> (RetentionStats, RetentionStats) {
-        let today = Utc::now().date_naive();
         let mut d1_base = 0u32;
         let mut d1_return = 0u32;
         let mut d7_base = 0u32;
@@ -412,8 +357,12 @@ impl BotAnalytics {
         daily.sort_by_key(|d| d.date);
 
         // Retention
-        let (retention_d1, retention_d7) =
-            Self::compute_retention(messages_by_user, first_message_map, window_start);
+        let (retention_d1, retention_d7) = Self::compute_retention(
+            messages_by_user,
+            first_message_map,
+            window_start,
+            Utc::now().date_naive(),
+        );
 
         // New users
         let new_users = first_message_map
@@ -482,6 +431,20 @@ impl BotAnalytics {
         let messages = self.fetch_messages(&bots, window_start - grace).await?;
         let first_message_map = self.fetch_first_message_map(&bots).await?;
 
+        Ok(self.aggregate(&bots, sessions, &messages, &first_message_map, window_start))
+    }
+
+    /// Attach messages to their sessions and build metrics for every bot.
+    fn aggregate(
+        &self,
+        bots: &[String],
+        sessions: Vec<SessionStats>,
+        messages: &[MessageRow],
+        first_message_map: &HashMap<String, HashMap<i64, DateTime<Utc>>>,
+        window_start: DateTime<Utc>,
+    ) -> HashMap<String, BotMetrics> {
+        let grace = Duration::seconds(GRACE_SECONDS);
+
         // Group sessions by bot and user
         let mut session_lookup: HashMap<String, HashMap<i64, Vec<SessionStats>>> = HashMap::new();
         for session in sessions {
@@ -504,7 +467,7 @@ impl BotAnalytics {
         let mut messages_by_bot_user: HashMap<String, HashMap<i64, Vec<&MessageRow>>> =
             HashMap::new();
 
-        for msg in &messages {
+        for msg in messages {
             messages_by_bot_user
                 .entry(msg.bot_name.clone())
                 .or_default()
@@ -541,7 +504,7 @@ impl BotAnalytics {
 
         // Build metrics for each bot
         let mut metrics = HashMap::new();
-        for bot in &bots {
+        for bot in bots {
             let bot_sessions: Vec<SessionStats> = session_lookup
                 .get(bot)
                 .map(|user_sessions| {
@@ -561,7 +524,7 @@ impl BotAnalytics {
             );
         }
 
-        Ok(metrics)
+        metrics
     }
 
     /// Render markdown report.
@@ -676,6 +639,92 @@ struct MessageRow {
     direction: String,
     message_text: Option<String>,
     created_at: DateTime<Utc>,
+}
+
+/// Union of bot names from sessions and messages, deduplicated and sorted.
+fn merge_bot_names(session_bots: Vec<String>, message_bots: Vec<String>) -> Result<Vec<String>> {
+    let mut all_bots: HashSet<String> = session_bots.into_iter().collect();
+    all_bots.extend(message_bots);
+
+    if all_bots.is_empty() {
+        return Err(Error::InvalidArgument(
+            "No bots found in database".to_string(),
+        ));
+    }
+
+    let mut bots: Vec<String> = all_bots.into_iter().collect();
+    bots.sort();
+    Ok(bots)
+}
+
+/// `?,?,…` placeholders for `bot_name IN (…)` and the matching parameters.
+fn bot_name_filter(bot_names: &[String]) -> (String, Vec<mysql_async::Value>) {
+    let placeholders = vec!["?"; bot_names.len()].join(",");
+    let params = bot_names.iter().map(|b| b.clone().into()).collect();
+    (placeholders, params)
+}
+
+/// Bot-name filter with `start_dt` appended as a MySQL DATETIME parameter.
+fn window_filter(
+    bot_names: &[String],
+    start_dt: DateTime<Utc>,
+) -> (String, Vec<mysql_async::Value>) {
+    let (placeholders, mut params) = bot_name_filter(bot_names);
+    params.push(start_dt.format("%Y-%m-%d %H:%M:%S").to_string().into());
+    (placeholders, params)
+}
+
+/// SQL and parameters for sessions of `bot_names` started at or after `start_dt`.
+fn sessions_query(
+    bot_names: &[String],
+    start_dt: DateTime<Utc>,
+) -> (String, Vec<mysql_async::Value>) {
+    let (placeholders, params) = window_filter(bot_names, start_dt);
+    let sql = format!(
+        r#"
+            SELECT id, user_id, bot_name, state, is_active, session_start, session_end
+            FROM bot_sessions
+            WHERE bot_name IN ({})
+              AND session_start >= ?
+            ORDER BY session_start ASC
+            "#,
+        placeholders
+    );
+    (sql, params)
+}
+
+/// SQL and parameters for messages of `bot_names` created at or after `start_dt`.
+fn messages_query(
+    bot_names: &[String],
+    start_dt: DateTime<Utc>,
+) -> (String, Vec<mysql_async::Value>) {
+    let (placeholders, params) = window_filter(bot_names, start_dt);
+    let sql = format!(
+        r#"
+            SELECT user_id, bot_name, direction, message_text, created_at
+            FROM bot_messages
+            WHERE bot_name IN ({})
+              AND created_at >= ?
+            ORDER BY created_at ASC
+            "#,
+        placeholders
+    );
+    (sql, params)
+}
+
+/// SQL and parameters for the first message time of every user of `bot_names`.
+fn first_messages_query(bot_names: &[String]) -> (String, Vec<mysql_async::Value>) {
+    let (placeholders, params) = bot_name_filter(bot_names);
+    let sql = format!(
+        r#"
+            SELECT bot_name, user_id, MIN(created_at) AS first_message
+            FROM bot_messages
+            WHERE bot_name IN ({})
+            GROUP BY bot_name, user_id
+            "#,
+        placeholders
+    );
+    (sql, params)
 }
 
 #[cfg(test)]
@@ -1112,5 +1161,433 @@ mod tests {
     #[test]
     fn test_grace_seconds_constant() {
         assert_eq!(GRACE_SECONDS, 30);
+    }
+
+    fn analytics() -> BotAnalytics {
+        BotAnalytics::new(crate::test_support::unreachable_mysql_pool())
+    }
+
+    fn utc(day: u32, hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2024, 3, day, hour, minute, 0)
+            .single()
+            .expect("valid timestamp")
+    }
+
+    fn date(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2024, 3, day).expect("valid date")
+    }
+
+    fn message(
+        user_id: i64,
+        bot: &str,
+        direction: &str,
+        text: Option<&str>,
+        created_at: DateTime<Utc>,
+    ) -> MessageRow {
+        MessageRow {
+            user_id,
+            bot_name: bot.to_string(),
+            direction: direction.to_string(),
+            message_text: text.map(str::to_string),
+            created_at,
+        }
+    }
+
+    fn by_user(messages: &[MessageRow]) -> HashMap<i64, Vec<&MessageRow>> {
+        let mut grouped: HashMap<i64, Vec<&MessageRow>> = HashMap::new();
+        for msg in messages {
+            grouped.entry(msg.user_id).or_default().push(msg);
+        }
+        grouped
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn test_contains_phone_detects_formatted_number() {
+        let analytics = analytics();
+        assert!(analytics.contains_phone(&Some("звоните +7 (999) 123-45-67".to_string())));
+        assert!(analytics.contains_phone(&Some("89991234567".to_string())));
+    }
+
+    #[test]
+    fn test_contains_phone_rejects_short_numbers_and_missing_text() {
+        let analytics = analytics();
+        assert!(!analytics.contains_phone(&None));
+        assert!(!analytics.contains_phone(&Some("room 42, floor 3".to_string())));
+        assert!(!analytics.contains_phone(&Some("123456789".to_string())));
+    }
+
+    #[test]
+    fn test_contains_phone_long_digit_run_falls_back_to_regex() {
+        // 16 digits is outside the 10..=15 digit window, but the regex still matches.
+        let analytics = analytics();
+        assert!(analytics.contains_phone(&Some("1234 5678 9012 3456".to_string())));
+    }
+
+    #[test]
+    fn test_compute_retention_counts_returning_users() {
+        let window_start = utc(1, 0, 0);
+        let messages = vec![
+            message(1, "bot", "incoming", Some("hi"), utc(2, 10, 0)),
+            message(1, "bot", "incoming", Some("again"), utc(3, 9, 0)),
+            message(1, "bot", "incoming", Some("week"), utc(9, 9, 0)),
+            message(2, "bot", "incoming", Some("hi"), utc(2, 11, 0)),
+        ];
+        let first = HashMap::from([
+            (1, utc(2, 10, 0)),
+            (2, utc(2, 11, 0)),
+            // First seen before the window: excluded from both cohorts.
+            (3, Utc.with_ymd_and_hms(2024, 2, 1, 0, 0, 0).unwrap()),
+        ]);
+
+        let (d1, d7) =
+            BotAnalytics::compute_retention(&by_user(&messages), &first, window_start, date(20));
+
+        assert_eq!((d1.base, d1.returned), (2, 1));
+        assert_close(d1.rate, 50.0);
+        assert_eq!((d7.base, d7.returned), (2, 1));
+        assert_close(d7.rate, 50.0);
+    }
+
+    #[test]
+    fn test_compute_retention_skips_target_days_in_future() {
+        let messages = vec![message(1, "bot", "incoming", Some("hi"), utc(9, 10, 0))];
+        let first = HashMap::from([
+            // D1 target is "today" (eligible), D7 target is in the future.
+            (1, utc(9, 10, 0)),
+            // First seen today: no cohort is eligible yet.
+            (2, utc(10, 8, 0)),
+        ]);
+
+        let (d1, d7) =
+            BotAnalytics::compute_retention(&by_user(&messages), &first, utc(1, 0, 0), date(10));
+
+        assert_eq!((d1.base, d1.returned), (1, 0));
+        assert_close(d1.rate, 0.0);
+        assert_eq!((d7.base, d7.returned), (0, 0));
+        assert_close(d7.rate, 0.0);
+    }
+
+    #[test]
+    fn test_compute_retention_user_without_messages_counts_in_base_only() {
+        let first = HashMap::from([(7, utc(1, 12, 0))]);
+
+        let (d1, d7) =
+            BotAnalytics::compute_retention(&HashMap::new(), &first, utc(1, 0, 0), date(30));
+
+        assert_eq!((d1.base, d1.returned), (1, 0));
+        assert_eq!((d7.base, d7.returned), (1, 0));
+    }
+
+    fn session(id: i64, start: DateTime<Utc>, non_command_in: u32, phone: bool) -> SessionStats {
+        let mut stats = SessionStats::new(id, id, "bot".to_string(), start, None);
+        stats.non_command_in = non_command_in;
+        stats.messages_in = non_command_in + 1;
+        stats.messages_out = 2;
+        stats.phone_shared = phone;
+        stats
+    }
+
+    #[test]
+    fn test_build_metrics_computes_funnel_rates_and_daily_breakdown() {
+        let sessions = vec![
+            session(1, utc(5, 10, 0), 0, false),
+            session(2, utc(5, 12, 0), 1, false),
+            session(3, utc(4, 9, 0), 2, true),
+            session(4, utc(4, 18, 0), 3, false),
+        ];
+        let messages = vec![
+            message(1, "bot", "incoming", Some("a"), utc(4, 9, 0)),
+            message(2, "bot", "incoming", Some("b"), utc(5, 12, 0)),
+        ];
+        let window_start = utc(1, 0, 0);
+        let first = HashMap::from([
+            (1, utc(4, 9, 0)),
+            (2, utc(5, 12, 0)),
+            (3, Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()),
+        ]);
+
+        let metrics =
+            analytics().build_metrics(&sessions, &by_user(&messages), &first, window_start);
+
+        assert_eq!(metrics.sessions, 4);
+        assert_eq!(metrics.engaged, 3);
+        assert_eq!(metrics.multi_turn, 2);
+        assert_eq!(metrics.converted, 1);
+        assert_close(metrics.conversion_rate, 25.0);
+        assert_close(metrics.engaged_rate, 75.0);
+        assert_close(metrics.multi_rate, 200.0 / 3.0);
+        assert_close(metrics.avg_user_messages, 2.5);
+        assert_close(metrics.avg_bot_messages, 2.0);
+        assert_eq!(metrics.new_users, 2);
+        assert_eq!(metrics.active_users, 2);
+
+        let daily: Vec<_> = metrics
+            .daily
+            .iter()
+            .map(|d| (d.date, d.sessions, d.conversions))
+            .collect();
+        assert_eq!(daily, vec![(date(4), 2, 1), (date(5), 2, 0)]);
+    }
+
+    #[test]
+    fn test_build_metrics_without_sessions_has_zero_rates() {
+        let metrics =
+            analytics().build_metrics(&[], &HashMap::new(), &HashMap::new(), utc(1, 0, 0));
+
+        assert_eq!(metrics.sessions, 0);
+        assert_close(metrics.conversion_rate, 0.0);
+        assert_close(metrics.engaged_rate, 0.0);
+        assert_close(metrics.multi_rate, 0.0);
+        assert_close(metrics.avg_user_messages, 0.0);
+        assert_close(metrics.avg_bot_messages, 0.0);
+        assert!(metrics.daily.is_empty());
+    }
+
+    #[test]
+    fn test_aggregate_attaches_messages_to_matching_sessions() {
+        let start = utc(5, 10, 0);
+        let first_session =
+            SessionStats::new(1, 100, "alpha".to_string(), start, Some(utc(5, 11, 0)));
+        let open_session = SessionStats::new(2, 100, "alpha".to_string(), utc(5, 12, 0), None);
+        let messages = vec![
+            // Inside the grace period before the first session: counted, but a command.
+            message(
+                100,
+                "alpha",
+                "incoming",
+                Some("/start"),
+                start - Duration::seconds(10),
+            ),
+            message(100, "alpha", "incoming", Some("hello"), utc(5, 10, 5)),
+            message(
+                100,
+                "alpha",
+                "outgoing",
+                Some("hi! how can I help?"),
+                utc(5, 10, 6),
+            ),
+            // Between the two sessions: attached to none.
+            message(100, "alpha", "incoming", Some("lost"), utc(5, 11, 30)),
+            message(
+                100,
+                "alpha",
+                "incoming",
+                Some("+7 999 123 45 67"),
+                utc(5, 13, 0),
+            ),
+            // A user of the same bot without any session is active but not attached.
+            message(300, "alpha", "incoming", Some("anyone?"), utc(5, 10, 30)),
+            // Another bot's user without sessions only affects active users.
+            message(200, "beta", "incoming", Some("hey"), utc(5, 9, 0)),
+        ];
+        let first_map = HashMap::from([
+            ("alpha".to_string(), HashMap::from([(100, utc(5, 9, 59))])),
+            ("beta".to_string(), HashMap::from([(200, utc(5, 9, 0))])),
+        ]);
+        let bots = ["alpha", "beta", "gamma"].map(String::from);
+
+        let metrics = analytics().aggregate(
+            &bots,
+            vec![open_session, first_session],
+            &messages,
+            &first_map,
+            utc(1, 0, 0),
+        );
+
+        let alpha = &metrics["alpha"];
+        assert_eq!(alpha.sessions, 2);
+        assert_eq!(alpha.engaged, 2);
+        assert_eq!(alpha.multi_turn, 0);
+        assert_eq!(alpha.converted, 1);
+        assert_close(alpha.avg_user_messages, 1.5);
+        assert_close(alpha.avg_bot_messages, 0.5);
+        assert_eq!(alpha.active_users, 2);
+        assert_eq!(alpha.new_users, 1);
+
+        let beta = &metrics["beta"];
+        assert_eq!(beta.sessions, 0);
+        assert_eq!(beta.active_users, 1);
+
+        let gamma = &metrics["gamma"];
+        assert_eq!(gamma.sessions, 0);
+        assert_eq!(gamma.active_users, 0);
+        assert_eq!(gamma.new_users, 0);
+    }
+
+    fn sample_metrics(sessions: u32, daily: Vec<DailyStats>) -> BotMetrics {
+        BotMetrics {
+            sessions,
+            engaged: 8,
+            multi_turn: 4,
+            converted: 2,
+            conversion_rate: 20.0,
+            engaged_rate: 80.0,
+            multi_rate: 50.0,
+            avg_user_messages: 3.3,
+            avg_bot_messages: 4.0,
+            new_users: 6,
+            active_users: 9,
+            retention_d1: RetentionStats {
+                base: 4,
+                returned: 1,
+                rate: 25.0,
+            },
+            retention_d7: RetentionStats {
+                base: 2,
+                returned: 0,
+                rate: 0.0,
+            },
+            daily,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_render_markdown_writes_sorted_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("reports").join("dashboard.md");
+        let daily = vec![
+            DailyStats {
+                date: date(1),
+                sessions: 4,
+                conversions: 1,
+            },
+            DailyStats {
+                date: date(2),
+                sessions: 0,
+                conversions: 0,
+            },
+        ];
+        let metrics = HashMap::from([
+            ("beta".to_string(), sample_metrics(10, daily)),
+            ("alpha".to_string(), sample_metrics(10, Vec::new())),
+        ]);
+
+        BotAnalytics::render_markdown(&metrics, 7, &output)
+            .await
+            .expect("render report");
+
+        let report = std::fs::read_to_string(&output).expect("read report");
+        assert!(report.starts_with("# Bot Analytics Dashboard (last 7 days)\n"));
+        let alpha = report.find("## alpha").expect("alpha section");
+        let beta = report.find("## beta").expect("beta section");
+        assert!(alpha < beta, "bots must be sorted by name");
+        assert!(report
+            .contains("- Sessions: 10 | Engaged: 8 (80.0%) | Multi-turn: 4 (50.0% от engaged)"));
+        assert!(report.contains("- Conversions (phone shared): 2 (20.0% of sessions)"));
+        assert!(report.contains(
+            "- Users: new 6, active 9, avg user msgs/session 3.3, avg bot msgs/session 4.0"
+        ));
+        assert!(report.contains("- Retention: D1 25.0% (1/4), D7 0.0% (0/2)"));
+        assert!(report.contains("| Start | 10 | 100% |"));
+        assert!(report.contains("| Phone shared | 2 | 20.0% |"));
+        assert_eq!(report.matches("**Daily conversion**").count(), 1);
+        assert!(report[beta..].contains("**Daily conversion**"));
+        assert!(report.contains("| 2024-03-01 | 4 | 1 | 25.0% |"));
+        assert!(report.contains("| 2024-03-02 | 0 | 0 | 0.0% |"));
+    }
+
+    #[tokio::test]
+    async fn test_render_markdown_reports_write_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The output path is an existing directory, so the write must fail.
+        let result = BotAnalytics::render_markdown(&HashMap::new(), 1, dir.path()).await;
+
+        assert!(matches!(result, Err(Error::IoError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_render_markdown_empty_path_reports_io_error() {
+        // An empty path has no parent directory to create; the write itself fails.
+        let result = BotAnalytics::render_markdown(&HashMap::new(), 1, Path::new("")).await;
+
+        assert!(matches!(result, Err(Error::IoError(_))));
+    }
+
+    #[test]
+    fn test_merge_bot_names_deduplicates_and_sorts() {
+        let bots = merge_bot_names(
+            vec!["sales".to_string(), "credit".to_string()],
+            vec!["credit".to_string(), "devops".to_string()],
+        )
+        .expect("bots");
+
+        assert_eq!(bots, vec!["credit", "devops", "sales"]);
+    }
+
+    #[test]
+    fn test_merge_bot_names_empty_is_error() {
+        let result = merge_bot_names(Vec::new(), Vec::new());
+
+        assert!(matches!(result, Err(Error::InvalidArgument(msg)) if msg.contains("No bots")));
+    }
+
+    fn bot_names() -> Vec<String> {
+        vec!["alpha".to_string(), "beta".to_string()]
+    }
+
+    #[test]
+    fn test_sessions_query_binds_bots_then_window_start() {
+        let (sql, params) = sessions_query(&bot_names(), utc(2, 3, 4));
+
+        assert!(sql.contains("FROM bot_sessions"));
+        assert!(sql.contains("WHERE bot_name IN (?,?)"));
+        assert!(sql.contains("AND session_start >= ?"));
+        assert_eq!(sql.matches('?').count(), params.len());
+        assert_eq!(
+            params,
+            vec![
+                mysql_async::Value::from("alpha"),
+                mysql_async::Value::from("beta"),
+                mysql_async::Value::from("2024-03-02 03:04:00"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_messages_query_binds_bots_then_window_start() {
+        let (sql, params) = messages_query(&bot_names(), utc(9, 23, 59));
+
+        assert!(sql.contains("FROM bot_messages"));
+        assert!(sql.contains("WHERE bot_name IN (?,?)"));
+        assert!(sql.contains("AND created_at >= ?"));
+        assert_eq!(sql.matches('?').count(), params.len());
+        assert_eq!(
+            params.last(),
+            Some(&mysql_async::Value::from("2024-03-09 23:59:00"))
+        );
+    }
+
+    #[test]
+    fn test_first_messages_query_binds_only_bot_names() {
+        let (sql, params) = first_messages_query(&["solo".to_string()]);
+
+        assert!(sql.contains("MIN(created_at) AS first_message"));
+        assert!(sql.contains("WHERE bot_name IN (?)"));
+        assert_eq!(params, vec![mysql_async::Value::from("solo")]);
+    }
+
+    #[tokio::test]
+    async fn test_get_available_bots_unreachable_db_returns_mysql_error() {
+        let result = analytics().get_available_bots().await;
+
+        assert!(matches!(result, Err(Error::MySqlError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_analyze_unreachable_db_returns_mysql_error() {
+        let analytics = analytics();
+
+        let explicit = analytics.analyze(Some(bot_names()), 7).await;
+        let discovered = analytics.analyze(None, 7).await;
+
+        assert!(matches!(explicit, Err(Error::MySqlError(_))));
+        assert!(matches!(discovered, Err(Error::MySqlError(_))));
     }
 }

@@ -19,19 +19,22 @@ async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
     let mut dialogs = client.iter_dialogs();
     let mut target_dialog = None;
 
-    while let Some(dialog) = dialogs.next().await.transpose() {
-        if let Ok(dialog) = dialog {
-            let title = match &dialog.peer {
-                Peer::User(u) => u.full_name(),
-                Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-                Peer::Channel(c) => c.title().to_string(),
-            };
+    // A failed request ends the search; retrying it here would never stop.
+    while let Some(dialog) = dialogs
+        .next()
+        .await
+        .map_err(|e| Error::TelegramError(e.to_string()))?
+    {
+        // Communities are skipped, as in the other commands.
+        if matches!(dialog.peer, Peer::Community(_)) {
+            continue;
+        }
+        let title = telegram_reader::chat::peer_title(&dialog.peer);
 
-            // Case-insensitive search
-            if title.to_lowercase().contains(&chat_name.to_lowercase()) {
-                target_dialog = Some((dialog.peer, title));
-                break;
-            }
+        // Case-insensitive search
+        if title.to_lowercase().contains(&chat_name.to_lowercase()) {
+            target_dialog = Some((dialog.peer, title));
+            break;
         }
     }
 
@@ -82,7 +85,7 @@ async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
 
     // Write messages
     for msg in &messages {
-        let date_str = msg.date().format("%d.%m.%Y %H:%M:%S");
+        let date_str = telegram_reader::chat::message_date(msg).format("%d.%m.%Y %H:%M:%S");
 
         // Determine sender name
         let sender_name = if msg.outgoing() {
@@ -92,7 +95,7 @@ async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
             // For channels/groups, we might not have sender info
             match &chat {
                 Peer::User(u) => u.full_name(),
-                Peer::Channel(_) | Peer::Group(_) => {
+                Peer::Channel(_) | Peer::Group(_) | Peer::Community(_) => {
                     // In groups/channels, use the title or "Unknown"
                     title.clone()
                 }

@@ -57,6 +57,10 @@ pub fn mode_from_str(value: &str) -> RetrievalMode {
 /// Load messages from MySQL with the same filters as the Python script.
 pub async fn load_messages(limit: usize) -> Result<Vec<RagMessage>> {
     let pool = mysql_pool_from_env()?;
+    load_messages_from_pool(&pool, limit).await
+}
+
+async fn load_messages_from_pool(pool: &Pool, limit: usize) -> Result<Vec<RagMessage>> {
     let mut conn = pool
         .get_conn()
         .await
@@ -88,9 +92,18 @@ pub async fn load_messages(limit: usize) -> Result<Vec<RagMessage>> {
         .await
         .context("failed to fetch messages from MySQL")?;
 
+    let messages = collect_messages(rows.into_iter().map(row_to_message));
+
+    conn.disconnect().await.ok();
+    info!("Loaded {} messages from MySQL", messages.len());
+    Ok(messages)
+}
+
+/// Keep well-formed messages whose trimmed text is not empty.
+fn collect_messages(rows: impl IntoIterator<Item = Option<RagMessage>>) -> Vec<RagMessage> {
     let mut messages = Vec::new();
     for row in rows {
-        match row_to_message(row) {
+        match row {
             Some(mut msg) => {
                 msg.message_text = msg.message_text.trim().to_string();
                 if msg.message_text.is_empty() {
@@ -101,10 +114,7 @@ pub async fn load_messages(limit: usize) -> Result<Vec<RagMessage>> {
             None => warn!("Skipping malformed row from database"),
         }
     }
-
-    conn.disconnect().await.ok();
-    info!("Loaded {} messages from MySQL", messages.len());
-    Ok(messages)
+    messages
 }
 
 /// Build LightRAG index from messages (batched to reduce API calls).
@@ -203,6 +213,12 @@ pub fn format_source(msg: &RagMessage) -> String {
 }
 
 fn row_to_message(row: Row) -> Option<RagMessage> {
+    from_row_opt::<MessageRowTuple>(row)
+        .ok()
+        .and_then(tuple_to_message)
+}
+
+fn tuple_to_message(row: MessageRowTuple) -> Option<RagMessage> {
     let (
         message_id,
         chat_title,
@@ -214,7 +230,7 @@ fn row_to_message(row: Row) -> Option<RagMessage> {
         views,
         forwards,
         reply_to_msg_id,
-    ): MessageRowTuple = from_row_opt(row).ok()?;
+    ) = row;
 
     let message_text = message_text?;
 
@@ -265,55 +281,41 @@ fn format_engagement(msg: &RagMessage) -> Option<String> {
 }
 
 fn mysql_pool_from_env() -> Result<Pool> {
-    let host = std::env::var("MYSQL_HOST").unwrap_or_else(|_| "localhost".to_string());
-    let port: u16 = std::env::var("MYSQL_PORT")
-        .unwrap_or_else(|_| "3306".to_string())
+    Ok(Pool::new(mysql_opts_from_vars(|key| {
+        std::env::var(key).ok()
+    })?))
+}
+
+/// Build MySQL options from a variable lookup (the process environment in production).
+fn mysql_opts_from_vars(var: impl Fn(&str) -> Option<String>) -> Result<OptsBuilder> {
+    let host = var("MYSQL_HOST").unwrap_or_else(|| "localhost".to_string());
+    let port: u16 = var("MYSQL_PORT")
+        .unwrap_or_else(|| "3306".to_string())
         .parse()
         .context("MYSQL_PORT must be a number")?;
-    let database = std::env::var("MYSQL_DATABASE").unwrap_or_else(|_| "pythorust_tg".to_string());
-    let user = std::env::var("MYSQL_USER").context("MYSQL_USER not set")?;
-    let password = std::env::var("MYSQL_PASSWORD").context("MYSQL_PASSWORD not set")?;
+    let database = var("MYSQL_DATABASE").unwrap_or_else(|| "pythorust_tg".to_string());
+    let user = var("MYSQL_USER").context("MYSQL_USER not set")?;
+    let password = var("MYSQL_PASSWORD").context("MYSQL_PASSWORD not set")?;
 
-    let builder = OptsBuilder::default()
+    Ok(OptsBuilder::default()
         .ip_or_hostname(host)
         .tcp_port(port)
         .db_name(Some(database))
         .user(Some(user))
-        .pass(Some(password));
-
-    Ok(Pool::new(builder))
+        .pass(Some(password)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::test_support::WithoutOpenAiKey;
+    use mysql_async::Opts;
+    use std::collections::HashMap;
 
     fn naive_timestamp(secs: i64) -> NaiveDateTime {
         chrono::DateTime::from_timestamp(secs, 0)
             .expect("invalid timestamp")
             .naive_utc()
-    }
-
-    struct OpenAiKeyGuard {
-        original: Option<String>,
-    }
-
-    impl OpenAiKeyGuard {
-        fn clear() -> Self {
-            let original = env::var("OPENAI_API_KEY").ok();
-            env::remove_var("OPENAI_API_KEY");
-            Self { original }
-        }
-    }
-
-    impl Drop for OpenAiKeyGuard {
-        fn drop(&mut self) {
-            match self.original.take() {
-                Some(val) => env::set_var("OPENAI_API_KEY", val),
-                None => env::remove_var("OPENAI_API_KEY"),
-            }
-        }
     }
 
     #[test]
@@ -449,7 +451,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_retriever_indexes_messages_and_allows_retrieval() {
-        let _guard = OpenAiKeyGuard::clear();
+        let _no_key = WithoutOpenAiKey::new();
 
         let messages = vec![
             sample_message(
@@ -478,7 +480,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_retriever_returns_empty_for_no_messages() {
-        let _guard = OpenAiKeyGuard::clear();
+        let _no_key = WithoutOpenAiKey::new();
 
         let retriever = build_retriever(&[], 4).await.unwrap();
         assert_eq!(retriever.len(), 0);
@@ -488,5 +490,127 @@ mod tests {
             .await
             .unwrap();
         assert!(results.is_empty());
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    fn row_tuple(text: Option<&str>) -> MessageRowTuple {
+        (
+            42,
+            "Chat".to_string(),
+            Some("Sender".to_string()),
+            text.map(str::to_string),
+            naive_timestamp(1_700_000_000),
+            Some(7),
+            Some("[]".to_string()),
+            Some(-5),
+            Some(i64::from(u32::MAX) + 1),
+            Some(41),
+        )
+    }
+
+    #[test]
+    fn test_mysql_opts_from_vars_uses_defaults() {
+        let opts = Opts::from(
+            mysql_opts_from_vars(vars(&[("MYSQL_USER", "reader"), ("MYSQL_PASSWORD", "pw")]))
+                .expect("opts"),
+        );
+
+        assert_eq!(opts.ip_or_hostname(), "localhost");
+        assert_eq!(opts.tcp_port(), 3306);
+        assert_eq!(opts.db_name(), Some("pythorust_tg"));
+        assert_eq!(opts.user(), Some("reader"));
+        assert_eq!(opts.pass(), Some("pw"));
+    }
+
+    #[test]
+    fn test_mysql_opts_from_vars_uses_explicit_values() {
+        let opts = Opts::from(
+            mysql_opts_from_vars(vars(&[
+                ("MYSQL_HOST", "db.internal"),
+                ("MYSQL_PORT", "3307"),
+                ("MYSQL_DATABASE", "archive"),
+                ("MYSQL_USER", "u"),
+                ("MYSQL_PASSWORD", "p"),
+            ]))
+            .expect("opts"),
+        );
+
+        assert_eq!(opts.ip_or_hostname(), "db.internal");
+        assert_eq!(opts.tcp_port(), 3307);
+        assert_eq!(opts.db_name(), Some("archive"));
+    }
+
+    #[test]
+    fn test_mysql_opts_from_vars_rejects_bad_or_missing_settings() {
+        let bad_port = mysql_opts_from_vars(vars(&[
+            ("MYSQL_PORT", "mysql"),
+            ("MYSQL_USER", "u"),
+            ("MYSQL_PASSWORD", "p"),
+        ]))
+        .unwrap_err();
+        assert!(bad_port.to_string().contains("MYSQL_PORT must be a number"));
+
+        let no_user = mysql_opts_from_vars(vars(&[("MYSQL_PASSWORD", "p")])).unwrap_err();
+        assert!(no_user.to_string().contains("MYSQL_USER not set"));
+
+        let no_password = mysql_opts_from_vars(vars(&[("MYSQL_USER", "u")])).unwrap_err();
+        assert!(no_password.to_string().contains("MYSQL_PASSWORD not set"));
+    }
+
+    #[tokio::test]
+    async fn test_load_messages_from_pool_reports_connection_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let pool = Pool::new(
+            OptsBuilder::default()
+                .ip_or_hostname("127.0.0.1")
+                .tcp_port(port)
+                .user(Some("u"))
+                .pass(Some("p")),
+        );
+
+        let err = load_messages_from_pool(&pool, 10).await.unwrap_err();
+
+        assert!(err.to_string().contains("failed to connect to MySQL"));
+    }
+
+    #[test]
+    fn test_tuple_to_message_maps_columns_and_clamps_counts() {
+        let msg = tuple_to_message(row_tuple(Some("  hello  "))).expect("message");
+
+        assert_eq!(msg.message_id, 42);
+        assert_eq!(msg.chat_title, "Chat");
+        assert_eq!(msg.sender_name.as_deref(), Some("Sender"));
+        assert_eq!(msg.message_text, "  hello  ");
+        assert_eq!(msg.reactions_count, Some(7));
+        assert_eq!(msg.reactions_raw.as_deref(), Some("[]"));
+        assert_eq!(msg.views, None, "negative views are dropped");
+        assert_eq!(msg.forwards, None, "overflowing forwards are dropped");
+        assert_eq!(msg.reply_to_msg_id, Some(41));
+    }
+
+    #[test]
+    fn test_tuple_to_message_requires_text() {
+        assert!(tuple_to_message(row_tuple(None)).is_none());
+    }
+
+    #[test]
+    fn test_collect_messages_trims_and_skips_empty_or_malformed() {
+        let messages = collect_messages(vec![
+            tuple_to_message(row_tuple(Some("  keep me  "))),
+            None,
+            tuple_to_message(row_tuple(Some("   "))),
+        ]);
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_text, "keep me");
     }
 }

@@ -151,7 +151,7 @@ async fn main() -> Result<()> {
         // Check date if today filter enabled
         if let Some(today) = today_start {
             let msg_date =
-                DateTime::from_timestamp(message.date().timestamp(), 0).unwrap_or_else(Utc::now);
+                DateTime::from_timestamp(message.date().as_second(), 0).unwrap_or_else(Utc::now);
             if msg_date.date_naive() != today {
                 continue;
             }
@@ -164,7 +164,7 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| choose_reaction(text));
 
         let msg_date =
-            DateTime::from_timestamp(message.date().timestamp(), 0).unwrap_or_else(Utc::now);
+            DateTime::from_timestamp(message.date().as_second(), 0).unwrap_or_else(Utc::now);
         let text_preview = truncate(text, 40);
 
         if cli.dry_run {

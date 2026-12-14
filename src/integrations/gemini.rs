@@ -27,6 +27,14 @@ pub struct GeminiClient {
     model: String,
 }
 
+/// First text part of a candidate. Gemini can put an image part before the text.
+fn first_text(candidate: &Candidate) -> Option<String> {
+    candidate.content.parts.iter().find_map(|part| match part {
+        Part::Text { text } => Some(text.clone()),
+        Part::InlineData { .. } => None,
+    })
+}
+
 impl GeminiClient {
     /// Create a client from the GOOGLE_API_KEY environment variable.
     pub fn from_env() -> Result<Self> {
@@ -123,11 +131,7 @@ impl GeminiClient {
         gemini_response
             .candidates
             .first()
-            .and_then(|c| c.content.parts.first())
-            .and_then(|p| match p {
-                Part::Text { text } => Some(text.clone()),
-                Part::InlineData { .. } => None,
-            })
+            .and_then(first_text)
             .ok_or_else(|| Error::InvalidArgument("Empty response from Gemini".to_string()))
     }
 
@@ -195,11 +199,7 @@ impl GeminiClient {
         gemini_response
             .candidates
             .first()
-            .and_then(|c| c.content.parts.first())
-            .and_then(|p| match p {
-                Part::Text { text } => Some(text.clone()),
-                Part::InlineData { .. } => None,
-            })
+            .and_then(first_text)
             .ok_or_else(|| Error::InvalidArgument("Empty response from Gemini".to_string()))
     }
 
@@ -286,6 +286,7 @@ pub const GEMINI_MODELS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
     use std::sync::{LazyLock, Mutex};
@@ -301,6 +302,12 @@ mod tests {
         fn set(key: &'static str, value: &str) -> Self {
             let original = env::var(key).ok();
             env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let original = env::var(key).ok();
+            env::remove_var(key);
             Self { key, original }
         }
     }
@@ -575,5 +582,170 @@ mod tests {
 
         let reply = client(&server).chat("Hi").await.unwrap();
         assert_eq!(reply, "Hello!");
+    }
+
+    #[test]
+    fn test_from_env_requires_api_key() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _key = EnvGuard::unset("GOOGLE_API_KEY");
+
+        let result = GeminiClient::from_env();
+
+        assert!(result.unwrap_err().to_string().contains("GOOGLE_API_KEY"));
+    }
+
+    #[test]
+    fn test_from_env_uses_api_key_and_default_model() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _key = EnvGuard::set("GOOGLE_API_KEY", "env-key");
+
+        let client = GeminiClient::from_env().expect("client");
+
+        assert_eq!(client.api_key, "env-key");
+        assert_eq!(client.model, "gemini-2.0-flash");
+    }
+
+    #[tokio::test]
+    async fn test_requests_to_unreachable_api_return_errors() {
+        let mut client = GeminiClient::new("test_key", "gemini-2.0-flash").expect("client");
+        client.base_url = unreachable_url();
+
+        let chat_err = client.chat("Hi").await.unwrap_err();
+        let vision_err = client
+            .analyze_image(b"png", "Describe", "image/png")
+            .await
+            .unwrap_err();
+
+        assert!(chat_err.to_string().contains("Gemini request failed"));
+        assert!(vision_err.to_string().contains("Gemini request failed"));
+    }
+
+    #[tokio::test]
+    async fn test_invalid_json_responses_return_errors() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/models/gemini-2.0-flash:generateContent");
+            then.status(200).body("not json");
+        });
+
+        let chat_err = client(&server).chat("Hi").await.unwrap_err();
+        let vision_err = client(&server)
+            .analyze_image(b"png", "Describe", "image/png")
+            .await
+            .unwrap_err();
+
+        assert!(chat_err.to_string().contains("Invalid Gemini response"));
+        assert!(chat_err.to_string().contains("not json"));
+        assert!(vision_err.to_string().contains("Invalid response"));
+    }
+
+    fn mock_parts(server: &MockServer, parts: serde_json::Value) {
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/models/gemini-2.0-flash:generateContent");
+            then.status(200).json_body(json!({
+                "candidates": [{ "content": { "role": "model", "parts": parts } }]
+            }));
+        });
+    }
+
+    #[tokio::test]
+    async fn test_text_after_leading_inline_data_part_is_returned() {
+        let server = MockServer::start_async().await;
+        mock_parts(
+            &server,
+            json!([
+                { "inline_data": { "mimeType": "image/png", "data": "AAAA" } },
+                { "text": "after image" }
+            ]),
+        );
+
+        let chat = client(&server).chat("Hi").await;
+        let vision = client(&server)
+            .analyze_image(b"png", "Describe", "image/png")
+            .await;
+
+        assert_eq!(chat.ok().as_deref(), Some("after image"));
+        assert_eq!(vision.ok().as_deref(), Some("after image"));
+    }
+
+    #[tokio::test]
+    async fn test_inline_data_only_counts_as_empty_response() {
+        let server = MockServer::start_async().await;
+        mock_parts(
+            &server,
+            json!([{ "inline_data": { "mimeType": "image/png", "data": "AAAA" } }]),
+        );
+
+        let chat_err = client(&server).chat("Hi").await.unwrap_err();
+        let vision_err = client(&server)
+            .analyze_image(b"png", "Describe", "image/png")
+            .await
+            .unwrap_err();
+
+        assert!(chat_err.to_string().contains("Empty response from Gemini"));
+        assert!(vision_err
+            .to_string()
+            .contains("Empty response from Gemini"));
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_response_appends_context_to_system_instruction() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/models/gemini-2.0-flash:generateContent")
+                .is_true(|req| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body_ref()).expect("json body");
+                    body["systemInstruction"]["parts"][0]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.ends_with("\n\nКонтекст: VIP client"))
+                        && body["contents"][0]["parts"][0]["text"] == "Сколько стоит?"
+                });
+            then.status(200).json_body(json!({
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": "100 рублей" }] }
+                }]
+            }));
+        });
+
+        let reply = client(&server)
+            .sales_agent_response("Сколько стоит?", "VIP client")
+            .await
+            .unwrap();
+
+        assert_eq!(reply, "100 рублей");
+        mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_response_without_context_sends_plain_prompt() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/models/gemini-2.0-flash:generateContent")
+                .is_true(|req| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body_ref()).expect("json body");
+                    body["systemInstruction"]["parts"][0]["text"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && !s.contains("Контекст:"))
+                });
+            then.status(200).json_body(json!({
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": "ok" }] }
+                }]
+            }));
+        });
+
+        let reply = client(&server)
+            .sales_agent_response("Привет", "")
+            .await
+            .unwrap();
+
+        assert_eq!(reply, "ok");
+        mock.assert_calls(1);
     }
 }

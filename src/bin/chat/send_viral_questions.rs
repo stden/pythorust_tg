@@ -21,27 +21,30 @@ async fn send_to_chat_by_name(chat_name: &str, message: &str) -> Result<()> {
     // Search through all dialogs
     let mut dialogs = client.iter_dialogs();
 
-    while let Some(dialog) = dialogs.next().await.transpose() {
-        if let Ok(dialog) = dialog {
-            let title = match &dialog.peer {
-                Peer::User(u) => u.full_name(),
-                Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-                Peer::Channel(c) => c.title().to_string(),
-            };
+    // A failed request ends the search; retrying it here would never stop.
+    while let Some(dialog) = dialogs
+        .next()
+        .await
+        .map_err(|e| Error::TelegramError(e.to_string()))?
+    {
+        // Communities are never send targets, as in the other commands.
+        if matches!(dialog.peer, Peer::Community(_)) {
+            continue;
+        }
+        let title = telegram_reader::chat::peer_title(&dialog.peer);
 
-            // Case-insensitive search
-            if title.to_lowercase().contains(&chat_name.to_lowercase()) {
-                client
-                    .send_message(
-                        telegram_reader::chat::peer_ref(&dialog.peer).await?,
-                        message,
-                    )
-                    .await
-                    .map_err(|e| Error::TelegramError(e.to_string()))?;
+        // Case-insensitive search
+        if title.to_lowercase().contains(&chat_name.to_lowercase()) {
+            client
+                .send_message(
+                    telegram_reader::chat::peer_ref(&dialog.peer).await?,
+                    message,
+                )
+                .await
+                .map_err(|e| Error::TelegramError(e.to_string()))?;
 
-                println!("✅ Отправлено в '{}'", title);
-                return Ok(());
-            }
+            println!("✅ Отправлено в '{}'", title);
+            return Ok(());
         }
     }
 

@@ -9,6 +9,7 @@ use grammers_client::peer::Peer;
 use grammers_client::Client;
 use regex::Regex;
 
+use super::peer_info::sender_id;
 use crate::config::KNOWN_SENDERS;
 use crate::error::{Error, Result};
 
@@ -24,21 +25,6 @@ fn sanitize_filename(name: &str) -> String {
     } else {
         truncated
     }
-}
-
-/// Extract sender ID from peer.
-fn get_sender_id(sender: Option<&Peer>) -> i64 {
-    sender
-        .map(|s| match s {
-            Peer::User(u) => u.raw.id(),
-            Peer::Group(g) => match &g.raw {
-                grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                grammers_tl_types::enums::Chat::Forbidden(f) => f.id,
-                _ => 0,
-            },
-            Peer::Channel(c) => c.raw.id,
-        })
-        .unwrap_or(0)
 }
 
 /// Download chat messages by channel ID.
@@ -57,32 +43,51 @@ pub async fn download_chat(client: &Client, chat_id: i64, limit: usize) -> Resul
     let filename = sanitize_filename(chat_title);
     tracing::info!("Chat: {} -> {}.md", chat_title, filename);
 
+    let messages = fetch_messages(client, &chat, limit).await?;
+    let header = format!("# {}\nChat ID: {}\n", chat_title, chat_id);
+    write_chat_markdown(Path::new(CHATS_DIR), &filename, &header, &messages)
+}
+
+/// Directory that downloaded chats are saved to.
+pub(super) const CHATS_DIR: &str = "chats";
+
+/// Newest `limit` messages of `chat`, newest first, with progress logs.
+pub(super) async fn fetch_messages(
+    client: &Client,
+    chat: &Peer,
+    limit: usize,
+) -> Result<Vec<Message>> {
     tracing::info!("Downloading {} messages...", limit);
-
-    let mut messages: Vec<Message> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
-
-    while let Some(msg) = iter.next().await? {
-        messages.push(msg);
-        if messages.len() >= limit {
-            break;
-        }
-    }
-
+    let messages = crate::chat::fetch_messages(client, chat, limit).await?;
     tracing::info!("Got {} messages", messages.len());
+    Ok(messages)
+}
 
-    // Create output directory
-    let chats_dir = Path::new("chats");
-    fs::create_dir_all(chats_dir)?;
+/// Save `header`, the message count and the messages (oldest first) to
+/// `<dir>/<filename>.md`, creating `dir`; returns the file path.
+pub(super) fn write_chat_markdown(
+    dir: &Path,
+    filename: &str,
+    header: &str,
+    messages: &[Message],
+) -> Result<String> {
+    fs::create_dir_all(dir)?;
+    let output_path = dir.join(format!("{}.md", filename));
 
-    let output_path = chats_dir.join(format!("{}.md", filename));
-
-    // Build markdown content
-    let mut content = String::new();
-    content.push_str(&format!("# {}\n", chat_title));
-    content.push_str(&format!("Chat ID: {}\n", chat_id));
+    let mut content = String::from(header);
     content.push_str(&format!("Messages: {}\n\n---\n\n", messages.len()));
+    content.push_str(&render_messages(messages));
 
+    fs::write(&output_path, content)?;
+    let path_str = output_path.to_string_lossy().to_string();
+    tracing::info!("Saved: {}", path_str);
+
+    Ok(path_str)
+}
+
+/// Markdown for newest-first `messages`, oldest first; messages without text or media are skipped.
+fn render_messages(messages: &[Message]) -> String {
+    let mut content = String::new();
     let mut known_senders: HashMap<i64, String> = KNOWN_SENDERS
         .iter()
         .map(|(k, v)| (*k, v.to_string()))
@@ -90,22 +95,19 @@ pub async fn download_chat(client: &Client, chat_id: i64, limit: usize) -> Resul
 
     // Reverse to get oldest first
     for msg in messages.iter().rev() {
-        let sender_id = get_sender_id(msg.sender());
+        let sender_name = known_senders
+            .entry(sender_id(msg.sender()))
+            .or_insert_with(|| {
+                msg.sender()
+                    .and_then(|s| s.name())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "Unknown".to_string())
+            })
+            .clone();
 
-        let sender_name = if let Some(name) = known_senders.get(&sender_id) {
-            name.clone()
-        } else {
-            let name = msg
-                .sender()
-                .as_ref()
-                .and_then(|s| s.name())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "Unknown".to_string());
-            known_senders.insert(sender_id, name.clone());
-            name
-        };
-
-        let timestamp = msg.date().format("%d.%m.%Y %H:%M").to_string();
+        let timestamp = crate::chat::message_date(msg)
+            .format("%d.%m.%Y %H:%M")
+            .to_string();
 
         // Build text
         let mut text = msg.text().to_string();
@@ -125,11 +127,7 @@ pub async fn download_chat(client: &Client, chat_id: i64, limit: usize) -> Resul
         }
     }
 
-    fs::write(&output_path, content)?;
-    let path_str = output_path.to_string_lossy().to_string();
-    tracing::info!("Saved: {}", path_str);
-
-    Ok(path_str)
+    content
 }
 
 #[cfg(test)]
@@ -142,5 +140,106 @@ mod tests {
         assert_eq!(sanitize_filename("Тест чат 😀"), "Тест_чат");
         assert_eq!(sanitize_filename("   spaces   "), "spaces");
         assert_eq!(sanitize_filename(""), "unknown_chat");
+    }
+
+    // --- group C2 tests ---
+
+    use crate::test_support::{
+        chat_peer, message_from_raw, offline_telegram_client, tl_channel, tl_message,
+    };
+    use grammers_tl_types as tl;
+
+    fn message(client: &Client, id: i32, text: &str, dice: bool) -> Message {
+        let media = dice.then(|| {
+            tl::types::MessageMediaDice {
+                value: 6,
+                emoticon: "🎲".to_string(),
+                game_outcome: None,
+            }
+            .into()
+        });
+        message_from_raw(
+            client,
+            tl::types::Message {
+                id,
+                message: text.to_string(),
+                media,
+                ..tl_message(1_700_000_000 + id * 60)
+            },
+        )
+    }
+
+    #[test]
+    fn test_render_messages_oldest_first_with_media_markers() {
+        let client = offline_telegram_client();
+        let newest_first = [
+            message(&client, 4, "", false),
+            message(&client, 3, "Roll", true),
+            message(&client, 2, "", true),
+            message(&client, 1, "Hello", false),
+        ];
+
+        assert_eq!(
+            render_messages(&newest_first),
+            "**Unknown** (14.11.2023 22:14):\nHello\n\n\
+             **Unknown** (14.11.2023 22:15):\n[Media]\n\n\
+             **Unknown** (14.11.2023 22:16):\nRoll [Media]\n\n"
+        );
+    }
+
+    #[test]
+    fn test_write_chat_markdown_creates_directory_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let chats_dir = dir.path().join("chats");
+        let client = offline_telegram_client();
+
+        let path = write_chat_markdown(
+            &chats_dir,
+            "news",
+            "# News\nChat ID: 1\n",
+            &[message(&client, 1, "Hello", false)],
+        )
+        .unwrap();
+
+        assert_eq!(path, chats_dir.join("news.md").to_string_lossy());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# News\nChat ID: 1\nMessages: 1\n\n---\n\n**Unknown** (14.11.2023 22:14):\nHello\n\n"
+        );
+    }
+
+    #[test]
+    fn test_write_chat_markdown_reports_unwritable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("taken");
+        fs::write(&file, "").unwrap();
+
+        let err = write_chat_markdown(&file, "news", "", &[]).expect_err("not a directory");
+
+        assert!(matches!(err, Error::IoError(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_download_chat_reports_unresolvable_chat() {
+        let err = download_chat(&offline_telegram_client(), 42, 10)
+            .await
+            .expect_err("offline client cannot resolve");
+
+        assert!(
+            matches!(err, Error::ChatNotFound(ref id) if id == "42"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_messages_reports_telegram_errors() {
+        let client = offline_telegram_client();
+        let chat = chat_peer(&client, tl_channel(1, "News"));
+
+        let err = fetch_messages(&client, &chat, 10)
+            .await
+            .expect_err("offline client cannot read messages");
+
+        assert!(matches!(err, Error::TelegramError(_)), "{err:?}");
     }
 }

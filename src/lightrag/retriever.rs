@@ -130,17 +130,7 @@ pub struct LightRAGRetriever {
 impl LightRAGRetriever {
     /// Create retriever using OpenAI embeddings if available, otherwise local.
     pub fn new(config: LightRAGConfig) -> Self {
-        let backend = match EmbeddingService::new() {
-            Ok(service) => {
-                info!("LightRAG: using OpenAI embeddings");
-                EmbedBackend::OpenAI(service)
-            }
-            Err(err) => {
-                warn!("LightRAG: falling back to local embeddings ({err})");
-                EmbedBackend::Local(LocalEmbedder::new(config.embedding_dim))
-            }
-        };
-
+        let backend = select_backend(EmbeddingService::new(), config.embedding_dim);
         Self::new_with_backend(config, backend)
     }
 
@@ -316,6 +306,20 @@ impl LightRAGRetriever {
     }
 }
 
+/// Prefer OpenAI embeddings when the service is available, otherwise embed locally.
+fn select_backend(service: Result<EmbeddingService>, embedding_dim: usize) -> EmbedBackend {
+    match service {
+        Ok(service) => {
+            info!("LightRAG: using OpenAI embeddings");
+            EmbedBackend::OpenAI(service)
+        }
+        Err(err) => {
+            warn!("LightRAG: falling back to local embeddings ({err})");
+            EmbedBackend::Local(LocalEmbedder::new(embedding_dim))
+        }
+    }
+}
+
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || b.is_empty() || a.len() != b.len() {
         return 0.0;
@@ -350,6 +354,133 @@ fn normalize(vec: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::WithoutOpenAiKey;
+    use async_openai::config::OpenAIConfig;
+    use httpmock::prelude::*;
+
+    fn openai_service(server: &MockServer) -> EmbeddingService {
+        EmbeddingService::with_config(
+            OpenAIConfig::new()
+                .with_api_key("test_key")
+                .with_api_base(server.base_url()),
+            "text-embedding-3-small",
+        )
+    }
+
+    /// Mock OpenAI embeddings: inputs mentioning "rust" point one way, everything else another.
+    fn mock_embeddings(server: &MockServer) -> httpmock::Mock<'_> {
+        server.mock(|when, then| {
+            when.method(POST).path("/embeddings");
+            then.respond_with(|req: &HttpMockRequest| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body_ref()).expect("JSON body");
+                let data: Vec<serde_json::Value> = body["input"]
+                    .as_array()
+                    .expect("input array")
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| {
+                        let is_rust = text.as_str().unwrap_or("").to_lowercase().contains("rust");
+                        let embedding = if is_rust { [1.0, 0.0] } else { [0.0, 1.0] };
+                        serde_json::json!({ "object": "embedding", "index": index, "embedding": embedding })
+                    })
+                    .collect();
+                let response = serde_json::json!({
+                    "object": "list",
+                    "data": data,
+                    "model": "text-embedding-3-small",
+                    "usage": { "prompt_tokens": 1, "total_tokens": 1 }
+                });
+                HttpMockResponse::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(response.to_string())
+                    .build()
+            });
+        })
+    }
+
+    #[test]
+    fn test_select_backend_prefers_openai_service() {
+        let server = MockServer::start();
+        let backend = select_backend(Ok(openai_service(&server)), 32);
+
+        assert!(matches!(backend, EmbedBackend::OpenAI(_)));
+        assert_eq!(backend.dimension(), 1536);
+    }
+
+    #[test]
+    fn test_select_backend_falls_back_to_local() {
+        let backend = select_backend(Err(anyhow::anyhow!("no key")), 32);
+
+        assert!(matches!(backend, EmbedBackend::Local(_)));
+        assert_eq!(backend.dimension(), 32);
+    }
+
+    #[test]
+    fn test_new_without_openai_key_uses_local_embeddings() {
+        let _no_key = WithoutOpenAiKey::new();
+
+        let rag = LightRAGRetriever::new(LightRAGConfig {
+            embedding_dim: 24,
+            ..Default::default()
+        });
+
+        assert!(matches!(rag.backend, EmbedBackend::Local(_)));
+        assert_eq!(rag.backend.dimension(), 24);
+        assert!(rag.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_openai_backend_embeds_chunks_and_queries() {
+        let server = MockServer::start_async().await;
+        let embeddings = mock_embeddings(&server);
+        let mut rag = LightRAGRetriever::new_with_backend(
+            LightRAGConfig::default(),
+            EmbedBackend::OpenAI(openai_service(&server)),
+        );
+
+        rag.ingest_documents(&[
+            (
+                "garden".to_string(),
+                "Tomatoes grow well in summer".to_string(),
+            ),
+            (
+                "code".to_string(),
+                "Rust makes systems programming safe".to_string(),
+            ),
+        ])
+        .await
+        .unwrap();
+        let results = rag
+            .retrieve("rust language", 1, RetrievalMode::VectorOnly)
+            .await
+            .unwrap();
+
+        embeddings.assert_calls(2);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].chunk.source, "code");
+        assert!((results[0].score - 1.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_ingest_documents_with_only_blank_texts_skips_embedding() {
+        let server = MockServer::start_async().await;
+        let embeddings = mock_embeddings(&server);
+        let mut rag = LightRAGRetriever::new_with_backend(
+            LightRAGConfig::default(),
+            EmbedBackend::OpenAI(openai_service(&server)),
+        );
+
+        let indexed = rag
+            .ingest_documents(&[("a".to_string(), "  ".to_string())])
+            .await
+            .unwrap();
+
+        assert_eq!(indexed, 0);
+        assert!(rag.is_empty());
+        embeddings.assert_calls(0);
+    }
 
     #[test]
     fn cosine_similarity_handles_edge_cases() {

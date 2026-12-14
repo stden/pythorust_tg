@@ -86,22 +86,31 @@ impl ABTestManager {
         experiment_name: impl Into<String>,
         variants: Vec<PromptVariant>,
     ) -> Result<Self> {
+        let manager = Self::without_table(pool, bot_name, experiment_name, variants)?;
+        manager.ensure_table().await?;
+        Ok(manager)
+    }
+
+    /// Validate variants and build the manager without touching the database.
+    fn without_table(
+        pool: Pool,
+        bot_name: impl Into<String>,
+        experiment_name: impl Into<String>,
+        variants: Vec<PromptVariant>,
+    ) -> Result<Self> {
         if variants.is_empty() {
             return Err(Error::InvalidArgument(
                 "At least one prompt variant is required".to_string(),
             ));
         }
 
-        let manager = Self {
+        Ok(Self {
             pool,
             bot_name: bot_name.into(),
             experiment_name: experiment_name.into(),
             variants,
             phone_regex: Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").expect("Invalid phone regex"),
-        };
-
-        manager.ensure_table().await?;
-        Ok(manager)
+        })
     }
 
     /// Create experiments table if it does not exist.
@@ -154,6 +163,17 @@ impl ABTestManager {
     ) -> Result<Option<String>> {
         let mut conn = self.pool.get_conn().await?;
 
+        let (sql, params) = self.assigned_variant_query(session_id, user_id);
+        let result: Option<String> = conn.exec_first(&sql, params).await?;
+        Ok(result)
+    }
+
+    /// SQL and parameters for the latest assignment matching the given session/user.
+    fn assigned_variant_query(
+        &self,
+        session_id: Option<i64>,
+        user_id: Option<i64>,
+    ) -> (String, Vec<mysql_async::Value>) {
         let mut sql = String::from(
             "SELECT variant FROM bot_experiments WHERE bot_name = ? AND experiment_name = ?",
         );
@@ -172,8 +192,7 @@ impl ABTestManager {
         }
         sql.push_str(" ORDER BY assigned_at DESC LIMIT 1");
 
-        let result: Option<String> = conn.exec_first(&sql, params).await?;
-        Ok(result)
+        (sql, params)
     }
 
     /// Get variant by name.
@@ -355,6 +374,7 @@ pub struct ABTestMetrics {
 }
 
 type VariantStatsRow = (String, u64, Option<u64>, Option<i64>, Option<u64>);
+type ReasonCountRow = (String, String, u64);
 
 /// Fetch A/B test metrics from database.
 pub async fn fetch_ab_metrics(
@@ -365,7 +385,25 @@ pub async fn fetch_ab_metrics(
 ) -> Result<Vec<ABTestMetrics>> {
     let mut conn = pool.get_conn().await?;
 
-    // Build query for variant stats
+    let params = metrics_params(bot_name, experiment, days);
+    let rows: Vec<VariantStatsRow> = conn.exec(variant_stats_sql(days), params.clone()).await?;
+    let reasons: Vec<ReasonCountRow> = conn.exec(reasons_sql(days), params).await?;
+
+    Ok(build_ab_metrics(rows, reasons))
+}
+
+/// Restricts experiment rows to the last `?` days.
+const DAYS_FILTER: &str = " AND assigned_at >= DATE_SUB(NOW(), INTERVAL ? DAY)";
+
+/// Parameters shared by the variant-stats and reasons queries.
+fn metrics_params(bot_name: &str, experiment: &str, days: Option<u32>) -> Vec<mysql_async::Value> {
+    let mut params: Vec<mysql_async::Value> = vec![bot_name.into(), experiment.into()];
+    params.extend(days.map(mysql_async::Value::from));
+    params
+}
+
+/// SQL for per-variant session/conversion stats.
+fn variant_stats_sql(days: Option<u32>) -> String {
     let mut sql = String::from(
         r#"
         SELECT variant,
@@ -377,18 +415,16 @@ pub async fn fetch_ab_metrics(
         WHERE bot_name = ? AND experiment_name = ?
         "#,
     );
-    let mut params: Vec<mysql_async::Value> = vec![bot_name.into(), experiment.into()];
-
-    if let Some(d) = days {
-        sql.push_str(" AND assigned_at >= DATE_SUB(NOW(), INTERVAL ? DAY)");
-        params.push(d.into());
+    if days.is_some() {
+        sql.push_str(DAYS_FILTER);
     }
     sql.push_str(" GROUP BY variant ORDER BY variant");
+    sql
+}
 
-    let rows: Vec<VariantStatsRow> = conn.exec(&sql, params.clone()).await?;
-
-    // Fetch reason breakdown
-    let mut reasons_sql = String::from(
+/// SQL for the conversion-reason breakdown per variant.
+fn reasons_sql(days: Option<u32>) -> String {
+    let mut sql = String::from(
         r#"
         SELECT variant, conversion_reason, COUNT(*) AS cnt
         FROM bot_experiments
@@ -396,12 +432,17 @@ pub async fn fetch_ab_metrics(
         "#,
     );
     if days.is_some() {
-        reasons_sql.push_str(" AND assigned_at >= DATE_SUB(NOW(), INTERVAL ? DAY)");
+        sql.push_str(DAYS_FILTER);
     }
-    reasons_sql.push_str(" GROUP BY variant, conversion_reason");
+    sql.push_str(" GROUP BY variant, conversion_reason");
+    sql
+}
 
-    let reasons: Vec<(String, String, u64)> = conn.exec(&reasons_sql, params).await?;
-
+/// Combine per-variant stats rows with their conversion-reason counts.
+fn build_ab_metrics(
+    rows: Vec<VariantStatsRow>,
+    reasons: Vec<ReasonCountRow>,
+) -> Vec<ABTestMetrics> {
     // Build reason map
     let mut reason_map: std::collections::HashMap<String, std::collections::HashMap<String, u64>> =
         std::collections::HashMap::new();
@@ -410,8 +451,7 @@ pub async fn fetch_ab_metrics(
     }
 
     // Build metrics
-    let metrics = rows
-        .into_iter()
+    rows.into_iter()
         .map(|(variant, sessions, conversions, value_sum, with_value)| {
             let conversions = conversions.unwrap_or(0);
             let conversion_rate = if sessions > 0 {
@@ -437,9 +477,7 @@ pub async fn fetch_ab_metrics(
                 reason_breakdown: reason_map.remove(&variant).unwrap_or_default(),
             }
         })
-        .collect();
-
-    Ok(metrics)
+        .collect()
 }
 
 /// Print A/B test report to stdout.
@@ -449,6 +487,16 @@ pub fn print_ab_report(
     experiment: &str,
     days: Option<u32>,
 ) {
+    print!("{}", format_ab_report(metrics, bot_name, experiment, days));
+}
+
+/// Render the A/B test report as newline-terminated text.
+fn format_ab_report(
+    metrics: &[ABTestMetrics],
+    bot_name: &str,
+    experiment: &str,
+    days: Option<u32>,
+) -> String {
     let header = if let Some(d) = days {
         format!(
             "🧪 A/B отчет для {} / {} (последние {} дн.)",
@@ -457,18 +505,17 @@ pub fn print_ab_report(
     } else {
         format!("🧪 A/B отчет для {} / {}", bot_name, experiment)
     };
-    println!("{}", header);
-    println!("{}", "-".repeat(header.chars().count()));
+    let mut lines = vec![header.clone(), "-".repeat(header.chars().count())];
 
     if metrics.is_empty() {
-        println!("Нет данных в bot_experiments по заданным фильтрам.");
-        return;
+        lines.push("Нет данных в bot_experiments по заданным фильтрам.".to_string());
+        return lines.join("\n") + "\n";
     }
 
-    println!(
+    lines.push(format!(
         "{:22} {:>8} {:>6} {:>7} {:>10}",
         "Variant", "Sessions", "Conv", "Rate %", "Avg value"
-    );
+    ));
 
     for m in metrics {
         let avg_text = m
@@ -476,14 +523,14 @@ pub fn print_ab_report(
             .map(|v| format!("{:.2}", v))
             .unwrap_or_else(|| "-".to_string());
 
-        println!(
+        lines.push(format!(
             "{:22} {:>8} {:>6} {:>7.2} {:>10}",
-            &m.variant[..m.variant.len().min(22)],
+            m.variant.chars().take(22).collect::<String>(),
             m.sessions,
             m.conversions,
             m.conversion_rate,
             avg_text
-        );
+        ));
 
         if !m.reason_breakdown.is_empty() {
             let reasons: Vec<String> = m
@@ -491,9 +538,11 @@ pub fn print_ab_report(
                 .iter()
                 .map(|(r, c)| format!("{}:{}", r, c))
                 .collect();
-            println!("  reasons: {}", reasons.join(", "));
+            lines.push(format!("  reasons: {}", reasons.join(", ")));
         }
     }
+
+    lines.join("\n") + "\n"
 }
 
 #[cfg(test)]
@@ -525,96 +574,310 @@ mod tests {
         assert!(variant.description.is_empty());
     }
 
+    fn manager(variants: Vec<PromptVariant>) -> ABTestManager {
+        ABTestManager::without_table(
+            crate::test_support::unreachable_mysql_pool(),
+            "sales_bot",
+            "greeting",
+            variants,
+        )
+        .expect("manager")
+    }
+
+    fn control_manager() -> ABTestManager {
+        manager(vec![PromptVariant::new("control", "Default prompt")])
+    }
+
+    fn value(v: impl Into<mysql_async::Value>) -> mysql_async::Value {
+        v.into()
+    }
+
     #[test]
-    fn test_detect_conversion_phone() {
-        let phone_regex = Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").unwrap();
+    fn test_detect_conversion_phone_shared() {
+        let m = control_manager();
 
-        // Simple struct for testing
-        struct TestManager {
-            phone_regex: Regex,
-        }
-
-        impl TestManager {
-            fn detect_conversion(&self, text: &str) -> Option<&'static str> {
-                if self.phone_regex.is_match(text) {
-                    return Some("phone_shared");
-                }
-                None
-            }
-        }
-
-        let tm = TestManager { phone_regex };
         assert_eq!(
-            tm.detect_conversion("+0 000 000 00 00"),
+            m.detect_conversion("мой номер +7 (999) 123-45-67"),
             Some("phone_shared")
         );
-        assert_eq!(tm.detect_conversion("00000000000"), Some("phone_shared"));
-        assert_eq!(tm.detect_conversion("hello"), None);
+        assert_eq!(m.detect_conversion("89991234567"), Some("phone_shared"));
     }
 
     #[test]
-    fn test_detect_conversion_purchase_intent() {
-        let phone_regex = Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").unwrap();
+    fn test_detect_conversion_purchase_intent_ignores_case() {
+        let m = control_manager();
 
-        struct TestManager {
-            phone_regex: Regex,
-        }
-
-        impl TestManager {
-            fn detect_conversion(&self, text: &str) -> Option<&'static str> {
-                if text.is_empty() {
-                    return None;
-                }
-
-                if self.phone_regex.is_match(text) {
-                    return Some("phone_shared");
-                }
-
-                let normalized = text.to_lowercase();
-                let intent_keywords = ["беру", "покупаю", "оформляем", "оплачиваю", "готов купить"];
-
-                for kw in &intent_keywords {
-                    if normalized.contains(kw) {
-                        return Some("purchase_intent");
-                    }
-                }
-
-                None
-            }
-        }
-
-        let tm = TestManager { phone_regex };
-        assert_eq!(tm.detect_conversion("Беру"), Some("purchase_intent"));
-        assert_eq!(tm.detect_conversion("покупаю это"), Some("purchase_intent"));
+        assert_eq!(m.detect_conversion("Беру!"), Some("purchase_intent"));
         assert_eq!(
-            tm.detect_conversion("Готов купить!"),
+            m.detect_conversion("ХОЧУ КУПИТЬ тариф"),
             Some("purchase_intent")
         );
-        assert_eq!(tm.detect_conversion("привет"), None);
+        assert_eq!(
+            m.detect_conversion("давайте оформим заказ"),
+            Some("purchase_intent")
+        );
     }
 
     #[test]
-    fn test_detect_conversion_empty_text() {
-        let phone_regex = Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").unwrap();
+    fn test_detect_conversion_checkout_details_need_action_word() {
+        let m = control_manager();
 
-        struct TestManager {
-            phone_regex: Regex,
+        assert_eq!(
+            m.detect_conversion("Давай доставка курьером"),
+            Some("checkout_details")
+        );
+        assert_eq!(
+            m.detect_conversion("оформите самовывоз"),
+            Some("checkout_details")
+        );
+        assert_eq!(m.detect_conversion("Как работает оплата?"), None);
+    }
+
+    #[test]
+    fn test_detect_conversion_plain_or_empty_text() {
+        let m = control_manager();
+
+        assert_eq!(m.detect_conversion(""), None);
+        assert_eq!(m.detect_conversion("привет, расскажите подробнее"), None);
+    }
+
+    #[test]
+    fn test_without_table_rejects_empty_variants() {
+        let result = ABTestManager::without_table(
+            crate::test_support::unreachable_mysql_pool(),
+            "bot",
+            "exp",
+            Vec::new(),
+        );
+
+        assert!(matches!(result, Err(Error::InvalidArgument(msg)) if msg.contains("At least one")));
+    }
+
+    #[tokio::test]
+    async fn test_new_validates_variants_before_touching_db() {
+        let pool = crate::test_support::unreachable_mysql_pool();
+
+        let result = ABTestManager::new(pool, "bot", "exp", Vec::new()).await;
+
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    }
+
+    #[tokio::test]
+    async fn test_new_unreachable_db_returns_mysql_error() {
+        let pool = crate::test_support::unreachable_mysql_pool();
+        let variants = vec![PromptVariant::new("control", "Default prompt")];
+
+        let result = ABTestManager::new(pool, "bot", "exp", variants).await;
+
+        assert!(matches!(result, Err(Error::MySqlError(_))));
+    }
+
+    #[test]
+    fn test_choose_variant_single_variant_always_chosen() {
+        let m = control_manager();
+
+        assert_eq!(m.choose_variant().name, "control");
+    }
+
+    #[test]
+    fn test_choose_variant_never_picks_zero_weight_tail() {
+        let m = manager(vec![
+            PromptVariant::new("a", "A"),
+            PromptVariant::new("b", "B").with_weight(0.0),
+        ]);
+
+        // The pick is drawn from [0, 1) and the first weight is 1, so "a" always wins.
+        for _ in 0..100 {
+            assert_eq!(m.choose_variant().name, "a");
         }
+    }
 
-        impl TestManager {
-            fn detect_conversion(&self, text: &str) -> Option<&'static str> {
-                if text.is_empty() {
-                    return None;
-                }
-                if self.phone_regex.is_match(text) {
-                    return Some("phone_shared");
-                }
-                None
+    #[test]
+    fn test_choose_variant_skips_zero_weight_head() {
+        let m = manager(vec![
+            PromptVariant::new("a", "A").with_weight(0.0),
+            PromptVariant::new("b", "B"),
+        ]);
+
+        // "a" could only win if the draw from [0, 1) were exactly 0.0 (p = 2^-52 per draw).
+        for _ in 0..100 {
+            assert_eq!(m.choose_variant().name, "b");
+        }
+    }
+
+    #[test]
+    fn test_variant_by_name_known_and_unknown() {
+        let m = manager(vec![
+            PromptVariant::new("control", "Default prompt"),
+            PromptVariant::new("bold", "Bold prompt").with_temperature(1.1),
+        ]);
+
+        let bold = m.variant_by_name("bold").expect("known variant");
+        assert_eq!(bold.prompt, "Bold prompt");
+        assert!(matches!(
+            m.variant_by_name("missing"),
+            Err(Error::InvalidArgument(msg)) if msg == "Unknown variant: missing"
+        ));
+    }
+
+    #[test]
+    fn test_assigned_variant_query_adds_only_given_filters() {
+        let m = control_manager();
+
+        let (sql, params) = m.assigned_variant_query(Some(5), Some(42));
+        assert!(sql.contains("AND session_id = ? AND user_id = ?"));
+        assert!(sql.ends_with(" ORDER BY assigned_at DESC LIMIT 1"));
+        assert_eq!(
+            params,
+            vec![
+                value("sales_bot"),
+                value("greeting"),
+                value(5i64),
+                value(42i64)
+            ]
+        );
+
+        let (sql, params) = m.assigned_variant_query(None, Some(42));
+        assert!(!sql.contains("session_id"));
+        assert!(sql.contains("AND user_id = ?"));
+        assert_eq!(params.len(), 3);
+
+        let (sql, params) = m.assigned_variant_query(None, None);
+        assert!(!sql.contains("session_id") && !sql.contains("user_id"));
+        assert_eq!(params, vec![value("sales_bot"), value("greeting")]);
+    }
+
+    #[tokio::test]
+    async fn test_get_or_assign_variant_unreachable_db_returns_mysql_error() {
+        let result = control_manager().get_or_assign_variant(42, Some(1)).await;
+
+        assert!(matches!(result, Err(Error::MySqlError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_session_updates_without_session_skip_db() {
+        // The pool is unreachable: any database access would return an error.
+        let m = control_manager();
+
+        assert!(m
+            .mark_conversion(None, Some("phone_shared"), Some(100))
+            .await
+            .is_ok());
+        assert!(m.close_assignment(None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_session_updates_unreachable_db_return_mysql_error() {
+        let m = control_manager();
+
+        let marked = m.mark_conversion(Some(7), Some("phone_shared"), None).await;
+        let closed = m.close_assignment(Some(7)).await;
+
+        assert!(matches!(marked, Err(Error::MySqlError(_))));
+        assert!(matches!(closed, Err(Error::MySqlError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_detect_and_mark_conversion_without_intent_skips_db() {
+        let result = control_manager()
+            .detect_and_mark_conversion(Some(7), "просто вопрос")
+            .await;
+
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn test_detect_and_mark_conversion_without_session_returns_reason() {
+        let result = control_manager()
+            .detect_and_mark_conversion(None, "беру")
+            .await;
+
+        assert!(matches!(result, Ok(Some("purchase_intent"))));
+    }
+
+    #[tokio::test]
+    async fn test_detect_and_mark_conversion_db_error_propagates() {
+        let result = control_manager()
+            .detect_and_mark_conversion(Some(7), "беру")
+            .await;
+
+        // Marking needs the database, which is unreachable here.
+        assert!(matches!(result, Err(Error::MySqlError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_ab_metrics_unreachable_db_returns_mysql_error() {
+        let pool = crate::test_support::unreachable_mysql_pool();
+
+        let result = fetch_ab_metrics(&pool, "bot", "exp", Some(7)).await;
+
+        assert!(matches!(result, Err(Error::MySqlError(_))));
+    }
+
+    #[test]
+    fn test_metrics_params_append_days_when_given() {
+        assert_eq!(
+            metrics_params("bot", "exp", Some(7)),
+            vec![value("bot"), value("exp"), value(7u32)]
+        );
+        assert_eq!(
+            metrics_params("bot", "exp", None),
+            vec![value("bot"), value("exp")]
+        );
+    }
+
+    #[test]
+    fn test_metrics_sql_filters_days_only_when_given() {
+        for days in [Some(30), None] {
+            let expected_params = metrics_params("bot", "exp", days).len();
+            for sql in [variant_stats_sql(days), reasons_sql(days)] {
+                assert_eq!(sql.contains(DAYS_FILTER), days.is_some(), "{sql}");
+                assert_eq!(sql.matches('?').count(), expected_params, "{sql}");
             }
         }
+        assert!(variant_stats_sql(None).ends_with(" GROUP BY variant ORDER BY variant"));
+        assert!(reasons_sql(None).ends_with(" GROUP BY variant, conversion_reason"));
+    }
 
-        let tm = TestManager { phone_regex };
-        assert_eq!(tm.detect_conversion(""), None);
+    #[test]
+    fn test_build_ab_metrics_computes_rates_values_and_reasons() {
+        let rows = vec![
+            ("control".to_string(), 10, Some(2), Some(300), Some(2)),
+            ("empty".to_string(), 0, None, None, None),
+            ("no_value".to_string(), 4, Some(1), None, Some(0)),
+        ];
+        let reasons = vec![
+            ("control".to_string(), "phone_shared".to_string(), 1),
+            ("control".to_string(), "purchase_intent".to_string(), 1),
+            ("orphan".to_string(), "phone_shared".to_string(), 5),
+        ];
+
+        let metrics = build_ab_metrics(rows, reasons);
+
+        assert_eq!(metrics.len(), 3);
+        let control = &metrics[0];
+        assert_eq!(control.variant, "control");
+        assert_eq!(control.conversions, 2);
+        assert!((control.conversion_rate - 20.0).abs() < 1e-9);
+        assert_eq!(control.conversion_value_sum, Some(300));
+        assert_eq!(control.avg_conversion_value, Some(150.0));
+        assert_eq!(
+            control.reason_breakdown,
+            std::collections::HashMap::from([
+                ("phone_shared".to_string(), 1),
+                ("purchase_intent".to_string(), 1),
+            ])
+        );
+
+        let empty = &metrics[1];
+        assert_eq!((empty.sessions, empty.conversions), (0, 0));
+        assert_eq!(empty.conversion_rate, 0.0);
+        assert_eq!(empty.avg_conversion_value, None);
+        assert!(empty.reason_breakdown.is_empty());
+
+        let no_value = &metrics[2];
+        assert!((no_value.conversion_rate - 25.0).abs() < 1e-9);
+        assert_eq!(no_value.avg_conversion_value, None);
     }
 
     #[test]
@@ -666,7 +929,25 @@ mod tests {
     }
 
     #[test]
-    fn test_print_ab_report_with_data() {
+    fn test_format_ab_report_empty_metrics() {
+        let report = format_ab_report(&[], "test_bot", "test_experiment", Some(7));
+
+        let lines: Vec<&str> = report.lines().collect();
+        assert_eq!(
+            lines[0],
+            "🧪 A/B отчет для test_bot / test_experiment (последние 7 дн.)"
+        );
+        assert_eq!(lines[1], "-".repeat(lines[0].chars().count()));
+        assert_eq!(
+            lines[2],
+            "Нет данных в bot_experiments по заданным фильтрам."
+        );
+        assert_eq!(lines.len(), 3);
+        assert!(report.ends_with('\n'));
+    }
+
+    #[test]
+    fn test_format_ab_report_lists_variants_with_reasons() {
         let metrics = vec![
             ABTestMetrics {
                 variant: "control".to_string(),
@@ -675,10 +956,13 @@ mod tests {
                 conversion_rate: 10.0,
                 conversion_value_sum: Some(1000),
                 avg_conversion_value: Some(100.0),
-                reason_breakdown: std::collections::HashMap::new(),
+                reason_breakdown: std::collections::HashMap::from([(
+                    "phone_shared".to_string(),
+                    3,
+                )]),
             },
             ABTestMetrics {
-                variant: "treatment".to_string(),
+                variant: "treatment_with_a_very_long_name".to_string(),
                 sessions: 100,
                 conversions: 15,
                 conversion_rate: 15.0,
@@ -688,8 +972,47 @@ mod tests {
             },
         ];
 
-        // Should not panic when printing metrics
-        print_ab_report(&metrics, "test_bot", "test_experiment", None);
+        let report = format_ab_report(&metrics, "test_bot", "test_experiment", None);
+
+        let lines: Vec<&str> = report.lines().collect();
+        assert_eq!(lines[0], "🧪 A/B отчет для test_bot / test_experiment");
+        assert_eq!(
+            lines[2].split_whitespace().collect::<Vec<_>>(),
+            ["Variant", "Sessions", "Conv", "Rate", "%", "Avg", "value"]
+        );
+        assert_eq!(
+            lines[3].split_whitespace().collect::<Vec<_>>(),
+            ["control", "100", "10", "10.00", "100.00"]
+        );
+        assert_eq!(lines[4], "  reasons: phone_shared:3");
+        // Variant names are cut to the 22-character column.
+        assert_eq!(
+            lines[5].split_whitespace().collect::<Vec<_>>(),
+            ["treatment_with_a_very_", "100", "15", "15.00", "-"]
+        );
+        assert_eq!(lines.len(), 6);
+    }
+
+    #[test]
+    fn test_format_ab_report_truncates_cyrillic_variant_to_22_chars() {
+        // Byte 22 of this name falls inside the letter "т".
+        let metrics = vec![ABTestMetrics {
+            variant: "тест_вариант_длинный_оченьочень".to_string(),
+            sessions: 1,
+            conversions: 0,
+            conversion_rate: 0.0,
+            conversion_value_sum: None,
+            avg_conversion_value: None,
+            reason_breakdown: std::collections::HashMap::new(),
+        }];
+
+        let report = format_ab_report(&metrics, "test_bot", "test_experiment", None);
+
+        let row = report.lines().nth(3).unwrap_or_default();
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            ["тест_вариант_длинный_о", "1", "0", "0.00", "-"]
+        );
     }
 
     #[test]

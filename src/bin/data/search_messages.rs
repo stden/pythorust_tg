@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
             found += 1;
 
             let msg_date =
-                DateTime::from_timestamp(message.date().timestamp(), 0).unwrap_or_else(Utc::now);
+                DateTime::from_timestamp(message.date().as_second(), 0).unwrap_or_else(Utc::now);
 
             let sender_name = message
                 .sender()

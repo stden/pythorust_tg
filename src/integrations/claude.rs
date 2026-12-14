@@ -295,6 +295,7 @@ pub const CLAUDE_MODELS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
     use std::sync::{LazyLock, Mutex};
@@ -310,6 +311,12 @@ mod tests {
         fn set(key: &'static str, value: &str) -> Self {
             let original = env::var(key).ok();
             env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let original = env::var(key).ok();
+            env::remove_var(key);
             Self { key, original }
         }
     }
@@ -565,5 +572,139 @@ mod tests {
             .unwrap();
 
         assert_eq!(result, "result");
+    }
+
+    #[test]
+    fn test_from_env_requires_api_key() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _key = EnvGuard::unset("ANTHROPIC_API_KEY");
+
+        let result = ClaudeClient::from_env();
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn test_from_env_uses_api_key_and_default_model() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "env-key");
+
+        let client = ClaudeClient::from_env().expect("client");
+
+        assert_eq!(client.api_key, "env-key");
+        assert_eq!(client.model, "claude-sonnet-4-5-20250929");
+    }
+
+    #[tokio::test]
+    async fn test_requests_to_unreachable_api_return_errors() {
+        let mut client = ClaudeClient::new("test_key", "model").expect("client");
+        client.base_url = unreachable_url();
+
+        let chat_err = client.chat("Hi").await.unwrap_err();
+        let vision_err = client
+            .analyze_image("https://example.com/a.png", "Describe")
+            .await
+            .unwrap_err();
+
+        assert!(chat_err.to_string().contains("Claude request failed"));
+        assert!(vision_err.to_string().contains("Claude request failed"));
+    }
+
+    #[tokio::test]
+    async fn test_invalid_json_responses_return_errors() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/messages");
+            then.status(200).body("not json");
+        });
+
+        let chat_err = client(&server).chat("Hi").await.unwrap_err();
+        let vision_err = client(&server)
+            .analyze_image("https://example.com/a.png", "Describe")
+            .await
+            .unwrap_err();
+
+        assert!(chat_err.to_string().contains("Invalid Claude response"));
+        assert!(chat_err.to_string().contains("not json"));
+        assert!(vision_err.to_string().contains("Invalid response"));
+    }
+
+    #[tokio::test]
+    async fn test_leading_image_block_counts_as_empty_response() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/messages");
+            then.status(200).json_body(json!({
+                "content": [
+                    { "type": "image", "source": { "type": "base64" } },
+                    { "type": "text", "text": "ignored" }
+                ]
+            }));
+        });
+
+        let chat_err = client(&server).chat("Hi").await.unwrap_err();
+        let vision_err = client(&server)
+            .analyze_image("https://example.com/a.png", "Describe")
+            .await
+            .unwrap_err();
+
+        assert!(chat_err.to_string().contains("Empty response from Claude"));
+        assert!(vision_err
+            .to_string()
+            .contains("Empty response from Claude"));
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_response_appends_context_to_system_prompt() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/messages").is_true(|req| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body_ref()).expect("json body");
+                body["system"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("\n\nКонтекст: VIP client"))
+                    && body["messages"][0]["content"] == "Сколько стоит?"
+            });
+            then.status(200).json_body(json!({
+                "content": [{ "type": "text", "text": "100 рублей" }]
+            }));
+        });
+
+        let reply = client(&server)
+            .sales_agent_response("Сколько стоит?", "VIP client")
+            .await
+            .unwrap();
+
+        assert_eq!(reply, "100 рублей");
+        mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_response_without_context_sends_plain_prompt() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/messages").is_true(|req| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body_ref()).expect("json body");
+                body["system"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && !s.contains("Контекст:"))
+            });
+            then.status(200).json_body(json!({
+                "content": [{ "type": "text", "text": "ok" }]
+            }));
+        });
+
+        let reply = client(&server)
+            .sales_agent_response("Привет", "")
+            .await
+            .unwrap();
+
+        assert_eq!(reply, "ok");
+        mock.assert_calls(1);
     }
 }

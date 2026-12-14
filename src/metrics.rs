@@ -129,7 +129,13 @@ async fn handle_request(req: Request<Incoming>) -> Result<Response<Full<Bytes>>,
 async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, "Prometheus metrics endpoint started");
+    serve_listener(listener).await
+}
 
+/// Accept connections and answer each with `handle_request`.
+///
+/// Returns the error of the first failed `accept`.
+async fn serve_listener(listener: TcpListener) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let service = service_fn(handle_request);
@@ -313,5 +319,79 @@ mod tests {
         let text = String::from_utf8(body_bytes.to_vec()).unwrap();
 
         assert!(text.contains("telegram_reader_command_inflight"));
+    }
+
+    /// Send a bare HTTP/1.1 GET and return the raw response text.
+    async fn http_get(addr: SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to metrics server");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("send request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read response");
+        response
+    }
+
+    #[tokio::test]
+    async fn test_serve_listener_answers_metrics_and_unknown_paths() {
+        record_command_start("test_serve_listener_command");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(serve_listener(listener));
+
+        let metrics = http_get(addr, "/metrics").await;
+        let missing = http_get(addr, "/nope").await;
+        server.abort();
+
+        assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
+        assert!(metrics.contains("text/plain"), "{metrics}");
+        assert!(metrics.contains("test_serve_listener_command"));
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn test_serve_reports_address_in_use() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = taken.local_addr().expect("local addr");
+
+        let result = serve(addr).await;
+
+        assert!(result.is_err(), "binding an occupied port must fail");
+    }
+
+    #[tokio::test]
+    async fn test_spawn_metrics_server_serves_metrics() {
+        // Reserve a free port, then release it for the server to bind.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|probe| probe.local_addr())
+            .expect("free port");
+
+        spawn_metrics_server(addr);
+        // Let the spawned server task bind before connecting (current-thread runtime).
+        let mut attempts = 0;
+        while tokio::net::TcpStream::connect(addr).await.is_err() {
+            attempts += 1;
+            assert!(attempts < 100, "metrics server never started on {addr}");
+            tokio::task::yield_now().await;
+        }
+
+        record_command_result(
+            "test_spawned_server_command",
+            Duration::from_millis(5),
+            true,
+        );
+        let response = http_get(addr, "/metrics").await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("test_spawned_server_command"));
     }
 }
