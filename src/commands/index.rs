@@ -16,7 +16,6 @@ use crate::analysis::{
 };
 use crate::chat::resolve_chat;
 use crate::config::{ChatEntity, Config};
-use crate::session::SessionLock;
 use crate::{get_client, KNOWN_SENDERS};
 
 /// Index configuration
@@ -386,7 +385,6 @@ pub struct IndexResult {
 /// Index all configured chats
 pub async fn index_all_chats(config: &IndexConfig) -> Result<Vec<IndexResult>> {
     let app_config = Config::new();
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let mut results = Vec::new();

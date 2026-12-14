@@ -4,7 +4,7 @@
 
 use clap::Parser;
 use telegram_reader::commands::download_user_chat;
-use telegram_reader::{get_client, SessionLock};
+use telegram_reader::get_client;
 
 #[derive(Parser)]
 #[command(name = "download_user_chat")]
@@ -23,7 +23,6 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let args = Args::parse();
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let path = download_user_chat::download_user_chat(&client, &args.username, args.limit).await?;

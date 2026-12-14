@@ -4,12 +4,11 @@
 
 use super::list_chats::{newest_first, render_top_chats, ChatInfo};
 use crate::error::Result;
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use grammers_client::peer::Peer;
 
 pub async fn run(limit: usize) -> Result<()> {
     // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let client = get_client().await?;

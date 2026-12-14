@@ -8,11 +8,10 @@ use std::fs;
 use std::io::Write;
 use telegram_reader::error::{Error, Result};
 use telegram_reader::grammers_client::peer::Peer;
-use telegram_reader::session::{get_client, SessionLock};
+use telegram_reader::session::get_client;
 
 /// Export chat by searching dialogs for name match
 async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     // Search through all dialogs

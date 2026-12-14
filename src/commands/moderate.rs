@@ -3,7 +3,7 @@
 //! Monitors chat for profanity, spam, and inappropriate content
 
 use crate::error::Result;
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::Client;
@@ -277,7 +277,6 @@ impl ProfanityFilter {
 
 /// Run moderation bot
 pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let filter = ProfanityFilter::new(&config.replacement);
@@ -372,7 +371,6 @@ fn sender_label(sender: Option<&Peer>) -> String {
 
 /// Analyze chat for profanity statistics
 pub async fn analyze(chat_name: &str, limit: usize) -> Result<ProfanityStats> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let chat = crate::chat::find_chat(&client, chat_name).await?;

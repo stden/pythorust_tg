@@ -17,7 +17,6 @@ use std::time::Duration;
 use telegram_reader::chat::find_chat;
 use telegram_reader::get_client;
 use telegram_reader::grammers_client::peer::Peer;
-use telegram_reader::session::SessionLock;
 use tokio::time::sleep;
 use tracing::error;
 
@@ -175,7 +174,6 @@ async fn main() -> Result<()> {
         anyhow::bail!("Provide message ids/links or set --recent to react to latest messages");
     }
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     // Resolve chat using find_chat (handles config aliases, usernames, numeric ids)
@@ -236,10 +234,8 @@ async fn main() -> Result<()> {
                 let text = message.text();
                 let preview = if text.is_empty() {
                     "[no text]".to_string()
-                } else if text.len() > 80 {
-                    format!("{}…", text[..80].replace('\n', " "))
                 } else {
-                    text.replace('\n', " ")
+                    telegram_reader::text_limits::ellipsize_chars(&text.replace('\n', " "), 80, "…")
                 };
                 previews.insert(msg_id, preview);
                 break;

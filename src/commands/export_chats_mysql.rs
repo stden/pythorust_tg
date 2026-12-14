@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use super::peer_info::extract_unread_count;
 use crate::chat::peer_raw_id;
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 
 /// Chat metadata ready for database insertion.
 #[derive(Debug)]
@@ -34,7 +34,6 @@ pub async fn run(max_dialogs: usize) -> Result<()> {
     // Ensure environment is loaded for MySQL credentials.
     let _ = dotenvy::dotenv();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let pool = mysql_pool_from_env()?;

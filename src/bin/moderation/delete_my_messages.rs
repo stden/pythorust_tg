@@ -7,8 +7,8 @@ use telegram_reader::chat::find_chat;
 use telegram_reader::get_client;
 use telegram_reader::grammers_client::message::Message;
 use telegram_reader::grammers_client::peer::Peer;
-use telegram_reader::session::SessionLock;
 
+use telegram_reader::text_limits::ellipsize;
 #[derive(Parser)]
 #[command(name = "delete_my_messages")]
 #[command(about = "Delete ALL my outgoing messages from a chat")]
@@ -31,7 +31,6 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let cli = Cli::parse();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     // Find chat by name, ID, or username
@@ -112,15 +111,7 @@ async fn process_chat(
 fn truncate(s: &str, max_len: usize) -> String {
     if s.is_empty() {
         "[media]".to_string()
-    } else if s.chars().count() <= max_len {
-        s.replace('\n', " ")
     } else {
-        format!(
-            "{}...",
-            s.chars()
-                .take(max_len)
-                .collect::<String>()
-                .replace('\n', " ")
-        )
+        ellipsize(&s.replace('\n', " "), max_len)
     }
 }

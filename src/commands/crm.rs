@@ -4,7 +4,7 @@
 //! to extract business information
 
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use async_openai::{
     config::OpenAIConfig,
     types::chat::{
@@ -120,7 +120,6 @@ pub async fn parse_chat(chat_name: &str, config: CrmConfig) -> Result<CrmExtract
     let openai_config = OpenAIConfig::new().with_api_key(api_key);
     let openai_client = OpenAIClient::with_config(openai_config);
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     println!("🔍 Анализирую чат '{}' для CRM...", chat_name);

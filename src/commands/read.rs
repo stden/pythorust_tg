@@ -10,7 +10,7 @@ use crate::config::ChatEntity;
 use crate::config::{Config, MEDIA_REACTION_THRESHOLD};
 use crate::error::{Error, Result};
 use crate::export::ExportWriter;
-use crate::session::{get_client, SessionLock, TelegramClient};
+use crate::session::{get_client, TelegramClient};
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
@@ -35,7 +35,6 @@ pub async fn run(
     let (primary_entity, fallback_entity) = parse_chat_entity(chat_name, &config);
 
     // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let mut client = get_client().await?;

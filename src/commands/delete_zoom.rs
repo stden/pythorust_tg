@@ -5,7 +5,7 @@
 use crate::chat::{delete_message, fetch_messages, peer_title, resolve_chat};
 use crate::config::ChatEntity;
 use crate::error::Result;
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::Client;
@@ -28,7 +28,6 @@ fn preview_text(text: &str, max_chars: usize) -> String {
 
 pub async fn run(username: &str, limit: usize) -> Result<()> {
     // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let client = get_client().await?;

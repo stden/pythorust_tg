@@ -6,7 +6,7 @@ use crate::chat::resolve_chat;
 use crate::config::{ChatEntity, Config, MEDIA_REACTION_THRESHOLD_TG};
 use crate::error::Result;
 use crate::export::{create_media_dir, ExportWriter};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use grammers_client::message::Message;
 use tracing::info;
 
@@ -17,7 +17,6 @@ pub async fn run(chat_name: &str, limit: usize) -> Result<()> {
     let chat_entity = resolve_chat_entity(chat_name, &config)?;
 
     // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let client = get_client().await?;

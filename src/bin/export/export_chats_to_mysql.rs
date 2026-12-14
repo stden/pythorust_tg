@@ -12,7 +12,6 @@ use tracing::info;
 
 use telegram_reader::get_client;
 use telegram_reader::grammers_client::peer::Peer;
-use telegram_reader::session::SessionLock;
 
 /// Get chat type from peer.
 fn get_chat_type(peer: &Peer) -> &'static str {
@@ -98,7 +97,6 @@ async fn main() -> Result<()> {
     .await?;
 
     // Connect to Telegram
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     info!("Connected to Telegram");
@@ -158,6 +156,13 @@ async fn main() -> Result<()> {
             _ => false,
         };
 
+        println!(
+            "  [{:10}] {:40} (ID: {})",
+            chat_type,
+            telegram_reader::text_limits::ellipsize(&title, 40),
+            chat_id
+        );
+
         chats.push(ChatData {
             id: chat_id,
             title,
@@ -171,13 +176,6 @@ async fn main() -> Result<()> {
             is_creator,
             is_admin,
         });
-
-        println!(
-            "  [{:10}] {:40} (ID: {})",
-            chats.last().unwrap().chat_type,
-            &chats.last().unwrap().title[..chats.last().unwrap().title.len().min(40)],
-            chat_id
-        );
     }
 
     println!("\nFound {} dialogs", chats.len());

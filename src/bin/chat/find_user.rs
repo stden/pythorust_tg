@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use telegram_reader::chat::resolve_chat;
 use telegram_reader::config::{ChatEntity, Config};
 use telegram_reader::get_client;
-use telegram_reader::session::SessionLock;
 
+use telegram_reader::text_limits::ellipsize;
 #[derive(Parser)]
 #[command(name = "find_user")]
 #[command(about = "Find a user by name in a Telegram chat")]
@@ -36,7 +36,6 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let cli = Cli::parse();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let config = Config::new();
@@ -90,19 +89,11 @@ async fn main() -> Result<()> {
             println!(
                 "{:<15} {:<30} {:>10}",
                 id,
-                truncate(&info.name, 29),
+                ellipsize(&info.name, 29),
                 info.message_count
             );
         }
     }
 
     Ok(())
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.chars().count() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", s.chars().take(max_len - 3).collect::<String>())
-    }
 }

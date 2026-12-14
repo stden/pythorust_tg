@@ -3,7 +3,7 @@
 //! Equivalent to Python's autoanswer.py
 
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use async_openai::{
     config::OpenAIConfig,
     types::chat::{
@@ -32,7 +32,6 @@ pub async fn run(model: &str) -> Result<()> {
     let openai_client = OpenAIClient::with_config(openai_config);
 
     // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let client = get_client().await?;

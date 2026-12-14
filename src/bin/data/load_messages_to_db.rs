@@ -13,7 +13,6 @@ use tracing::info;
 use telegram_reader::chat::peer_name;
 use telegram_reader::get_client;
 use telegram_reader::grammers_client::{media::Media, peer::Peer};
-use telegram_reader::session::SessionLock;
 
 #[derive(Parser)]
 struct Args {
@@ -84,7 +83,6 @@ async fn main() -> Result<()> {
     .await?;
 
     // Connect to Telegram
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     info!("Connected to Telegram");

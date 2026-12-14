@@ -8,7 +8,7 @@ use grammers_client::Client;
 use crate::chat::peer_raw_id;
 use crate::config::{ChatEntity, Config};
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Target<'a> {
@@ -34,7 +34,6 @@ fn is_target_chat(peer: &Peer, id: i64) -> bool {
 
 /// Send a message to a user by ID
 pub async fn send_to_user(user_id: i64, message: &str) -> Result<()> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
     send_to_dialog_user(&client, user_id, message).await
 }
@@ -69,7 +68,6 @@ pub async fn send_to_chat(chat_name: &str, message: &str) -> Result<()> {
         .ok_or_else(|| Error::InvalidArgument(format!("Чат '{}' не найден в конфиге", chat_name)))?
         .clone();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
     send_to_entity(&client, chat_name, chat_entity, message).await
 }
@@ -115,7 +113,6 @@ async fn send_to_dialog_chat(
 
 /// Send a message to username directly
 pub async fn send_to_username(username: &str, message: &str) -> Result<()> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let username = username.strip_prefix('@').unwrap_or(username);

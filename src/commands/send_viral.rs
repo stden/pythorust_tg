@@ -9,7 +9,7 @@ use tokio::time::sleep;
 
 use crate::chat::peer_title;
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 
 /// Question with the substring used to find the chat.
 struct ViralQuestion {
@@ -96,7 +96,6 @@ pub async fn run() -> Result<()> {
     println!("📤 Отправка виральных вопросов...");
 
     // Lock the session while sending.
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     // Collect dialogs ahead of time to avoid iterating multiple times.

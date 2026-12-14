@@ -18,8 +18,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use telegram_reader::chat::peer_name;
-use telegram_reader::{get_client, SessionLock};
+use telegram_reader::get_client;
 
+use telegram_reader::text_limits::ellipsize;
 #[derive(Parser)]
 struct Args {
     /// How many days back to check
@@ -189,11 +190,7 @@ impl ChatTaskChecker {
                         task.date.format("%Y-%m-%d %H:%M"),
                         task.sender
                     ));
-                    let preview = if task.text.len() > 200 {
-                        format!("{}...", &task.text[..200])
-                    } else {
-                        task.text.clone()
-                    };
+                    let preview = ellipsize(&task.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }
@@ -223,11 +220,7 @@ impl ChatTaskChecker {
                         q.date.format("%Y-%m-%d %H:%M"),
                         q.sender
                     ));
-                    let preview = if q.text.len() > 200 {
-                        format!("{}...", &q.text[..200])
-                    } else {
-                        q.text.clone()
-                    };
+                    let preview = ellipsize(&q.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }
@@ -254,11 +247,7 @@ impl ChatTaskChecker {
                         p.date.format("%Y-%m-%d %H:%M"),
                         p.sender
                     ));
-                    let preview = if p.text.len() > 200 {
-                        format!("{}...", &p.text[..200])
-                    } else {
-                        p.text.clone()
-                    };
+                    let preview = ellipsize(&p.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }
@@ -283,7 +272,6 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let my_username = env::var("MY_NAME").unwrap_or_else(|_| "your_username".to_string());
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     println!("\n🔍 Проверяю чаты за последние {} дней...", args.days);

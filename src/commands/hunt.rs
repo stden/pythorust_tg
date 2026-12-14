@@ -3,7 +3,7 @@
 //! Search for potential candidates based on message content, activity, interests
 
 use crate::error::Result;
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use chrono::{DateTime, Duration, Utc};
 use grammers_client::peer::Peer;
 use regex::Regex;
@@ -48,7 +48,6 @@ pub async fn hunt_users(
     criteria: HuntCriteria,
     max_messages: usize,
 ) -> Result<Vec<HuntResult>> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     print!("{}", criteria_summary(chat_name, &criteria));

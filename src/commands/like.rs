@@ -16,7 +16,7 @@ use tracing::{info, warn};
 use crate::chat::find_chat;
 use crate::chat::{peer_raw_id, peer_title};
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 
 /// Configuration for the like command
 #[derive(Debug, Clone)]
@@ -288,7 +288,6 @@ pub async fn like_user_messages(
     let target = SenderMatcher::from_input(user_name);
 
     // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let client = get_client().await?;
