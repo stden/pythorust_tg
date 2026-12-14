@@ -124,7 +124,10 @@ fn session_file_path() -> String {
 /// `read --watch` reads updates only after a long history export, and the
 /// devops probe waits on RPCs without reading them, so a small queue loses
 /// messages. grammers 0.10 used an unbounded queue.
-const UPDATES_QUEUE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
+const UPDATES_QUEUE_CAPACITY: NonZeroUsize = match NonZeroUsize::new(100_000) {
+    Some(capacity) => capacity,
+    None => NonZeroUsize::MIN,
+};
 
 /// Connection settings for every Telegram client of this crate.
 fn connection_params() -> ConnectionParams {

@@ -269,8 +269,16 @@ async fn poll_dialogs(client: &Client, bot: &LinearBot, last_seen_id: &mut Optio
         };
         let mut messages = client.iter_messages(reference);
 
-        if let Some(Ok(msg)) = messages.next().await.transpose() {
-            process_message(client, bot, &msg, last_seen_id).await;
+        match messages.next().await {
+            Ok(Some(msg)) => process_message(client, bot, &msg, last_seen_id).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(
+                    "Не удалось получить сообщения чата {:?}: {}",
+                    chat.id(),
+                    error
+                );
+            }
         }
     }
 }
@@ -493,6 +501,14 @@ mod tests {
     }
 
     /// Mocks for a successful issue creation: (team lookup, issue mutation).
+    fn issue_created() -> serde_json::Value {
+        serde_json::json!({
+            "data": { "issueCreate": { "success": true, "issue": {
+                "id": "issue-1", "identifier": "ENG-7", "title": "Fix login", "url": ISSUE_URL
+            } } }
+        })
+    }
+
     fn mock_issue_creation(server: &MockServer) -> (httpmock::Mock<'_>, httpmock::Mock<'_>) {
         let team = server.mock(|when, then| {
             when.method(POST)
@@ -506,11 +522,7 @@ mod tests {
             when.method(POST)
                 .path("/graphql")
                 .body_includes("mutation IssueCreate");
-            then.status(200).json_body(serde_json::json!({
-                "data": { "issueCreate": { "success": true, "issue": {
-                    "id": "issue-1", "identifier": "ENG-7", "title": "Fix login", "url": ISSUE_URL
-                } } }
-            }));
+            then.status(200).json_body(issue_created());
         });
         (team, issue)
     }
@@ -538,7 +550,15 @@ mod tests {
     #[tokio::test]
     async fn test_handle_message_creates_issue_with_reply_context() {
         let server = MockServer::start_async().await;
-        let (team, issue) = mock_issue_creation(&server);
+        // Created first, so httpmock prefers it when the reply text is in the request.
+        let with_context = server.mock(|when, then| {
+            when.method(POST)
+                .path("/graphql")
+                .body_includes("mutation IssueCreate")
+                .body_includes("Original report");
+            then.status(200).json_body(issue_created());
+        });
+        let (team, _) = mock_issue_creation(&server);
         let client = offline_telegram_client();
         let msg = incoming_text(&client, 1, "!linear Fix login | Users get 500", 0);
 
@@ -549,7 +569,7 @@ mod tests {
 
         assert_eq!(response, format!("Создана задача ENG-7 {ISSUE_URL}"));
         team.assert();
-        issue.assert();
+        with_context.assert();
     }
 
     #[tokio::test]

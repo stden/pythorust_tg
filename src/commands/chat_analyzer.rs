@@ -523,16 +523,14 @@ fn format_message(
     config: &AnalyzerConfig,
 ) -> Option<FormattedMessage> {
     let text = msg.text();
-    if text.is_empty() || text.chars().count() < config.min_message_length {
+    let has_media = msg.media().is_some();
+    // With `include_media`, a media message is kept even with a short or empty caption.
+    let too_short = text.is_empty() || text.chars().count() < config.min_message_length;
+    if too_short && !(config.include_media && has_media) {
         return None;
     }
 
     if config.exclude_bots && is_bot(msg.sender()) {
-        return None;
-    }
-
-    let has_media = msg.media().is_some();
-    if !config.include_media && has_media && text.chars().count() < config.min_message_length {
         return None;
     }
 
@@ -1812,6 +1810,47 @@ mod tests {
             .expect("message kept");
 
         assert!(kept.has_media);
+    }
+
+    fn media_message(
+        client: &grammers_client::Client,
+        caption: &str,
+    ) -> grammers_client::message::Message {
+        let raw = tl::types::Message {
+            message: caption.to_string(),
+            media: dice_media(),
+            ..tl_message(0)
+        };
+        message_from_raw(client, raw)
+    }
+
+    #[test]
+    fn test_format_message_include_media_keeps_short_media_messages() {
+        let client = offline_telegram_client();
+        let config = AnalyzerConfig {
+            include_media: true,
+            ..test_config(Path::new("unused"), OutputFormat::Json)
+        };
+
+        let media_only = format_message(&media_message(&client, ""), at(1, 0), &config);
+        let short_caption = format_message(&media_message(&client, "ok"), at(1, 0), &config);
+        let short_text = format_message(&incoming_text(&client, 3, "ok", 0), at(1, 0), &config);
+
+        assert!(media_only.is_some_and(|m| m.has_media && m.text.is_empty()));
+        assert!(short_caption.is_some_and(|m| m.text == "ok"));
+        assert!(
+            short_text.is_none(),
+            "short text without media is still dropped"
+        );
+    }
+
+    #[test]
+    fn test_format_message_without_include_media_drops_short_media_messages() {
+        let client = offline_telegram_client();
+        let config = test_config(Path::new("unused"), OutputFormat::Json);
+
+        assert!(format_message(&media_message(&client, ""), at(1, 0), &config).is_none());
+        assert!(format_message(&media_message(&client, "ok"), at(1, 0), &config).is_none());
     }
 
     #[test]

@@ -51,24 +51,14 @@ pub async fn download_chat(client: &Client, chat_id: i64, limit: usize) -> Resul
 /// Directory that downloaded chats are saved to.
 pub(super) const CHATS_DIR: &str = "chats";
 
-/// Newest `limit` messages of `chat`, newest first.
+/// Newest `limit` messages of `chat`, newest first, with progress logs.
 pub(super) async fn fetch_messages(
     client: &Client,
     chat: &Peer,
     limit: usize,
 ) -> Result<Vec<Message>> {
     tracing::info!("Downloading {} messages...", limit);
-
-    let mut messages: Vec<Message> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(chat).await?);
-
-    while let Some(msg) = iter.next().await? {
-        messages.push(msg);
-        if messages.len() >= limit {
-            break;
-        }
-    }
-
+    let messages = crate::chat::fetch_messages(client, chat, limit).await?;
     tracing::info!("Got {} messages", messages.len());
     Ok(messages)
 }

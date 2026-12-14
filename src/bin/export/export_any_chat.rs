@@ -19,20 +19,22 @@ async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
     let mut dialogs = client.iter_dialogs();
     let mut target_dialog = None;
 
-    while let Some(dialog) = dialogs.next().await.transpose() {
-        if let Ok(dialog) = dialog {
-            let title = match &dialog.peer {
-                Peer::User(u) => u.full_name(),
-                Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-                Peer::Channel(c) => c.title().to_string(),
-                Peer::Community(c) => c.title().to_string(),
-            };
+    // A failed request ends the search; retrying it here would never stop.
+    while let Some(dialog) = dialogs
+        .next()
+        .await
+        .map_err(|e| Error::TelegramError(e.to_string()))?
+    {
+        // Communities are skipped, as in the other commands.
+        if matches!(dialog.peer, Peer::Community(_)) {
+            continue;
+        }
+        let title = telegram_reader::chat::peer_title(&dialog.peer);
 
-            // Case-insensitive search
-            if title.to_lowercase().contains(&chat_name.to_lowercase()) {
-                target_dialog = Some((dialog.peer, title));
-                break;
-            }
+        // Case-insensitive search
+        if title.to_lowercase().contains(&chat_name.to_lowercase()) {
+            target_dialog = Some((dialog.peer, title));
+            break;
         }
     }
 

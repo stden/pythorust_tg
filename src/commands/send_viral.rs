@@ -109,7 +109,7 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-/// Every dialog, ready for title search.
+/// Dialogs that can receive a question (communities skipped), ready for title search.
 async fn available_chats(client: &Client) -> Result<Vec<AvailableChat>> {
     let mut dialogs = client.iter_dialogs();
     let mut chats: Vec<AvailableChat> = Vec::new();

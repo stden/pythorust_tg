@@ -176,8 +176,8 @@ mod tests {
     // --- group C2 tests ---
 
     use crate::test_support::{
-        chat_peer, offline_telegram_client, run_with_deadline, tl_channel, tl_chat, tl_megagroup,
-        tl_user, user_peer,
+        chat_peer, offline_telegram_client, run_with_deadline, tl_channel, tl_chat, tl_community,
+        tl_megagroup, tl_user, user_peer,
     };
     use std::time::Duration;
 
@@ -201,6 +201,11 @@ mod tests {
             40
         ));
         assert!(!is_target_chat(&user_peer(&client, tl_user(42)), 42));
+        // A community with the same id is never a send target.
+        assert!(!is_target_chat(
+            &chat_peer(&client, tl_community(43, "Hub")),
+            43
+        ));
     }
 
     #[test]

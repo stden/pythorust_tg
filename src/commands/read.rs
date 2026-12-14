@@ -9,7 +9,7 @@ use crate::chat::resolve_chat;
 use crate::config::ChatEntity;
 use crate::config::{Config, MEDIA_REACTION_THRESHOLD};
 use crate::error::{Error, Result};
-use crate::export::{create_media_dir, ExportWriter};
+use crate::export::ExportWriter;
 use crate::session::{get_client, SessionLock, TelegramClient};
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
@@ -57,7 +57,6 @@ pub async fn run(
     writer.write_header("Что интересно людям в чате. Напиши отчёт с юмором и эмодзи. Вот чат:")?;
 
     let options = ReadOptions {
-        chat_name,
         my_user_id,
         delete_unengaged,
         media_downloads: !Config::is_github_actions(),
@@ -103,11 +102,10 @@ async fn resolve_with_fallback(
 }
 
 /// Settings `read` applies to every exported message.
-struct ReadOptions<'a> {
-    chat_name: &'a str,
+struct ReadOptions {
     my_user_id: i64,
     delete_unengaged: bool,
-    /// False on GitHub Actions, where media is never downloaded.
+    /// False on GitHub Actions, where media messages are left out of the export.
     media_downloads: bool,
 }
 
@@ -124,11 +122,9 @@ enum MessageAction {
     DeleteZoom,
     /// The user's own message nobody reacted or replied to: delete it.
     DeleteUnengaged,
-    /// Media with enough reactions: export it with a media file path.
-    ExportMedia,
     /// Other media: leave it out of the export.
     SkipMedia,
-    /// Plain message: export its text.
+    /// Plain message, or media with enough reactions: export its text.
     Export,
 }
 
@@ -139,7 +135,7 @@ async fn export_messages(
     chat: &Peer,
     writer: &mut ExportWriter,
     messages: &[Message],
-    options: &ReadOptions<'_>,
+    options: &ReadOptions,
 ) -> Result<ExportSummary> {
     let replied_to = replied_to_ids(messages);
     let mut summary = ExportSummary {
@@ -179,18 +175,6 @@ async fn export_messages(
                     summary.deleted_count += 1;
                 }
             }
-            MessageAction::ExportMedia => {
-                create_media_dir(options.chat_name)?;
-                // Note: actual download would need grammers download implementation
-                let file_path = format!("{}/media_{}.bin", options.chat_name, msg.id());
-                writer.write_message(
-                    &sender_name,
-                    &text,
-                    &emojis,
-                    Some(crate::chat::message_date(msg)),
-                    Some(&file_path),
-                )?;
-            }
             MessageAction::SkipMedia => {}
             MessageAction::Export => {
                 writer.write_message(&sender_name, &text, &emojis, None, None)?;
@@ -214,7 +198,7 @@ fn message_action(
     msg: &Message,
     sender_id: i64,
     reactions: i32,
-    options: &ReadOptions<'_>,
+    options: &ReadOptions,
     replied_to: &HashSet<i32>,
 ) -> MessageAction {
     let own = sender_id == options.my_user_id;
@@ -227,8 +211,9 @@ fn message_action(
     if msg.media().is_none() {
         return MessageAction::Export;
     }
+    // Media is not downloaded; a highly reacted media message is exported as text.
     if reactions >= MEDIA_REACTION_THRESHOLD && options.media_downloads {
-        MessageAction::ExportMedia
+        MessageAction::Export
     } else {
         MessageAction::SkipMedia
     }
@@ -351,10 +336,9 @@ mod tests {
 
     const UNKNOWN: &str = "Неизвестный отправитель";
 
-    /// Options for a chat exported to `<dir>/chat.md`; sender ids of test messages are 0.
-    fn options(chat_name: &str, my_user_id: i64, delete_unengaged: bool) -> ReadOptions<'_> {
+    /// Options for an export; sender ids of test messages are 0.
+    fn options(my_user_id: i64, delete_unengaged: bool) -> ReadOptions {
         ReadOptions {
-            chat_name,
             my_user_id,
             delete_unengaged,
             media_downloads: true,
@@ -424,15 +408,15 @@ mod tests {
         let none = HashSet::new();
 
         assert_eq!(
-            message_action(&custom, 10, 0, &options("c", 10, false), &none),
+            message_action(&custom, 10, 0, &options(10, false), &none),
             MessageAction::DeleteZoom
         );
         assert_eq!(
-            message_action(&custom, 11, 0, &options("c", 10, false), &none),
+            message_action(&custom, 11, 0, &options(10, false), &none),
             MessageAction::Export
         );
         assert_eq!(
-            message_action(&default, 10, 0, &options("c", 10, false), &none),
+            message_action(&default, 10, 0, &options(10, false), &none),
             MessageAction::Export
         );
     }
@@ -444,7 +428,7 @@ mod tests {
         let msg = incoming_text(&client, 5, "hello", 0);
         let none = HashSet::new();
         let replied = HashSet::from([5]);
-        let enabled = options("c", 10, true);
+        let enabled = options(10, true);
 
         assert_eq!(
             message_action(&msg, 10, 0, &enabled, &none),
@@ -463,7 +447,7 @@ mod tests {
             MessageAction::Export
         );
         assert_eq!(
-            message_action(&msg, 10, 0, &options("c", 10, false), &none),
+            message_action(&msg, 10, 0, &options(10, false), &none),
             MessageAction::Export
         );
     }
@@ -476,7 +460,7 @@ mod tests {
         let none = HashSet::new();
         let ci = ReadOptions {
             media_downloads: false,
-            ..options("c", 10, false)
+            ..options(10, false)
         };
 
         assert_eq!(
@@ -484,10 +468,10 @@ mod tests {
                 &media,
                 11,
                 MEDIA_REACTION_THRESHOLD,
-                &options("c", 10, false),
+                &options(10, false),
                 &none
             ),
-            MessageAction::ExportMedia
+            MessageAction::Export
         );
         assert_eq!(
             message_action(&media, 11, MEDIA_REACTION_THRESHOLD, &ci, &none),
@@ -498,7 +482,7 @@ mod tests {
                 &media,
                 11,
                 MEDIA_REACTION_THRESHOLD - 1,
-                &options("c", 10, false),
+                &options(10, false),
                 &none
             ),
             MessageAction::SkipMedia
@@ -544,15 +528,9 @@ mod tests {
         ];
 
         // Test messages have sender id 0, so user 99 owns none of them.
-        let summary = export_messages(
-            &client,
-            &chat,
-            &mut writer,
-            &messages,
-            &options(&chat_name, 99, true),
-        )
-        .await
-        .expect("export");
+        let summary = export_messages(&client, &chat, &mut writer, &messages, &options(99, true))
+            .await
+            .expect("export");
         writer.finish().expect("finish");
 
         assert_eq!(summary.last_seen_id, 3);
@@ -587,15 +565,9 @@ mod tests {
         ];
 
         // Sender id 0 is "me" here; the offline client refuses every deletion.
-        let summary = export_messages(
-            &client,
-            &chat,
-            &mut writer,
-            &messages,
-            &options(&chat_name, 0, true),
-        )
-        .await
-        .expect("export");
+        let summary = export_messages(&client, &chat, &mut writer, &messages, &options(0, true))
+            .await
+            .expect("export");
         writer.finish().expect("finish");
 
         assert_eq!(summary.last_seen_id, 3);
@@ -627,7 +599,7 @@ mod tests {
             &uncached,
             &mut writer,
             &messages,
-            &options(&chat_name, 0, false),
+            &options(0, false),
         )
         .await;
 
@@ -673,15 +645,9 @@ mod tests {
         )];
 
         // Sender id 0 is "me": a message with reactions is engaged, so it stays.
-        let summary = export_messages(
-            &client,
-            &chat,
-            &mut writer,
-            &messages,
-            &options(&chat_name, 0, true),
-        )
-        .await
-        .expect("export");
+        let summary = export_messages(&client, &chat, &mut writer, &messages, &options(0, true))
+            .await
+            .expect("export");
         writer.finish().expect("finish");
 
         assert_eq!(summary.deleted_count, 0);
@@ -692,7 +658,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_export_messages_exports_highly_reacted_media_with_file_path() {
+    async fn test_export_messages_exports_highly_reacted_media_without_file_path() {
         let _pattern = EnvVarGuard::set("ZOOM_URL_PATTERN", None);
         let client = offline_telegram_client();
         let chat = chat_peer(&client, tl_channel(1, "News"));
@@ -709,17 +675,15 @@ mod tests {
             &chat,
             &mut writer,
             &[message_from_raw(&client, raw)],
-            &options(&chat_name, 99, false),
+            &options(99, false),
         )
         .await
         .expect("export");
         writer.finish().expect("finish");
 
-        let lines = exported_lines(&chat_name);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with(&format!("01.01.1970 00:00:00 {UNKNOWN}:")));
-        assert!(lines[0].ends_with(&format!("{chat_name}/media_4.bin")));
-        assert!(std::path::Path::new(&chat_name).is_dir());
+        // Media is not downloaded, so the export names no media file.
+        assert_eq!(exported_lines(&chat_name), vec![format!("{UNKNOWN}:")]);
+        assert!(!std::path::Path::new(&chat_name).exists());
     }
 
     #[test]

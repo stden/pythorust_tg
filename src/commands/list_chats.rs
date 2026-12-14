@@ -172,13 +172,13 @@ fn fresh_cache(settings: &ListChatsSettings) -> Option<CachedDialogs> {
 }
 
 /// Sort by last message date, newest first.
-fn newest_first(mut chats: Vec<ChatInfo>) -> Vec<ChatInfo> {
+pub(super) fn newest_first(mut chats: Vec<ChatInfo>) -> Vec<ChatInfo> {
     chats.sort_by_key(|c| std::cmp::Reverse(c.last_message));
     chats
 }
 
 /// Console listing of the first `limit` chats.
-fn render_top_chats(chats: &[ChatInfo], limit: usize) -> String {
+pub(super) fn render_top_chats(chats: &[ChatInfo], limit: usize) -> String {
     let mut out = String::from("Наиболее активные чаты:\n\n");
 
     for (i, chat) in chats.iter().take(limit).enumerate() {

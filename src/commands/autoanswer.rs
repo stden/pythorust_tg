@@ -56,37 +56,66 @@ pub async fn run(model: &str) -> Result<()> {
             _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
                 // Poll for new messages in all dialogs
                 // This is a simplified approach - real implementation would use update streaming
-                let mut dialogs = client.iter_dialogs();
-
-                while let Some(dialog) = dialogs.next().await.transpose() {
-                    if let Ok(dialog) = dialog {
-                        let chat = &dialog.peer;
-                        let reference = match crate::chat::peer_ref(chat).await {
-                            Ok(reference) => reference,
-                            Err(error) => {
-                                eprintln!("Не удалось получить ссылку на чат {:?}: {}", chat.id(), error);
-                                continue;
-                            }
-                        };
-                        let mut messages = client.iter_messages(reference);
-
-                        if let Some(Ok(msg)) = messages.next().await.transpose() {
-                            let Some(user_message) = message_to_answer(&msg, &mut last_seen_id)
-                            else {
-                                continue;
-                            };
-
-                            println!("Получено сообщение: {}", user_message);
-                            reply_with_ai(&openai_client, model, &msg, &user_message).await;
-                            break; // Process one message per cycle
-                        }
-                    }
-                }
+                poll_dialogs(&client, &openai_client, model, &mut last_seen_id).await;
             }
         }
     }
 
     Ok(())
+}
+
+/// Answer the newest new message of the dialogs, at most one per round.
+async fn poll_dialogs(
+    client: &grammers_client::Client,
+    openai_client: &OpenAIClient<OpenAIConfig>,
+    model: &str,
+    last_seen_id: &mut Option<i32>,
+) {
+    let mut dialogs = client.iter_dialogs();
+
+    // A failed dialog request ends the round: the iterator would repeat it forever.
+    while let Some(dialog) = dialogs.next().await.transpose() {
+        let dialog = match dialog {
+            Ok(dialog) => dialog,
+            Err(error) => {
+                tracing::error!("Не удалось получить диалоги: {}", error);
+                return;
+            }
+        };
+        let chat = &dialog.peer;
+        let reference = match crate::chat::peer_ref(chat).await {
+            Ok(reference) => reference,
+            Err(error) => {
+                eprintln!(
+                    "Не удалось получить ссылку на чат {:?}: {}",
+                    chat.id(),
+                    error
+                );
+                continue;
+            }
+        };
+        let mut messages = client.iter_messages(reference);
+
+        let msg = match messages.next().await {
+            Ok(Some(msg)) => msg,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::error!(
+                    "Не удалось получить сообщения чата {:?}: {}",
+                    chat.id(),
+                    error
+                );
+                continue;
+            }
+        };
+        let Some(user_message) = message_to_answer(&msg, last_seen_id) else {
+            continue;
+        };
+
+        println!("Получено сообщение: {}", user_message);
+        reply_with_ai(openai_client, model, &msg, &user_message).await;
+        break; // Process one message per cycle
+    }
 }
 
 /// Text to answer, or `None` for messages already seen, outgoing or empty.
@@ -174,8 +203,27 @@ mod tests {
     use crate::test_support::WithoutOpenAiKey;
     use crate::test_support::{
         incoming_text, message_from_raw, mock_openai_client, offline_telegram_client,
-        openai_completion_body, tl_message,
+        openai_completion_body, run_with_deadline, tl_message, unreachable_url,
     };
+
+    #[test]
+    fn test_poll_dialogs_stops_on_telegram_error() {
+        let result = run_with_deadline(std::time::Duration::from_secs(10), async {
+            let openai =
+                OpenAIClient::with_config(OpenAIConfig::new().with_api_base(unreachable_url()));
+            let mut last_seen_id = None;
+            poll_dialogs(
+                &offline_telegram_client(),
+                &openai,
+                "gpt-test",
+                &mut last_seen_id,
+            )
+            .await;
+            last_seen_id
+        });
+
+        assert_eq!(result, Some(None), "polling must give up on errors");
+    }
     use grammers_tl_types as tl;
     use httpmock::prelude::*;
 

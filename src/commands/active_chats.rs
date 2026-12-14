@@ -2,19 +2,10 @@
 //!
 //! Equivalent to Python's get_active_chats.py
 
+use super::list_chats::{newest_first, render_top_chats, ChatInfo};
 use crate::error::Result;
 use crate::session::{get_client, SessionLock};
-use chrono::{DateTime, Utc};
 use grammers_client::peer::Peer;
-
-#[derive(Debug)]
-struct ChatInfo {
-    title: String,
-    id: i64,
-    last_message: DateTime<Utc>,
-    unread: i32,
-    chat_type: String,
-}
 
 pub async fn run(limit: usize) -> Result<()> {
     // Acquire session lock
@@ -54,7 +45,7 @@ pub async fn run(limit: usize) -> Result<()> {
         }
     }
 
-    print!("{}", activity_report(chat_activity, limit));
+    print!("{}", render_top_chats(&newest_first(chat_activity), limit));
 
     Ok(())
 }
@@ -68,34 +59,13 @@ fn listed_chat_type(chat: &Peer) -> Option<&'static str> {
     }
 }
 
-/// The `limit` most recently active chats, newest first, as printed by [`run`].
-fn activity_report(mut chats: Vec<ChatInfo>, limit: usize) -> String {
-    // Sort by last message date (newest first)
-    chats.sort_by_key(|c| std::cmp::Reverse(c.last_message));
-
-    let mut report = String::from("Наиболее активные чаты:\n\n");
-    for (i, chat) in chats.iter().take(limit).enumerate() {
-        report.push_str(&format!("{}. {}\n", i + 1, chat.title));
-        report.push_str(&format!(
-            "   ID: {} | Тип: {} | Непрочитано: {}\n",
-            chat.id, chat.chat_type, chat.unread
-        ));
-        report.push_str(&format!(
-            "   Последнее сообщение: {}\n",
-            chat.last_message.format("%d.%m.%Y %H:%M")
-        ));
-        report.push('\n');
-    }
-    report
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{
         chat_peer, offline_telegram_client, tl_channel, tl_chat, tl_user, user_peer,
     };
-    use chrono::TimeZone;
+    use chrono::{TimeZone, Utc};
 
     fn chat(title: &str, id: i64, day: u32) -> ChatInfo {
         ChatInfo {
@@ -135,14 +105,14 @@ mod tests {
     }
 
     #[test]
-    fn test_activity_report_lists_newest_chats_up_to_limit() {
+    fn test_report_lists_newest_chats_up_to_limit() {
         let chats = vec![
             chat("Old", 1, 1),
             chat("Newest", 3, 9),
             chat("Middle", 2, 5),
         ];
 
-        let report = activity_report(chats, 2);
+        let report = render_top_chats(&newest_first(chats), 2);
 
         assert_eq!(
             report,
@@ -159,10 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn test_activity_report_without_chats_prints_only_header() {
-        assert_eq!(
-            activity_report(Vec::new(), 10),
-            "Наиболее активные чаты:\n\n"
-        );
+    fn test_report_without_chats_prints_only_header() {
+        assert_eq!(render_top_chats(&[], 10), "Наиболее активные чаты:\n\n");
     }
 }
