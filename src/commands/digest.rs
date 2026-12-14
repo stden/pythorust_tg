@@ -114,7 +114,7 @@ pub async fn run(chat_name: &str, config: DigestConfig) -> Result<String> {
         }
 
         if let Ok(msg) = msg_result {
-            let msg_time: DateTime<Utc> = msg.date();
+            let msg_time: DateTime<Utc> = crate::chat::message_date(&msg);
             if msg_time < cutoff {
                 break;
             }
@@ -132,6 +132,7 @@ pub async fn run(chat_name: &str, config: DigestConfig) -> Result<String> {
                         .unwrap_or_else(|| u.full_name()),
 
                     grammers_client::peer::Peer::Channel(c) => c.title().to_string(),
+                    grammers_client::peer::Peer::Community(c) => c.title().to_string(),
                     grammers_client::peer::Peer::Group(g) => {
                         g.title().unwrap_or("Group").to_string()
                     }

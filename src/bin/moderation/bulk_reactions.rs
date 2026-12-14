@@ -38,6 +38,10 @@ fn peer_to_input(peer: &Peer) -> tl::enums::InputPeer {
             channel_id: channel.raw.id,
             access_hash: channel.raw.access_hash.unwrap_or(0),
         }),
+        Peer::Community(community) => tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+            channel_id: community.raw.id,
+            access_hash: community.raw.access_hash.unwrap_or(0),
+        }),
         Peer::Group(group) => match &group.raw {
             tl::enums::Chat::Chat(c) => {
                 tl::enums::InputPeer::Chat(tl::types::InputPeerChat { chat_id: c.id })
@@ -191,15 +195,10 @@ async fn main() -> Result<()> {
             let sender_id = message.sender().map(|s| match s {
                 grammers_client::peer::Peer::User(u) => u.raw.id(),
                 grammers_client::peer::Peer::Channel(c) => c.raw.id,
+                grammers_client::peer::Peer::Community(c) => c.raw.id,
                 grammers_client::peer::Peer::Group(g) => {
                     // Extract id from group's raw enum
-                    match &g.raw {
-                        grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                        grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                        grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                        grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                        grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                    }
+                    g.raw.id()
                 }
             });
 

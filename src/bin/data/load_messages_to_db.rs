@@ -104,6 +104,7 @@ async fn main() -> Result<()> {
         let chat_id = match &dialog.peer {
             Peer::User(u) => u.raw.id(),
             Peer::Channel(c) => c.raw.id,
+            Peer::Community(_) => continue,
             Peer::Group(g) => match &g.raw {
                 grammers_tl_types::enums::Chat::Chat(c) => c.id,
                 grammers_tl_types::enums::Chat::Channel(c) => c.id,
@@ -131,7 +132,7 @@ async fn main() -> Result<()> {
 
         while let Some(m) = messages.next().await? {
             if let Some(min) = min_date {
-                if m.date() < min {
+                if telegram_reader::chat::message_date(&m) < min {
                     break;
                 }
             }
@@ -167,12 +168,15 @@ async fn main() -> Result<()> {
                     reactions_json = VALUES(reactions_json)
             "#;
 
-            let date_str = m.date().format("%Y-%m-%d %H:%M:%S").to_string();
+            let date_str = telegram_reader::chat::message_date(&m)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
             let sender_id = m
                 .sender()
                 .map(|s| match s {
                     Peer::User(u) => u.raw.id(),
                     Peer::Channel(c) => c.raw.id,
+                    Peer::Community(c) => c.raw.id,
                     Peer::Group(g) => match &g.raw {
                         grammers_tl_types::enums::Chat::Chat(c) => c.id,
                         _ => 0,

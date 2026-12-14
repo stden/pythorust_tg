@@ -111,6 +111,7 @@ struct SenderInfo {
 fn get_peer_title(peer: &Peer) -> String {
     match peer {
         Peer::Channel(c) => c.title().to_string(),
+        Peer::Community(c) => c.title().to_string(),
         Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
         Peer::User(u) => u.full_name(),
     }
@@ -122,6 +123,7 @@ fn get_peer_username(peer: &Peer) -> Option<String> {
         Peer::User(user) => user.username().map(|u| u.to_string()),
         Peer::Channel(channel) => channel.username().map(|u| u.to_string()),
         Peer::Group(group) => group.username().map(|u| u.to_string()),
+        Peer::Community(_) => None,
     }
 }
 
@@ -130,13 +132,8 @@ fn get_peer_id(peer: &Peer) -> Option<i64> {
     match peer {
         Peer::User(user) => Some(user.raw.id()),
         Peer::Channel(channel) => Some(channel.raw.id),
-        Peer::Group(group) => match &group.raw {
-            tl::enums::Chat::Empty(c) => Some(c.id),
-            tl::enums::Chat::Chat(c) => Some(c.id),
-            tl::enums::Chat::Forbidden(c) => Some(c.id),
-            tl::enums::Chat::Channel(c) => Some(c.id),
-            tl::enums::Chat::ChannelForbidden(c) => Some(c.id),
-        },
+        Peer::Community(community) => Some(community.raw.id),
+        Peer::Group(group) => Some(group.raw.id()),
     }
 }
 

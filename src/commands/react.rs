@@ -44,6 +44,10 @@ fn peer_to_input(peer: &Peer) -> tl::enums::InputPeer {
             channel_id: channel.raw.id,
             access_hash: channel.raw.access_hash.unwrap_or(0),
         }),
+        Peer::Community(community) => tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+            channel_id: community.raw.id,
+            access_hash: community.raw.access_hash.unwrap_or(0),
+        }),
         Peer::Group(group) => match &group.raw {
             tl::enums::Chat::Chat(c) => {
                 tl::enums::InputPeer::Chat(tl::types::InputPeerChat { chat_id: c.id })
@@ -143,13 +147,8 @@ async fn fetch_recent_ids(
             let sender_id = match msg.sender() {
                 Some(Peer::User(u)) => u.raw.id(),
                 Some(Peer::Channel(c)) => c.raw.id,
-                Some(Peer::Group(g)) => match &g.raw {
-                    tl::enums::Chat::Chat(ch) => ch.id,
-                    tl::enums::Chat::Channel(ch) => ch.id,
-                    tl::enums::Chat::Forbidden(ch) => ch.id,
-                    tl::enums::Chat::ChannelForbidden(ch) => ch.id,
-                    tl::enums::Chat::Empty(ch) => ch.id,
-                },
+                Some(Peer::Community(c)) => c.raw.id,
+                Some(Peer::Group(g)) => g.raw.id(),
                 None => 0,
             };
             if sender_id != expected {

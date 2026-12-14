@@ -7,9 +7,9 @@ use std::cmp;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use grammers_mtsender::UpdatesConfiguration;
 use grammers_session::types::PeerId;
 use serde::Serialize;
-use telegram_reader::grammers_client::client::UpdatesConfiguration;
 use telegram_reader::grammers_client::message::Message;
 use telegram_reader::grammers_client::peer::Peer;
 use telegram_reader::grammers_client::update::Update;
@@ -99,13 +99,7 @@ async fn main() -> Result<()> {
     })?;
 
     let mut updates = client
-        .stream_updates(
-            updates_rx,
-            UpdatesConfiguration {
-                catch_up: false,
-                ..Default::default()
-            },
-        )
+        .stream_updates(updates_rx, UpdatesConfiguration { catch_up: false })
         .await
         .map_err(|error| Error::TelegramError(error.to_string()))?;
 

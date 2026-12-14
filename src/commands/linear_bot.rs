@@ -81,6 +81,7 @@ fn get_sender_id(sender: Option<&Peer>) -> i64 {
                 _ => 0,
             },
             Peer::Channel(c) => c.raw.id,
+            Peer::Community(c) => c.raw.id,
         })
         .unwrap_or(0)
 }

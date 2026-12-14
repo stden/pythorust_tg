@@ -53,14 +53,9 @@ pub async fn run(chat_name: &str, limit: usize) -> Result<()> {
             .sender()
             .map(|s| match s {
                 grammers_client::peer::Peer::User(u) => u.raw.id(),
-                grammers_client::peer::Peer::Group(g) => match &g.raw {
-                    grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                    grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                    grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                    grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                    grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                },
+                grammers_client::peer::Peer::Group(g) => g.raw.id(),
                 grammers_client::peer::Peer::Channel(c) => c.raw.id,
+                grammers_client::peer::Peer::Community(c) => c.raw.id,
             })
             .unwrap_or(0);
 
@@ -68,7 +63,7 @@ pub async fn run(chat_name: &str, limit: usize) -> Result<()> {
         let text = msg.text().to_string();
         // Note: reactions are not directly accessible in grammers 0.8
         let (reactions, emojis) = (0i32, String::new());
-        let timestamp = msg.date();
+        let timestamp = crate::chat::message_date(msg);
 
         // Handle media
         if msg.media().is_some() {

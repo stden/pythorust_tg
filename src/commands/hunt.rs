@@ -85,7 +85,7 @@ pub async fn hunt_users(
         count += 1;
 
         if let Ok(msg) = msg_result {
-            let msg_time: DateTime<Utc> = msg.date();
+            let msg_time: DateTime<Utc> = crate::chat::message_date(&msg);
             if msg_time < cutoff {
                 break;
             }

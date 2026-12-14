@@ -106,7 +106,7 @@ impl ChatTaskChecker {
 
         let entry = Entry {
             text: text.to_string(),
-            date: message.date(),
+            date: telegram_reader::chat::message_date(message),
             sender,
         };
 
@@ -295,7 +295,7 @@ async fn main() -> Result<()> {
     let mut dialogs = client.iter_dialogs();
     while let Some(dialog) = dialogs.next().await? {
         // Only channels and groups
-        if matches!(dialog.peer, Peer::User(_)) {
+        if matches!(dialog.peer, Peer::User(_) | Peer::Community(_)) {
             continue;
         }
         // Skip broadcast channels
@@ -313,7 +313,7 @@ async fn main() -> Result<()> {
         let mut found_anything = false;
 
         while let Some(message) = messages.next().await? {
-            if message.date() < offset_date {
+            if telegram_reader::chat::message_date(&message) < offset_date {
                 break;
             }
             checker.check_chat(&client, &message, &chat_name).await?;

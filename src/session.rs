@@ -122,7 +122,7 @@ pub struct TelegramClient {
     pub client: Client,
     pub handle: SenderPoolHandle,
     session: Arc<SqliteSession>,
-    updates: Option<mpsc::UnboundedReceiver<UpdatesLike>>,
+    updates: Option<mpsc::Receiver<UpdatesLike>>,
     _runner_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -158,7 +158,7 @@ impl TelegramClient {
 
     /// Take ownership of the updates receiver to build an UpdateStream.
     /// Returns None if updates were already taken.
-    pub fn take_updates(&mut self) -> Option<mpsc::UnboundedReceiver<UpdatesLike>> {
+    pub fn take_updates(&mut self) -> Option<mpsc::Receiver<UpdatesLike>> {
         self.updates.take()
     }
 

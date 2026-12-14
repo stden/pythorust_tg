@@ -166,7 +166,7 @@ async fn analyze_message(
         sender_id,
         sender_name,
         text.to_string(),
-        DateTime::from_timestamp(message.date().timestamp(), 0).unwrap_or_else(Utc::now),
+        DateTime::from_timestamp(message.date().as_second(), 0).unwrap_or_else(Utc::now),
     );
 
     analyzed.is_outgoing = message.outgoing();

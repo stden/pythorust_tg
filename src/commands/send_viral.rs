@@ -80,6 +80,7 @@ fn chat_title(peer: &Peer) -> String {
         Peer::User(u) => u.full_name(),
         Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
         Peer::Channel(c) => c.title().to_string(),
+        Peer::Community(c) => c.title().to_string(),
     }
 }
 

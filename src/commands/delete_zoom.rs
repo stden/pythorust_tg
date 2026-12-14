@@ -39,6 +39,7 @@ pub async fn run(username: &str, limit: usize) -> Result<()> {
         grammers_client::peer::Peer::User(u) => u.full_name(),
         grammers_client::peer::Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
         grammers_client::peer::Peer::Channel(c) => c.title().to_string(),
+        grammers_client::peer::Peer::Community(c) => c.title().to_string(),
     };
 
     println!("Поиск сообщений с Zoom ссылками в чате с @{}", username);
@@ -60,7 +61,9 @@ pub async fn run(username: &str, limit: usize) -> Result<()> {
     for msg in &messages {
         let text = msg.text();
         if contains_zoom_link(text) {
-            let timestamp = msg.date().format("%d.%m.%Y %H:%M:%S").to_string();
+            let timestamp = crate::chat::message_date(msg)
+                .format("%d.%m.%Y %H:%M:%S")
+                .to_string();
             let sender = if msg.outgoing() { "Я" } else { &name };
 
             let preview = preview_text(text, 50);

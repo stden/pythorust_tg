@@ -64,6 +64,7 @@ impl ExportWriter {
                 }
                 Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
                 Peer::Channel(c) => c.title().to_string(),
+                Peer::Community(c) => c.title().to_string(),
             }
         } else {
             "Неизвестный отправитель".to_string()

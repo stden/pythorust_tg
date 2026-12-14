@@ -1,5 +1,7 @@
 //! Chat operations and entity resolution
 
+use chrono::{DateTime, Utc};
+use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::Client;
 
@@ -14,6 +16,15 @@ pub async fn peer_ref(peer: &Peer) -> Result<grammers_session::types::PeerRef> {
         .ok_or_else(|| {
             Error::TelegramError(format!("Peer reference unavailable for {:?}", peer.id()))
         })
+}
+
+/// Message send time in UTC.
+///
+/// grammers returns a `jiff::Timestamp`; the crate works with `chrono`.
+/// Telegram dates are whole seconds from an `i32`, so the conversion is exact
+/// and the epoch fallback is unreachable.
+pub fn message_date(message: &Message) -> DateTime<Utc> {
+    DateTime::from_timestamp_secs(message.date().as_second()).unwrap_or_default()
 }
 
 /// Resolve a ChatEntity to an actual Peer
@@ -53,13 +64,7 @@ pub async fn resolve_chat(client: &Client, entity: &ChatEntity) -> Result<Peer> 
             {
                 if let Peer::Group(group) = &dialog.peer {
                     // Groups can be either Chat or Channel (megagroup)
-                    let group_id = match &group.raw {
-                        grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                        grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                        grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                        grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                        grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                    };
+                    let group_id = group.raw.id();
                     if group_id == *target_id {
                         return Ok(Peer::Group(group.clone()));
                     }
@@ -130,13 +135,7 @@ pub async fn find_chat(client: &Client, name: &str) -> Result<Peer> {
                     return Ok(Peer::Channel(c.clone()));
                 }
                 Peer::Group(g) => {
-                    let group_id = match &g.raw {
-                        grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                        grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                        grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                        grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                        grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                    };
+                    let group_id = g.raw.id();
                     if group_id == target_id {
                         return Ok(Peer::Group(g.clone()));
                     }

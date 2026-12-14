@@ -35,7 +35,7 @@ pub async fn run(limit: usize) -> Result<()> {
         let (is_channel, is_group) = match chat {
             Peer::Channel(_) => (true, false),
             Peer::Group(_) => (false, true),
-            Peer::User(_) => (false, false),
+            Peer::User(_) | Peer::Community(_) => (false, false),
         };
 
         if is_channel || is_group {
@@ -46,26 +46,22 @@ pub async fn run(limit: usize) -> Result<()> {
 
                 let title = match chat {
                     Peer::Channel(c) => c.title().to_string(),
+                    Peer::Community(c) => c.title().to_string(),
                     Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
                     Peer::User(u) => u.full_name(),
                 };
 
                 let id: i64 = match chat {
                     Peer::Channel(c) => c.raw.id,
-                    Peer::Group(g) => match &g.raw {
-                        grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                        grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                        grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                        grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                        grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                    },
+                    Peer::Community(c) => c.raw.id,
+                    Peer::Group(g) => g.raw.id(),
                     Peer::User(u) => u.raw.id(),
                 };
 
                 chat_activity.push(ChatInfo {
                     title,
                     id,
-                    last_message: msg.date(),
+                    last_message: crate::chat::message_date(&msg),
                     unread: 0,
                     chat_type: if is_channel {
                         "channel".to_string()

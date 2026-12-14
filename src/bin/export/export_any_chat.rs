@@ -25,6 +25,7 @@ async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
                 Peer::User(u) => u.full_name(),
                 Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
                 Peer::Channel(c) => c.title().to_string(),
+                Peer::Community(c) => c.title().to_string(),
             };
 
             // Case-insensitive search
@@ -82,7 +83,7 @@ async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
 
     // Write messages
     for msg in &messages {
-        let date_str = msg.date().format("%d.%m.%Y %H:%M:%S");
+        let date_str = telegram_reader::chat::message_date(msg).format("%d.%m.%Y %H:%M:%S");
 
         // Determine sender name
         let sender_name = if msg.outgoing() {
@@ -92,7 +93,7 @@ async fn export_chat_by_name(chat_name: &str, limit: usize) -> Result<String> {
             // For channels/groups, we might not have sender info
             match &chat {
                 Peer::User(u) => u.full_name(),
-                Peer::Channel(_) | Peer::Group(_) => {
+                Peer::Channel(_) | Peer::Group(_) | Peer::Community(_) => {
                     // In groups/channels, use the title or "Unknown"
                     title.clone()
                 }

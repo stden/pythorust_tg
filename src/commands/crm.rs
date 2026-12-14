@@ -149,6 +149,7 @@ pub async fn parse_chat(chat_name: &str, config: CrmConfig) -> Result<CrmExtract
                         .unwrap_or_else(|| u.full_name()),
 
                     grammers_client::peer::Peer::Channel(c) => c.title().to_string(),
+                    grammers_client::peer::Peer::Community(c) => c.title().to_string(),
                     grammers_client::peer::Peer::Group(g) => {
                         g.title().unwrap_or("Group").to_string()
                     }
@@ -157,7 +158,7 @@ pub async fn parse_chat(chat_name: &str, config: CrmConfig) -> Result<CrmExtract
                 "Unknown".to_string()
             };
 
-            let timestamp: DateTime<Utc> = msg.date();
+            let timestamp: DateTime<Utc> = crate::chat::message_date(&msg);
             messages.push((sender, text, timestamp));
         }
     }

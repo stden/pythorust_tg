@@ -75,7 +75,7 @@ async fn main() -> Result<()> {
 
     while let Some(message) = messages_iter.next().await? {
         let msg_date =
-            DateTime::from_timestamp(message.date().timestamp(), 0).unwrap_or_else(Utc::now);
+            DateTime::from_timestamp(message.date().as_second(), 0).unwrap_or_else(Utc::now);
 
         // Stop if we've gone past our time window
         if msg_date < start_date.with_timezone(&Utc) {

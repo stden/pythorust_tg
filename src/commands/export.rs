@@ -26,6 +26,7 @@ pub async fn run(username: &str, output: Option<&str>, limit: usize) -> Result<(
         grammers_client::peer::Peer::User(u) => u.full_name(),
         grammers_client::peer::Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
         grammers_client::peer::Peer::Channel(c) => c.title().to_string(),
+        grammers_client::peer::Peer::Community(c) => c.title().to_string(),
     };
 
     println!("Экспортирую чат: {} (@{})", name, username);
@@ -54,7 +55,9 @@ pub async fn run(username: &str, output: Option<&str>, limit: usize) -> Result<(
     writeln!(file, "# Чат с @{}\n", username)?;
 
     for msg in &messages {
-        let timestamp = msg.date().format("%d.%m.%Y %H:%M:%S").to_string();
+        let timestamp = crate::chat::message_date(msg)
+            .format("%d.%m.%Y %H:%M:%S")
+            .to_string();
         let is_outgoing = msg.outgoing();
         let sender = if is_outgoing { "Я" } else { &name };
 

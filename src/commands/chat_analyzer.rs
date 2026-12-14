@@ -491,13 +491,14 @@ async fn collect_messages(
     let mut iter = client.iter_messages(crate::chat::peer_ref(&peer).await?);
     while let Some(msg) = iter.next().await.transpose() {
         let msg = msg.map_err(|e| Error::TelegramError(e.to_string()))?;
+        let date = crate::chat::message_date(&msg);
 
         if messages.len() >= config.message_limit {
             break;
         }
 
         if let Some(cutoff) = cutoff {
-            if msg.date() < cutoff {
+            if date < cutoff {
                 break;
             }
         }
@@ -520,7 +521,7 @@ async fn collect_messages(
         let reactions_count = count_reactions(&msg);
 
         messages.push(FormattedMessage {
-            date: msg.date(),
+            date,
             sender_name: sender_name.clone(),
             text: text.to_string(),
             message_id: msg.id(),
@@ -536,8 +537,8 @@ async fn collect_messages(
             media_count += 1;
         }
 
-        earliest = Some(earliest.map_or(msg.date(), |d| d.min(msg.date())));
-        latest = Some(latest.map_or(msg.date(), |d| d.max(msg.date())));
+        earliest = Some(earliest.map_or(date, |d| d.min(date)));
+        latest = Some(latest.map_or(date, |d| d.max(date)));
     }
 
     // Reverse to chronological order for better LLM context.
@@ -1010,6 +1011,7 @@ fn sender_name(msg: &grammers_client::message::Message) -> String {
                 .map(|u| format!("@{}", u))
                 .unwrap_or_else(|| u.full_name()),
             Peer::Channel(c) => c.title().to_string(),
+            Peer::Community(c) => c.title().to_string(),
             Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
         }
     } else {

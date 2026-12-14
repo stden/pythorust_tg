@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
         total_messages += 1;
 
         let msg_date =
-            DateTime::from_timestamp(message.date().timestamp(), 0).unwrap_or_else(Utc::now);
+            DateTime::from_timestamp(message.date().as_second(), 0).unwrap_or_else(Utc::now);
 
         if first_msg_date.is_none() || msg_date < first_msg_date.unwrap() {
             first_msg_date = Some(msg_date);

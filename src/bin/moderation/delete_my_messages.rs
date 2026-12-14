@@ -83,7 +83,7 @@ async fn process_chat(
     let mut deleted = 0;
     for message in to_delete {
         let msg_date =
-            DateTime::from_timestamp(message.date().timestamp(), 0).unwrap_or_else(Utc::now);
+            DateTime::from_timestamp(message.date().as_second(), 0).unwrap_or_else(Utc::now);
         let text_preview = truncate(message.text(), 50);
 
         if dry_run {

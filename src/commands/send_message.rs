@@ -35,6 +35,7 @@ fn get_peer_id(peer: &Peer) -> i64 {
             _ => 0,
         },
         Peer::Channel(c) => c.raw.id,
+        Peer::Community(c) => c.raw.id,
     }
 }
 

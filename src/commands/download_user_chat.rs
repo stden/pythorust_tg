@@ -37,6 +37,7 @@ fn get_sender_id(sender: Option<&Peer>) -> i64 {
                 _ => 0,
             },
             Peer::Channel(c) => c.raw.id,
+            Peer::Community(c) => c.raw.id,
         })
         .unwrap_or(0)
 }
@@ -103,7 +104,9 @@ pub async fn download_user_chat(client: &Client, username: &str, limit: usize) -
             name
         };
 
-        let timestamp = msg.date().format("%d.%m.%Y %H:%M").to_string();
+        let timestamp = crate::chat::message_date(msg)
+            .format("%d.%m.%Y %H:%M")
+            .to_string();
 
         // Build text
         let mut text = msg.text().to_string();

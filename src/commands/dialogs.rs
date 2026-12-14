@@ -199,7 +199,7 @@ async fn fetch_dialogs(client: &Client, limit: usize) -> Result<Vec<DialogInfo>>
             chat_activity.push(DialogInfo {
                 title,
                 id,
-                last_message: Some(last_message.date()),
+                last_message: Some(crate::chat::message_date(last_message)),
                 unread,
                 chat_type: chat_type.to_string(),
             });
@@ -232,6 +232,7 @@ fn classify_peer(peer: &Peer) -> Option<&'static str> {
     match peer {
         Peer::Channel(_) => Some("channel"),
         Peer::Group(_) => Some("group"),
+        Peer::Community(_) => None,
         Peer::User(user) => {
             let is_bot = match &user.raw {
                 grammers_tl_types::enums::User::User(u) => u.bot,
@@ -249,6 +250,7 @@ fn classify_peer(peer: &Peer) -> Option<&'static str> {
 fn chat_title(chat: &Peer) -> String {
     match chat {
         Peer::Channel(c) => c.title().to_string(),
+        Peer::Community(c) => c.title().to_string(),
         Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
         Peer::User(u) => u.full_name(),
     }
@@ -257,13 +259,8 @@ fn chat_title(chat: &Peer) -> String {
 fn peer_id(chat: &Peer) -> i64 {
     match chat {
         Peer::Channel(c) => c.raw.id,
-        Peer::Group(g) => match &g.raw {
-            grammers_tl_types::enums::Chat::Empty(c) => c.id,
-            grammers_tl_types::enums::Chat::Chat(c) => c.id,
-            grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-            grammers_tl_types::enums::Chat::Channel(c) => c.id,
-            grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-        },
+        Peer::Community(c) => c.raw.id,
+        Peer::Group(g) => g.raw.id(),
         Peer::User(u) => u.raw.id(),
     }
 }
@@ -274,6 +271,7 @@ fn extract_unread_count(dialog: &grammers_client::peer::Dialog) -> i32 {
         grammers_tl_types::enums::Dialog::Folder(folder) => {
             folder.unread_muted_messages_count + folder.unread_unmuted_messages_count
         }
+        grammers_tl_types::enums::Dialog::Community(_) => 0,
     }
 }
 
@@ -302,7 +300,7 @@ async fn fetch_missing_last_messages(
                 Some(Ok(msg)) => Some(DialogInfo {
                     title: chat.title,
                     id: chat.id,
-                    last_message: Some(msg.date()),
+                    last_message: Some(crate::chat::message_date(&msg)),
                     unread: chat.unread,
                     chat_type: chat.chat_type,
                 }),

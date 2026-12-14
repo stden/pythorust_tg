@@ -10,9 +10,9 @@ use crate::config::{Config, MEDIA_REACTION_THRESHOLD};
 use crate::error::{Error, Result};
 use crate::export::{create_media_dir, ExportWriter};
 use crate::session::{get_client, SessionLock, TelegramClient};
-use grammers_client::client::UpdatesConfiguration;
 use grammers_client::message::Message;
 use grammers_client::update::Update;
+use grammers_mtsender::UpdatesConfiguration;
 use grammers_session::types::PeerId;
 use tokio::signal;
 use tracing::info;
@@ -93,7 +93,9 @@ pub async fn run(
 
         // Check for Zoom links to delete
         if is_own_zoom_link(sender_id, my_user_id, &text) {
-            let timestamp = msg.date().format("%d.%m.%Y %H:%M:%S").to_string();
+            let timestamp = crate::chat::message_date(msg)
+                .format("%d.%m.%Y %H:%M:%S")
+                .to_string();
             println!(
                 "!!!DEL-ZOOM!!! {} {}: {} {}",
                 timestamp, sender_name, text, reactions
@@ -115,7 +117,9 @@ pub async fn run(
             && reactions == 0
             && !replied_to.contains(&msg.id())
         {
-            let timestamp = msg.date().format("%d.%m.%Y %H:%M:%S").to_string();
+            let timestamp = crate::chat::message_date(msg)
+                .format("%d.%m.%Y %H:%M:%S")
+                .to_string();
             println!(
                 "! Неинтересное сообщение, удаляю: {} {}: {}",
                 timestamp, sender_name, text
@@ -142,7 +146,7 @@ pub async fn run(
                     &sender_name,
                     &text,
                     &emojis,
-                    Some(msg.date()),
+                    Some(crate::chat::message_date(msg)),
                     Some(&file_path),
                 )?;
             }
@@ -181,14 +185,9 @@ fn extract_sender_id(msg: &Message) -> i64 {
     msg.sender()
         .map(|s| match s {
             grammers_client::peer::Peer::User(u) => u.raw.id(),
-            grammers_client::peer::Peer::Group(g) => match &g.raw {
-                grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-            },
+            grammers_client::peer::Peer::Group(g) => g.raw.id(),
             grammers_client::peer::Peer::Channel(c) => c.raw.id,
+            grammers_client::peer::Peer::Community(c) => c.raw.id,
         })
         .unwrap_or(0)
 }
@@ -214,13 +213,7 @@ async fn watch_chat(
     };
 
     let mut updates = client
-        .stream_updates(
-            updates_rx,
-            UpdatesConfiguration {
-                catch_up: true,
-                ..Default::default()
-            },
-        )
+        .stream_updates(updates_rx, UpdatesConfiguration { catch_up: true })
         .await
         .map_err(|error| Error::TelegramError(error.to_string()))?;
 
@@ -255,7 +248,7 @@ async fn watch_chat(
                             text = "[Media]".to_string();
                         }
 
-                        let timestamp = msg.date();
+                        let timestamp = crate::chat::message_date(&msg);
                         writer.write_message(&sender_name, &text, "", Some(timestamp), None)?;
 
                         println!(

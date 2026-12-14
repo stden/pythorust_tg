@@ -152,7 +152,7 @@ impl ChatRecord {
             last_message: dialog
                 .last_message
                 .as_ref()
-                .map(|msg| msg.date().naive_utc()),
+                .map(|msg| crate::chat::message_date(msg).naive_utc()),
             is_verified: is_verified(&dialog.peer),
             is_restricted: is_restricted(&dialog.peer),
             is_creator: is_creator(&dialog.peer),
@@ -185,12 +185,14 @@ fn chat_type(peer: &Peer) -> Option<&'static str> {
                 Some("user")
             }
         }
+        Peer::Community(_) => None,
     }
 }
 
 fn chat_title(peer: &Peer) -> String {
     match peer {
         Peer::Channel(c) => c.title().to_string(),
+        Peer::Community(c) => c.title().to_string(),
         Peer::Group(g) => g.title().unwrap_or("Unknown").to_string(),
         Peer::User(u) => u.full_name(),
     }
@@ -201,6 +203,7 @@ fn username(peer: &Peer) -> Option<String> {
         Peer::Channel(c) => c.username().map(|u| u.to_string()),
         Peer::Group(g) => g.username().map(|u| u.to_string()),
         Peer::User(u) => u.username().map(|u| u.to_string()),
+        Peer::Community(_) => None,
     }
 }
 
@@ -213,8 +216,9 @@ fn members_count(peer: &Peer) -> Option<i32> {
             tl::enums::Chat::ChannelForbidden(_) => None,
             tl::enums::Chat::Forbidden(_) => None,
             tl::enums::Chat::Empty(_) => None,
+            tl::enums::Chat::Community(_) | tl::enums::Chat::CommunityForbidden(_) => None,
         },
-        Peer::User(_) => None,
+        Peer::User(_) | Peer::Community(_) => None,
     }
 }
 
@@ -226,6 +230,7 @@ fn is_verified(peer: &Peer) -> bool {
             _ => false,
         },
         Peer::User(user) => matches!(&user.raw, tl::enums::User::User(u) if u.verified),
+        Peer::Community(_) => false,
     }
 }
 
@@ -237,12 +242,14 @@ fn is_restricted(peer: &Peer) -> bool {
             _ => false,
         },
         Peer::User(user) => matches!(&user.raw, tl::enums::User::User(u) if u.restricted),
+        Peer::Community(_) => false,
     }
 }
 
 fn is_creator(peer: &Peer) -> bool {
     match peer {
         Peer::Channel(channel) => channel.raw.creator,
+        Peer::Community(community) => community.raw.creator,
         Peer::Group(group) => match &group.raw {
             tl::enums::Chat::Chat(chat) => chat.creator,
             tl::enums::Chat::Channel(chat) => chat.creator,
@@ -255,6 +262,7 @@ fn is_creator(peer: &Peer) -> bool {
 fn is_admin(peer: &Peer) -> bool {
     match peer {
         Peer::Channel(channel) => channel.raw.admin_rights.is_some() || channel.raw.creator,
+        Peer::Community(community) => community.raw.admin_rights.is_some() || community.raw.creator,
         Peer::Group(group) => match &group.raw {
             tl::enums::Chat::Chat(chat) => chat.admin_rights.is_some() || chat.creator,
             tl::enums::Chat::Channel(chat) => chat.admin_rights.is_some() || chat.creator,
@@ -267,13 +275,8 @@ fn is_admin(peer: &Peer) -> bool {
 fn peer_id(peer: &Peer) -> i64 {
     match peer {
         Peer::Channel(c) => c.raw.id,
-        Peer::Group(g) => match &g.raw {
-            tl::enums::Chat::Empty(c) => c.id,
-            tl::enums::Chat::Chat(c) => c.id,
-            tl::enums::Chat::Forbidden(c) => c.id,
-            tl::enums::Chat::Channel(c) => c.id,
-            tl::enums::Chat::ChannelForbidden(c) => c.id,
-        },
+        Peer::Community(c) => c.raw.id,
+        Peer::Group(g) => g.raw.id(),
         Peer::User(u) => u.raw.id(),
     }
 }
@@ -284,6 +287,7 @@ fn extract_unread_count(dialog: &Dialog) -> i32 {
         tl::enums::Dialog::Folder(folder) => {
             folder.unread_muted_messages_count + folder.unread_unmuted_messages_count
         }
+        tl::enums::Dialog::Community(_) => 0,
     }
 }
 

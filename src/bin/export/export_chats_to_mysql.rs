@@ -33,6 +33,7 @@ fn get_chat_type(peer: &Peer) -> &'static str {
                 "channel"
             }
         }
+        Peer::Community(_) => "community",
     }
 }
 
@@ -111,6 +112,7 @@ async fn main() -> Result<()> {
         let chat_id = match peer {
             Peer::User(u) => u.raw.id(),
             Peer::Channel(c) => c.raw.id,
+            Peer::Community(_) => continue,
             Peer::Group(g) => match &g.raw {
                 grammers_tl_types::enums::Chat::Chat(c) => c.id,
                 grammers_tl_types::enums::Chat::Channel(c) => c.id,
