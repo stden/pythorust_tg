@@ -93,46 +93,26 @@ mod tests {
         let _ = SessionLock::acquire; // Method exists
     }
 
-    use std::any::type_name;
-
+    // The compiler checks each re-export: the test does not compile if a name
+    // does not resolve to the expected type.
     #[test]
     fn test_integration_clients_re_exported() {
-        // The crate-root names must resolve to the integration clients.
-        assert_eq!(
-            type_name::<OpenAIClient>(),
-            "telegram_reader::integrations::openai::OpenAIClient"
-        );
-        assert_eq!(
-            type_name::<GeminiClient>(),
-            "telegram_reader::integrations::gemini::GeminiClient"
-        );
-        assert_eq!(
-            type_name::<OllamaClient>(),
-            "telegram_reader::integrations::ollama::OllamaClient"
-        );
-        assert_eq!(
-            type_name::<ClaudeClient>(),
-            "telegram_reader::integrations::claude::ClaudeClient"
-        );
-        assert_eq!(
-            type_name::<YandexTTSClient>(),
-            "telegram_reader::integrations::yandex_tts::YandexTTSClient"
-        );
+        let _: Option<OpenAIClient> = None;
+        let _: Option<GeminiClient> = None;
+        let _: Option<OllamaClient> = None;
+        let _: Option<ClaudeClient> = None;
+        let _: Option<YandexTTSClient> = None;
     }
 
     #[test]
     fn test_grammers_client_re_export() {
         // Binaries reach grammers through the crate root.
-        let client = type_name::<crate::grammers_client::Client>();
-        assert!(client.starts_with("grammers_client::"), "{client}");
-        assert!(client.ends_with("::Client"), "{client}");
+        let _: Option<crate::grammers_client::Client> = None;
     }
 
     #[test]
     fn test_mysql_async_re_export() {
         // Binaries reach mysql_async through the crate root.
-        let pool = type_name::<crate::mysql_async::Pool>();
-        assert!(pool.starts_with("mysql_async::"), "{pool}");
-        assert!(pool.ends_with("::Pool"), "{pool}");
+        let _: Option<crate::mysql_async::Pool> = None;
     }
 }

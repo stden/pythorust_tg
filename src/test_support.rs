@@ -9,6 +9,8 @@ use mysql_async::{OptsBuilder, Pool};
 ///
 /// Every query fails fast with a connection error, so tests can assert that a
 /// code path reports database errors, or that it never touches the database.
+/// The port is free when this returns; in theory another listener can take it
+/// before the test connects.
 pub(crate) fn unreachable_mysql_pool() -> Pool {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())

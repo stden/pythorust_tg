@@ -907,17 +907,16 @@ chats:
     }
 
     #[test]
-    fn test_load_from_file_uses_configured_session_name() {
+    fn test_load_from_file_env_overrides_session_name() {
         let _lock = ENV_LOCK.lock().unwrap();
+        let _env = set_envs(&[("TELEGRAM_SESSION_NAME", "env_session")]);
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("session.yml");
         std::fs::write(&path, "telegram:\n  session_name: yaml_session\n").unwrap();
 
         let config = Config::load_from_file(&path).unwrap();
 
-        // The environment overrides the YAML value when set.
-        let expected =
-            std::env::var("TELEGRAM_SESSION_NAME").unwrap_or_else(|_| "yaml_session".to_string());
-        assert_eq!(config.session_name, expected);
+        // dotenv does not replace a variable that is already set.
+        assert_eq!(config.session_name, "env_session");
     }
 }

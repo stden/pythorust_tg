@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_graph_store_from_env_requires_password() {
+    async fn test_graph_store_from_vars_requires_password() {
         let result = GraphStore::from_vars(|_| None).await;
 
         let err = result.err().expect("missing password must fail");

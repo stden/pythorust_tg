@@ -1722,7 +1722,10 @@ mod tests {
     #[test]
     fn test_resolve_chat_target_rejects_blank_name() {
         // An unknown name would report "not found"; a blank one is rejected up front.
-        let result = resolve_chat_target("   ", HashMap::new);
+        // The loader panics, so the test also checks that blank input never loads the config.
+        let result = resolve_chat_target("   ", || -> HashMap<String, ChatEntity> {
+            panic!("blank input must not load the chat config")
+        });
 
         assert_eq!(
             result.err().as_deref(),

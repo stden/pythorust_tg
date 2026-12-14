@@ -796,7 +796,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_detect_and_mark_conversion_persists_detected_intent() {
+    async fn test_detect_and_mark_conversion_db_error_propagates() {
         let result = control_manager()
             .detect_and_mark_conversion(Some(7), "беру")
             .await;

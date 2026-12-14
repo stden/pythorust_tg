@@ -107,7 +107,8 @@ fn ingest_benchmark(c: &mut Criterion) {
         let docs = documents(count);
         group.throughput(Throughput::Elements(count as u64));
         group.bench_with_input(BenchmarkId::from_parameter(count), &docs, |b, docs| {
-            b.iter(|| black_box(rt.block_on(ingest(black_box(docs)))).len());
+            // Criterion drops the returned retriever outside the measured time.
+            b.iter_with_large_drop(|| rt.block_on(ingest(black_box(docs))));
         });
     }
     group.finish();

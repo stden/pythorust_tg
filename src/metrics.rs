@@ -132,7 +132,9 @@ async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
     serve_listener(listener).await
 }
 
-/// Accept connections forever, answering each with `handle_request`.
+/// Accept connections and answer each with `handle_request`.
+///
+/// Returns the error of the first failed `accept`.
 async fn serve_listener(listener: TcpListener) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;

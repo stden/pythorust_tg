@@ -159,8 +159,9 @@ pub(crate) mod test_env {
 
     impl Drop for WithoutOpenAiKey {
         fn drop(&mut self) {
-            if let Some(value) = self.original.take() {
-                std::env::set_var("OPENAI_API_KEY", value);
+            match self.original.take() {
+                Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+                None => std::env::remove_var("OPENAI_API_KEY"),
             }
         }
     }

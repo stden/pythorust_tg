@@ -27,6 +27,14 @@ pub struct GeminiClient {
     model: String,
 }
 
+/// First text part of a candidate. Gemini can put an image part before the text.
+fn first_text(candidate: &Candidate) -> Option<String> {
+    candidate.content.parts.iter().find_map(|part| match part {
+        Part::Text { text } => Some(text.clone()),
+        Part::InlineData { .. } => None,
+    })
+}
+
 impl GeminiClient {
     /// Create a client from the GOOGLE_API_KEY environment variable.
     pub fn from_env() -> Result<Self> {
@@ -123,11 +131,7 @@ impl GeminiClient {
         gemini_response
             .candidates
             .first()
-            .and_then(|c| c.content.parts.first())
-            .and_then(|p| match p {
-                Part::Text { text } => Some(text.clone()),
-                Part::InlineData { .. } => None,
-            })
+            .and_then(first_text)
             .ok_or_else(|| Error::InvalidArgument("Empty response from Gemini".to_string()))
     }
 
@@ -195,11 +199,7 @@ impl GeminiClient {
         gemini_response
             .candidates
             .first()
-            .and_then(|c| c.content.parts.first())
-            .and_then(|p| match p {
-                Part::Text { text } => Some(text.clone()),
-                Part::InlineData { .. } => None,
-            })
+            .and_then(first_text)
             .ok_or_else(|| Error::InvalidArgument("Empty response from Gemini".to_string()))
     }
 
@@ -640,24 +640,43 @@ mod tests {
         assert!(vision_err.to_string().contains("Invalid response"));
     }
 
-    #[tokio::test]
-    async fn test_leading_inline_data_part_counts_as_empty_response() {
-        let server = MockServer::start_async().await;
+    fn mock_parts(server: &MockServer, parts: serde_json::Value) {
         server.mock(|when, then| {
             when.method(POST)
                 .path("/models/gemini-2.0-flash:generateContent");
             then.status(200).json_body(json!({
-                "candidates": [{
-                    "content": {
-                        "role": "model",
-                        "parts": [
-                            { "inline_data": { "mimeType": "image/png", "data": "AAAA" } },
-                            { "text": "ignored" }
-                        ]
-                    }
-                }]
+                "candidates": [{ "content": { "role": "model", "parts": parts } }]
             }));
         });
+    }
+
+    #[tokio::test]
+    async fn test_text_after_leading_inline_data_part_is_returned() {
+        let server = MockServer::start_async().await;
+        mock_parts(
+            &server,
+            json!([
+                { "inline_data": { "mimeType": "image/png", "data": "AAAA" } },
+                { "text": "after image" }
+            ]),
+        );
+
+        let chat = client(&server).chat("Hi").await;
+        let vision = client(&server)
+            .analyze_image(b"png", "Describe", "image/png")
+            .await;
+
+        assert_eq!(chat.ok().as_deref(), Some("after image"));
+        assert_eq!(vision.ok().as_deref(), Some("after image"));
+    }
+
+    #[tokio::test]
+    async fn test_inline_data_only_counts_as_empty_response() {
+        let server = MockServer::start_async().await;
+        mock_parts(
+            &server,
+            json!([{ "inline_data": { "mimeType": "image/png", "data": "AAAA" } }]),
+        );
 
         let chat_err = client(&server).chat("Hi").await.unwrap_err();
         let vision_err = client(&server)

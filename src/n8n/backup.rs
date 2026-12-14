@@ -359,58 +359,61 @@ impl N8NBackup {
         let temp_dir = self.config.backup_dir.join("restore_temp");
         fs::create_dir_all(&temp_dir).await?;
 
-        // Extract archive
-        let status = std::process::Command::new("tar")
-            .arg("-xzf")
-            .arg(backup_file)
-            .arg("-C")
-            .arg(&temp_dir)
-            .status()
-            .map_err(|e| Error::InvalidArgument(format!("Failed to extract archive: {}", e)))?;
-
-        if !status.success() {
-            fs::remove_dir_all(&temp_dir).await.ok();
-            return Err(Error::InvalidArgument(
-                "Failed to extract tar archive".to_string(),
-            ));
-        }
-
-        // Find extracted directory
-        let mut entries = fs::read_dir(&temp_dir).await?;
-        let mut backup_data_dir = None;
-
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("n8n_backup_"))
-            {
-                backup_data_dir = Some(path);
-                break;
-            }
-        }
-
-        let backup_data_dir = backup_data_dir
-            .ok_or_else(|| Error::InvalidArgument("No backup data found in archive".to_string()))?;
-
-        // Check workflows file
-        let workflows_file = backup_data_dir.join("workflows.json");
-        if workflows_file.exists() {
-            let content = fs::read_to_string(&workflows_file).await?;
-            let workflows: Vec<Workflow> = serde_json::from_str(&content)?;
-            info!(count = workflows.len(), "🔄 Found workflows in backup");
-            warn!("⚠️ Workflow restoration via API not yet implemented");
-            info!(file = %workflows_file.display(), "ℹ️ You can manually import workflows from this file");
-        }
-
-        info!("✅ Backup extracted successfully");
-
-        // Cleanup
+        // Remove the temporary directory on every path, also after an error.
+        let result = extract_and_inspect(backup_file, &temp_dir).await;
         fs::remove_dir_all(&temp_dir).await.ok();
-
-        Ok(())
+        result
     }
+}
+
+/// Extract the archive into `temp_dir` and report the workflows it contains.
+async fn extract_and_inspect(backup_file: &Path, temp_dir: &Path) -> Result<()> {
+    // Extract archive
+    let status = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(backup_file)
+        .arg("-C")
+        .arg(temp_dir)
+        .status()
+        .map_err(|e| Error::InvalidArgument(format!("Failed to extract archive: {}", e)))?;
+
+    if !status.success() {
+        return Err(Error::InvalidArgument(
+            "Failed to extract tar archive".to_string(),
+        ));
+    }
+
+    // Find extracted directory
+    let mut entries = fs::read_dir(temp_dir).await?;
+    let mut backup_data_dir = None;
+
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("n8n_backup_"))
+        {
+            backup_data_dir = Some(path);
+            break;
+        }
+    }
+
+    let backup_data_dir = backup_data_dir
+        .ok_or_else(|| Error::InvalidArgument("No backup data found in archive".to_string()))?;
+
+    // Check workflows file
+    let workflows_file = backup_data_dir.join("workflows.json");
+    if workflows_file.exists() {
+        let content = fs::read_to_string(&workflows_file).await?;
+        let workflows: Vec<Workflow> = serde_json::from_str(&content)?;
+        info!(count = workflows.len(), "🔄 Found workflows in backup");
+        warn!("⚠️ Workflow restoration via API not yet implemented");
+        info!(file = %workflows_file.display(), "ℹ️ You can manually import workflows from this file");
+    }
+
+    info!("✅ Backup extracted successfully");
+    Ok(())
 }
 
 /// Backup entry for listing.
@@ -1048,6 +1051,10 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("No backup data found in archive"));
+        assert!(
+            !tmp.path().join("restore_temp").exists(),
+            "restore_temp must be removed after a failed restore"
+        );
     }
 
     #[tokio::test]
