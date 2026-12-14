@@ -6,12 +6,13 @@
 //! - Client creation with proper configuration
 
 use std::fs::{File, OpenOptions};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
 use fs2::FileExt;
 use grammers_client::Client;
-use grammers_mtsender::{SenderPool, SenderPoolHandle};
+use grammers_mtsender::{ConnectionParams, SenderPool, SenderPoolHandle};
 use grammers_session::storages::SqliteSession;
 use grammers_session::updates::UpdatesLike;
 use tokio::sync::mpsc;
@@ -117,6 +118,22 @@ fn session_file_path() -> String {
     format!("{}.session", stem)
 }
 
+/// Size of the queue for received updates.
+///
+/// grammers drops new updates when this queue is full (its default is 100).
+/// `read --watch` reads updates only after a long history export, and the
+/// devops probe waits on RPCs without reading them, so a small queue loses
+/// messages. grammers 0.10 used an unbounded queue.
+const UPDATES_QUEUE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
+
+/// Connection settings for every Telegram client of this crate.
+fn connection_params() -> ConnectionParams {
+    ConnectionParams {
+        updates_channel_capacity: UPDATES_QUEUE_CAPACITY,
+        ..Default::default()
+    }
+}
+
 /// Holder for SenderPool components and Client
 pub struct TelegramClient {
     pub client: Client,
@@ -130,7 +147,8 @@ impl TelegramClient {
     /// Create a new TelegramClient from session
     pub async fn connect(session: Arc<SqliteSession>) -> Result<Self> {
         let config = Config::new();
-        let pool = SenderPool::new(session.clone(), config.api_id);
+        let pool =
+            SenderPool::with_configuration(session.clone(), config.api_id, connection_params());
 
         // Create client from pool (need reference to whole pool)
         let client = Client::new(pool.handle.clone());
@@ -199,6 +217,20 @@ pub async fn get_client_for_init() -> Result<TelegramClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sender_pool_keeps_large_updates_queue() {
+        // grammers drops new updates once the queue is full; watch mode reads
+        // updates only after a long history export.
+        let pool = SenderPool::with_configuration(
+            Arc::new(grammers_session::storages::MemorySession::default()),
+            1,
+            connection_params(),
+        );
+
+        assert_eq!(pool.updates.max_capacity(), UPDATES_QUEUE_CAPACITY.get());
+        assert!(UPDATES_QUEUE_CAPACITY.get() >= 100_000);
+    }
     use crate::config::{LOCK_FILE, SESSION_NAME};
     use std::env;
     use std::path::PathBuf;
