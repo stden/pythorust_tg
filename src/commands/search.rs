@@ -5,9 +5,9 @@ use tracing::info;
 
 use crate::analysis::{
     embeddings::EmbeddingService,
-    graph_db::GraphStore,
+    graph_db::{GraphStats, GraphStore},
     models::AnalyzedMessage,
-    vector_db::{SearchFilter, VectorStore},
+    vector_db::{CollectionStats, SearchFilter, VectorStore},
 };
 
 /// Search configuration
@@ -45,24 +45,7 @@ pub async fn search_messages(query: &str, config: &SearchConfig) -> Result<Vec<S
     let embedding_service = EmbeddingService::new()?;
     let query_embedding = embedding_service.embed(query).await?;
 
-    // Build filter
-    let mut filter = SearchFilter::new();
-    if let Some(chat_id) = config.chat_id {
-        filter = filter.chat(chat_id);
-    }
-    if let Some(sender_id) = config.sender_id {
-        filter = filter.sender(sender_id);
-    }
-    if config.outgoing_only {
-        filter = filter.outgoing(true);
-    }
-
-    let filter_option =
-        if config.chat_id.is_some() || config.sender_id.is_some() || config.outgoing_only {
-            Some(filter)
-        } else {
-            None
-        };
+    let filter_option = search_filter(config);
 
     // Search vector DB
     let store = VectorStore::new(&config.qdrant_url).await?;
@@ -79,6 +62,25 @@ pub async fn search_messages(query: &str, config: &SearchConfig) -> Result<Vec<S
             score: r.score,
         })
         .collect())
+}
+
+/// Qdrant filter for the configured chat/sender/outgoing restrictions, if any.
+fn search_filter(config: &SearchConfig) -> Option<SearchFilter> {
+    if config.chat_id.is_none() && config.sender_id.is_none() && !config.outgoing_only {
+        return None;
+    }
+
+    let mut filter = SearchFilter::new();
+    if let Some(chat_id) = config.chat_id {
+        filter = filter.chat(chat_id);
+    }
+    if let Some(sender_id) = config.sender_id {
+        filter = filter.sender(sender_id);
+    }
+    if config.outgoing_only {
+        filter = filter.outgoing(true);
+    }
+    Some(filter)
 }
 
 /// Find conversation context for a message
@@ -138,14 +140,19 @@ pub async fn get_stats() -> Result<Stats> {
         Err(_) => None,
     };
 
-    Ok(Stats {
+    Ok(combine_stats(vector_stats, graph_stats))
+}
+
+/// Merge vector-store stats with optional graph stats (absent when Neo4j is unavailable).
+fn combine_stats(vector_stats: CollectionStats, graph_stats: Option<GraphStats>) -> Stats {
+    Stats {
         vector_points: vector_stats.points_count,
         vector_dimension: vector_stats.dimension,
         graph_users: graph_stats.as_ref().map(|s| s.user_count),
         graph_chats: graph_stats.as_ref().map(|s| s.chat_count),
         graph_messages: graph_stats.as_ref().map(|s| s.message_count),
         graph_relations: graph_stats.as_ref().map(|s| s.relation_count),
-    })
+    }
 }
 
 /// Combined statistics
@@ -235,5 +242,80 @@ mod tests {
             graph_relations: None,
         };
         assert!(format!("{:?}", stats).contains("None"));
+    }
+
+    fn config(chat_id: Option<i64>, sender_id: Option<i64>, outgoing_only: bool) -> SearchConfig {
+        SearchConfig {
+            qdrant_url: "http://qdrant.test:6333".to_string(),
+            limit: 5,
+            chat_id,
+            sender_id,
+            outgoing_only,
+        }
+    }
+
+    #[test]
+    fn test_search_filter_absent_without_restrictions() {
+        assert!(search_filter(&config(None, None, false)).is_none());
+    }
+
+    #[test]
+    fn test_search_filter_includes_each_restriction() {
+        let chat_only = search_filter(&config(Some(-100), None, false)).expect("filter");
+        assert_eq!(chat_only.chat_id, Some(-100));
+        assert_eq!(chat_only.sender_id, None);
+        assert_eq!(chat_only.is_outgoing, None);
+
+        let outgoing_only = search_filter(&config(None, None, true)).expect("filter");
+        assert_eq!(outgoing_only.chat_id, None);
+        assert_eq!(outgoing_only.is_outgoing, Some(true));
+
+        let all = search_filter(&config(Some(1), Some(2), true)).expect("filter");
+        assert_eq!(
+            (all.chat_id, all.sender_id, all.is_outgoing),
+            (Some(1), Some(2), Some(true))
+        );
+    }
+
+    #[test]
+    fn test_combine_stats_with_graph() {
+        let graph = GraphStats {
+            user_count: 10,
+            chat_count: 3,
+            message_count: 500,
+            relation_count: 42,
+        };
+
+        let stats = combine_stats(
+            CollectionStats {
+                points_count: 500,
+                dimension: 1536,
+            },
+            Some(graph),
+        );
+
+        assert_eq!(stats.vector_points, 500);
+        assert_eq!(stats.vector_dimension, 1536);
+        assert_eq!(stats.graph_users, Some(10));
+        assert_eq!(stats.graph_chats, Some(3));
+        assert_eq!(stats.graph_messages, Some(500));
+        assert_eq!(stats.graph_relations, Some(42));
+    }
+
+    #[test]
+    fn test_combine_stats_without_graph() {
+        let stats = combine_stats(
+            CollectionStats {
+                points_count: 7,
+                dimension: 768,
+            },
+            None,
+        );
+
+        assert_eq!((stats.vector_points, stats.vector_dimension), (7, 768));
+        assert_eq!(stats.graph_users, None);
+        assert_eq!(stats.graph_chats, None);
+        assert_eq!(stats.graph_messages, None);
+        assert_eq!(stats.graph_relations, None);
     }
 }

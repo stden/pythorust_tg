@@ -340,4 +340,33 @@ mod tests {
         assert!(emojis.contains("🇷🇺"));
         assert!(emojis.contains("👨‍👩‍👧‍👦"));
     }
+
+    #[test]
+    fn test_count_reactions_sums_regular_message_reactions() {
+        let client = crate::test_support::offline_telegram_client();
+        let raw = tl::types::Message {
+            reactions: Some(reactions_without_empty()),
+            ..crate::test_support::tl_message(0)
+        };
+
+        let message = crate::test_support::message_from_raw(&client, raw);
+
+        assert_eq!(count_reactions(&message), 6);
+    }
+
+    #[test]
+    fn test_count_reactions_zero_without_reactions_or_for_empty_message() {
+        let client = crate::test_support::offline_telegram_client();
+        let plain = crate::test_support::message_at(&client, 0);
+        let empty = crate::test_support::message_from_raw(
+            &client,
+            tl::types::MessageEmpty {
+                id: 2,
+                peer_id: None,
+            },
+        );
+
+        assert_eq!(count_reactions(&plain), 0);
+        assert_eq!(count_reactions(&empty), 0);
+    }
 }

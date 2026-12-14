@@ -331,16 +331,22 @@ struct STTResponse {
 
 /// List available voices.
 pub fn list_voices() {
-    println!("Доступные голоса для русского языка:");
-    println!("{}", "-".repeat(40));
+    print!("{}", format_voices());
+}
+
+/// Human-readable voice list printed by [`list_voices`].
+fn format_voices() -> String {
+    let mut text = format!("Доступные голоса для русского языка:\n{}\n", "-".repeat(40));
     for (voice_id, description) in VOICES_RU {
-        println!("  {}: {}", voice_id, description);
+        text.push_str(&format!("  {}: {}\n", voice_id, description));
     }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::embeddings::test_env::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
     use std::sync::{LazyLock, Mutex};
@@ -692,5 +698,138 @@ mod tests {
         let bytes = fs::read(&out_path).await.expect("read file");
         assert_eq!(bytes, b"ssml-bytes");
         synth_mock.assert_calls(1);
+    }
+
+    fn mock_client(server: &MockServer) -> YandexTTSClient {
+        YandexTTSClient::new(Some("key".to_string()), None, "folder".to_string())
+            .unwrap()
+            .with_urls(server.url("/tts"), server.url("/stt"))
+    }
+
+    #[test]
+    fn test_from_env_with_iam_token_builds_client() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _key = EnvGuard::remove("YANDEX_API_KEY");
+        let _token = EnvGuard::set("YANDEX_IAM_TOKEN", "iam");
+        let _folder = EnvGuard::set("YANDEX_FOLDER_ID", "folder-1");
+
+        let client = YandexTTSClient::from_env().expect("client");
+
+        assert_eq!(client.folder_id, "folder-1");
+        assert_eq!(client.get_auth_header(), "Bearer iam");
+        assert_eq!(client.tts_url, TTS_URL);
+        assert_eq!(client.stt_url, STT_URL);
+    }
+
+    #[test]
+    fn test_get_auth_header_without_credentials_is_empty() {
+        let client = YandexTTSClient {
+            http: Client::new(),
+            api_key: None,
+            iam_token: None,
+            folder_id: "folder".to_string(),
+            tts_url: TTS_URL.to_string(),
+            stt_url: STT_URL.to_string(),
+        };
+
+        assert_eq!(client.get_auth_header(), "");
+    }
+
+    #[test]
+    fn test_format_voices_lists_every_voice() {
+        let text = format_voices();
+
+        assert!(text.starts_with("Доступные голоса для русского языка:\n"));
+        assert!(text.contains(&format!("\n{}\n", "-".repeat(40))));
+        assert!(text.contains("  alena: female, neutral\n"));
+        assert_eq!(text.lines().count(), VOICES_RU.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn test_requests_to_unreachable_api_return_errors() {
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join("in.ogg");
+        fs::write(&audio, b"OggS").await.expect("write audio");
+        let url = unreachable_url();
+        let client = YandexTTSClient::new(Some("key".to_string()), None, "folder".to_string())
+            .unwrap()
+            .with_urls(&url, &url);
+        let out = dir.path().join("out.mp3");
+
+        let tts_err = client
+            .text_to_speech("hi", &out, "alena", Emotion::Neutral, 1.0, AudioFormat::Mp3)
+            .await
+            .unwrap_err();
+        let stt_err = client
+            .speech_to_text(&audio, "ru-RU", STTTopic::General)
+            .await
+            .unwrap_err();
+        let ssml_err = client
+            .text_to_speech_ssml("<speak>hi</speak>", &out, "alena")
+            .await
+            .unwrap_err();
+
+        assert!(tts_err.to_string().contains("Yandex TTS request failed"));
+        assert!(stt_err.to_string().contains("Yandex STT request failed"));
+        assert!(ssml_err.to_string().contains("Yandex TTS request failed"));
+    }
+
+    #[tokio::test]
+    async fn test_speech_to_text_missing_audio_returns_error() {
+        let dir = tempdir().expect("tempdir");
+        let server = MockServer::start_async().await;
+
+        let err = mock_client(&server)
+            .speech_to_text(&dir.path().join("absent.ogg"), "ru-RU", STTTopic::Names)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to read audio file"));
+    }
+
+    #[tokio::test]
+    async fn test_synthesis_into_missing_directory_returns_error() {
+        let dir = tempdir().expect("tempdir");
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/tts");
+            then.status(200).body("audio");
+        });
+        let out = dir.path().join("missing/out.mp3");
+        let client = mock_client(&server);
+
+        let tts_err = client
+            .text_to_speech("hi", &out, "alena", Emotion::Evil, 1.0, AudioFormat::Lpcm)
+            .await
+            .unwrap_err();
+        let ssml_err = client
+            .text_to_speech_ssml("<speak>hi</speak>", &out, "alena")
+            .await
+            .unwrap_err();
+
+        assert!(tts_err.to_string().contains("Failed to create file"));
+        assert!(ssml_err.to_string().contains("Failed to create file"));
+    }
+
+    #[tokio::test]
+    async fn test_text_to_speech_ssml_reports_api_error() {
+        let dir = tempdir().expect("tempdir");
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/tts")
+                .form_urlencoded_tuple("ssml", "<speak>hi</speak>")
+                .form_urlencoded_tuple("format", "mp3");
+            then.status(400).body("bad ssml");
+        });
+
+        let err = mock_client(&server)
+            .text_to_speech_ssml("<speak>hi</speak>", &dir.path().join("out.mp3"), "alena")
+            .await
+            .unwrap_err();
+
+        mock.assert_calls(1);
+        assert!(err.to_string().contains("Yandex TTS error 400"));
+        assert!(err.to_string().contains("bad ssml"));
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! Prompts are stored in the project root `prompts/` directory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
 
@@ -53,20 +53,16 @@ pub fn load_prompt(filename: &str) -> Result<String> {
 /// Path to the prompts directory.
 pub fn prompts_dir() -> PathBuf {
     // Look for prompts/ relative to the current directory or parent directories.
-    let candidates = [
-        PathBuf::from("prompts"),
-        PathBuf::from("../prompts"),
-        PathBuf::from("../../prompts"),
-    ];
+    prompts_dir_from(Path::new(""))
+}
 
-    for path in candidates {
-        if path.exists() {
-            return path;
-        }
-    }
-
-    // Fallback
-    PathBuf::from("prompts")
+/// First existing `prompts/` under `base` or its two parents, else `base/prompts`.
+fn prompts_dir_from(base: &Path) -> PathBuf {
+    ["prompts", "../prompts", "../../prompts"]
+        .map(|dir| base.join(dir))
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap_or_else(|| base.join("prompts"))
 }
 
 /// List all available prompts.
@@ -133,6 +129,41 @@ mod tests {
         let dir = prompts_dir();
         // Should return some path, even if fallback
         assert!(!dir.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn test_prompts_dir_from_prefers_nearest_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("a").join("b");
+        std::fs::create_dir_all(base.join("prompts")).expect("create prompts");
+        std::fs::create_dir_all(temp.path().join("prompts")).expect("create outer prompts");
+
+        assert_eq!(prompts_dir_from(&base), base.join("prompts"));
+    }
+
+    #[test]
+    fn test_prompts_dir_from_searches_two_parents() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("a").join("b");
+        std::fs::create_dir_all(&base).expect("create base");
+        std::fs::create_dir_all(temp.path().join("prompts")).expect("create prompts");
+
+        assert_eq!(prompts_dir_from(&base), base.join("../../prompts"));
+    }
+
+    #[test]
+    fn test_prompts_dir_from_falls_back_when_missing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("a").join("b");
+        std::fs::create_dir_all(&base).expect("create base");
+
+        assert_eq!(prompts_dir_from(&base), base.join("prompts"));
+    }
+
+    #[test]
+    fn test_prompts_dir_relative_to_current_directory() {
+        // Without a base the candidates stay relative, as before.
+        assert!(prompts_dir().is_relative());
     }
 
     #[test]

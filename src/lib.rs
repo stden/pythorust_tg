@@ -42,6 +42,9 @@ pub use mysql_async;
 pub mod commands;
 
 #[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -90,27 +93,46 @@ mod tests {
         let _ = SessionLock::acquire; // Method exists
     }
 
+    use std::any::type_name;
+
     #[test]
     fn test_integration_clients_re_exported() {
-        // Verify integration clients are re-exported
-        fn _uses_openai(_: OpenAIClient) {}
-        fn _uses_gemini(_: GeminiClient) {}
-        fn _uses_ollama(_: OllamaClient) {}
-        fn _uses_claude(_: ClaudeClient) {}
-        fn _uses_yandex(_: YandexTTSClient) {}
+        // The crate-root names must resolve to the integration clients.
+        assert_eq!(
+            type_name::<OpenAIClient>(),
+            "telegram_reader::integrations::openai::OpenAIClient"
+        );
+        assert_eq!(
+            type_name::<GeminiClient>(),
+            "telegram_reader::integrations::gemini::GeminiClient"
+        );
+        assert_eq!(
+            type_name::<OllamaClient>(),
+            "telegram_reader::integrations::ollama::OllamaClient"
+        );
+        assert_eq!(
+            type_name::<ClaudeClient>(),
+            "telegram_reader::integrations::claude::ClaudeClient"
+        );
+        assert_eq!(
+            type_name::<YandexTTSClient>(),
+            "telegram_reader::integrations::yandex_tts::YandexTTSClient"
+        );
     }
 
     #[test]
     fn test_grammers_client_re_export() {
-        // Verify grammers_client is re-exported for binaries
-        use grammers_client::Client;
-        fn _uses_client(_: &Client) {}
+        // Binaries reach grammers through the crate root.
+        let client = type_name::<crate::grammers_client::Client>();
+        assert!(client.starts_with("grammers_client::"), "{client}");
+        assert!(client.ends_with("::Client"), "{client}");
     }
 
     #[test]
     fn test_mysql_async_re_export() {
-        // Verify mysql_async is re-exported for binaries
-        use mysql_async::Pool;
-        fn _uses_pool(_: &Pool) {}
+        // Binaries reach mysql_async through the crate root.
+        let pool = type_name::<crate::mysql_async::Pool>();
+        assert!(pool.starts_with("mysql_async::"), "{pool}");
+        assert!(pool.ends_with("::Pool"), "{pool}");
     }
 }

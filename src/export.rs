@@ -49,27 +49,7 @@ impl ExportWriter {
             return name.clone();
         }
 
-        // Try to get sender from message
-        let name = if let Some(sender) = message.sender() {
-            match sender {
-                Peer::User(user) => {
-                    let name = user.full_name();
-                    if name.is_empty() {
-                        user.username()
-                            .map(|u| format!("@{}", u))
-                            .unwrap_or_else(|| "Неизвестный".to_string())
-                    } else {
-                        name
-                    }
-                }
-                Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-                Peer::Channel(c) => c.title().to_string(),
-                Peer::Community(c) => c.title().to_string(),
-            }
-        } else {
-            "Неизвестный отправитель".to_string()
-        };
-
+        let name = sender_display_name(message.sender());
         self.sender_cache.insert(sender_id, name.clone());
         name
     }
@@ -104,6 +84,26 @@ impl ExportWriter {
     pub fn finish(mut self) -> Result<()> {
         self.writer.flush()?;
         Ok(())
+    }
+}
+
+/// Display name for a message sender: full name, `@username`, or chat title.
+fn sender_display_name(sender: Option<&Peer>) -> String {
+    match sender {
+        Some(Peer::User(user)) => {
+            let name = user.full_name();
+            if name.is_empty() {
+                user.username()
+                    .map(|u| format!("@{}", u))
+                    .unwrap_or_else(|| "Неизвестный".to_string())
+            } else {
+                name
+            }
+        }
+        Some(Peer::Group(g)) => g.title().unwrap_or("Group").to_string(),
+        Some(Peer::Channel(c)) => c.title().to_string(),
+        Some(Peer::Community(c)) => c.title().to_string(),
+        None => "Неизвестный отправитель".to_string(),
     }
 }
 
@@ -261,6 +261,70 @@ mod tests {
         let lines: Vec<_> = output.lines().collect();
         assert_eq!(lines[0], "Header");
         assert_eq!(lines[1], "User: Hello");
+
+        Ok(())
+    }
+
+    use crate::test_support::{message_at, offline_telegram_client, tl_channel, tl_chat, tl_user};
+    use grammers_client::peer::User;
+    use grammers_tl_types as tl;
+
+    fn user(first: Option<&str>, last: Option<&str>, username: Option<&str>) -> Peer {
+        let raw = tl::types::User {
+            first_name: first.map(str::to_string),
+            last_name: last.map(str::to_string),
+            username: username.map(str::to_string),
+            ..tl_user(1)
+        };
+        Peer::User(User::from_raw(&offline_telegram_client(), raw.into()))
+    }
+
+    fn chat(raw: impl Into<tl::enums::Chat>) -> Peer {
+        Peer::from_raw(&offline_telegram_client(), raw.into())
+    }
+
+    #[test]
+    fn test_sender_display_name_for_users() {
+        let full = user(Some("Ann"), Some("Lee"), Some("ann"));
+        let handle_only = user(None, None, Some("ann"));
+        let anonymous = user(None, None, None);
+
+        assert_eq!(sender_display_name(Some(&full)), "Ann Lee");
+        assert_eq!(sender_display_name(Some(&handle_only)), "@ann");
+        assert_eq!(sender_display_name(Some(&anonymous)), "Неизвестный");
+    }
+
+    #[test]
+    fn test_sender_display_name_for_chats() {
+        let channel = chat(tl_channel(1, "News"));
+        let group = chat(tl_chat(2, "Family"));
+        let untitled = chat(tl::types::ChatEmpty { id: 3 });
+
+        assert_eq!(sender_display_name(Some(&channel)), "News");
+        assert_eq!(sender_display_name(Some(&group)), "Family");
+        assert_eq!(sender_display_name(Some(&untitled)), "Group");
+        assert_eq!(sender_display_name(None), "Неизвестный отправитель");
+    }
+
+    #[test]
+    fn test_get_sender_name_caches_resolved_names() -> crate::error::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let chat_path = temp.path().join("cache_chat");
+        let mut writer = ExportWriter::new(&chat_path.to_string_lossy())?;
+        let message = message_at(&offline_telegram_client(), 0);
+        writer.sender_cache.insert(9, "Cached Name".to_string());
+
+        // Messages built offline carry no sender peer.
+        assert_eq!(
+            writer.get_sender_name(5, &message),
+            "Неизвестный отправитель"
+        );
+        assert_eq!(
+            writer.sender_cache.get(&5).map(String::as_str),
+            Some("Неизвестный отправитель")
+        );
+        assert_eq!(writer.get_sender_name(9, &message), "Cached Name");
+        assert!(chat_path.with_extension("md").is_file());
 
         Ok(())
     }

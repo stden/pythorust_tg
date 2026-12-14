@@ -828,4 +828,81 @@ mod tests {
 
         assert!(format!("{err}").contains("не подтвердил"));
     }
+
+    /// Poison the team cache mutex by panicking while it is held.
+    fn poison(cache: Arc<Mutex<HashMap<String, String>>>) {
+        let result = std::thread::spawn(move || {
+            let _held = cache.lock().unwrap();
+            panic!("poison team cache");
+        })
+        .join();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_get_team_id_unreachable_api_returns_error() {
+        let url = format!(
+            "{}/graphql",
+            crate::analysis::embeddings::test_env::unreachable_url()
+        );
+        let client = LinearClient::with_base_url("test-key", url).expect("client");
+
+        let err = client.get_team_id("APP").await.unwrap_err();
+
+        assert!(err.to_string().contains("Не удалось обратиться к Linear"));
+    }
+
+    #[tokio::test]
+    async fn test_get_team_id_without_data_returns_error() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/graphql");
+            then.status(200)
+                .json_body(serde_json::json!({ "data": null }));
+        });
+
+        let err = setup_client(&server).get_team_id("APP").await.unwrap_err();
+
+        assert!(err.to_string().contains("Пустой ответ от Linear"));
+    }
+
+    #[tokio::test]
+    async fn test_get_team_id_reports_poisoned_cache_before_request() {
+        let server = MockServer::start_async().await;
+        let any_request = server.mock(|when, then| {
+            when.any_request();
+            then.status(200);
+        });
+        let client = setup_client(&server);
+        poison(client.team_cache.clone());
+
+        let err = client.get_team_id("APP").await.unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("Не удалось получить доступ к кешу команд"));
+        any_request.assert_calls(0);
+    }
+
+    #[tokio::test]
+    async fn test_get_team_id_reports_cache_poisoned_during_request() {
+        let server = MockServer::start_async().await;
+        let client = setup_client(&server);
+        let cache = client.team_cache.clone();
+        server.mock(move |when, then| {
+            when.method(POST).path("/graphql");
+            then.respond_with(move |_req: &HttpMockRequest| {
+                poison(cache.clone());
+                HttpMockResponse::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(r#"{"data":{"team":{"id":"team-1","key":"APP"}}}"#)
+                    .build()
+            });
+        });
+
+        let err = client.get_team_id("APP").await.unwrap_err();
+
+        assert!(err.to_string().contains("Не удалось обновить кеш команд"));
+    }
 }

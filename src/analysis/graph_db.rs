@@ -21,11 +21,15 @@ impl GraphStore {
 
     /// Connect using environment variables
     pub async fn from_env() -> Result<Self> {
-        let uri =
-            std::env::var("NEO4J_URI").unwrap_or_else(|_| "bolt://localhost:7687".to_string());
-        let user = std::env::var("NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
-        let password = std::env::var("NEO4J_PASSWORD")
-            .map_err(|_| anyhow::anyhow!("NEO4J_PASSWORD not set"))?;
+        Self::from_vars(|key| std::env::var(key).ok()).await
+    }
+
+    /// Connect using settings from a variable lookup (the process environment in production).
+    async fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let uri = var("NEO4J_URI").unwrap_or_else(|| "bolt://localhost:7687".to_string());
+        let user = var("NEO4J_USER").unwrap_or_else(|| "neo4j".to_string());
+        let password =
+            var("NEO4J_PASSWORD").ok_or_else(|| anyhow::anyhow!("NEO4J_PASSWORD not set"))?;
 
         Self::new(&uri, &user, &password).await
     }
@@ -350,7 +354,10 @@ pub struct GraphStats {
 
 #[cfg(test)]
 mod tests {
+    use super::fake_bolt::{node, FakeNeo4j, Pack, Reply};
     use super::*;
+    use crate::analysis::models::RelationType;
+    use chrono::TimeZone;
 
     #[test]
     fn test_graph_stats_default() {
@@ -407,11 +414,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires Neo4j connection
     async fn test_graph_store_from_env_requires_password() {
-        std::env::remove_var("NEO4J_PASSWORD");
-        let result = GraphStore::from_env().await;
-        assert!(result.is_err());
+        let result = GraphStore::from_vars(|_| None).await;
+
+        let err = result.err().expect("missing password must fail");
+        assert!(err.to_string().contains("NEO4J_PASSWORD not set"));
     }
 
     #[test]
@@ -496,5 +503,747 @@ mod tests {
         assert!(stats.relation_count > stats.message_count);
         assert!(stats.message_count > stats.user_count);
         assert!(stats.user_count > stats.chat_count);
+    }
+
+    fn user_node() -> UserNode {
+        UserNode {
+            user_id: 7,
+            name: "Alice".to_string(),
+            username: Some("alice".to_string()),
+            message_count: 12,
+            reactions_received: 3,
+            avg_sentiment: Some(0.5),
+            active_chats: vec![1],
+        }
+    }
+
+    fn message(reply_to_id: Option<i32>) -> AnalyzedMessage {
+        let mut msg = AnalyzedMessage::new(
+            101,
+            -1001,
+            "Rustaceans".to_string(),
+            7,
+            "Alice".to_string(),
+            "Hello graph".to_string(),
+            chrono::Utc.with_ymd_and_hms(2025, 1, 2, 3, 4, 5).unwrap(),
+        );
+        msg.reply_to_id = reply_to_id;
+        msg.reaction_count = 2;
+        msg.reactions = vec!["👍".to_string()];
+        msg.topics = vec!["rust".to_string()];
+        msg.sentiment = Some(0.25);
+        msg.is_outgoing = true;
+        msg
+    }
+
+    async fn store_for(server: &FakeNeo4j) -> GraphStore {
+        GraphStore::new(&server.uri, "neo4j", "secret")
+            .await
+            .expect("lazy Neo4j connection")
+    }
+
+    #[tokio::test]
+    async fn test_graph_store_from_vars_authenticates_with_configured_user() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+        let vars: std::collections::HashMap<&str, String> = [
+            ("NEO4J_URI", server.uri.clone()),
+            ("NEO4J_USER", "graph-user".to_string()),
+            ("NEO4J_PASSWORD", "graph-pass".to_string()),
+        ]
+        .into();
+        let store = GraphStore::from_vars(move |key| vars.get(key).cloned())
+            .await
+            .expect("store");
+
+        store.upsert_user(&user_node()).await.expect("query");
+
+        assert_eq!(
+            server.principals(),
+            vec![Some(Pack::Str("graph-user".to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_init_schema_creates_idempotent_constraints_and_indexes() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+
+        store_for(&server)
+            .await
+            .init_schema()
+            .await
+            .expect("schema");
+
+        let queries = server.queries();
+        assert_eq!(queries.len(), 7);
+        assert!(queries[..3]
+            .iter()
+            .all(|q| q.starts_with("CREATE CONSTRAINT")));
+        assert!(queries[3..].iter().all(|q| q.starts_with("CREATE INDEX")));
+        assert!(queries.iter().all(|q| q.contains("IF NOT EXISTS")));
+    }
+
+    #[tokio::test]
+    async fn test_upsert_user_merges_by_user_id() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+
+        store_for(&server)
+            .await
+            .upsert_user(&user_node())
+            .await
+            .expect("upsert");
+
+        let runs = server.runs();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].query.contains("MERGE (u:User {user_id: $user_id})"));
+        assert_eq!(runs[0].param("user_id"), &Pack::Int(7));
+        assert_eq!(runs[0].param("name"), &Pack::Str("Alice".to_string()));
+        assert_eq!(runs[0].param("username"), &Pack::Str("alice".to_string()));
+        assert_eq!(runs[0].param("message_count"), &Pack::Int(12));
+        assert_eq!(runs[0].param("reactions_received"), &Pack::Int(3));
+        assert_eq!(runs[0].param("avg_sentiment"), &Pack::Float(0.5));
+    }
+
+    #[tokio::test]
+    async fn test_upsert_user_sends_null_for_missing_optional_fields() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+        let user = UserNode {
+            username: None,
+            avg_sentiment: None,
+            ..user_node()
+        };
+
+        store_for(&server)
+            .await
+            .upsert_user(&user)
+            .await
+            .expect("upsert");
+
+        let runs = server.runs();
+        assert_eq!(runs[0].param("username"), &Pack::Null);
+        assert_eq!(runs[0].param("avg_sentiment"), &Pack::Null);
+    }
+
+    #[tokio::test]
+    async fn test_upsert_chat_merges_by_chat_id() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+        let chat = ChatNode {
+            chat_id: -1001,
+            name: "Rustaceans".to_string(),
+            chat_type: "group".to_string(),
+            message_count: 500,
+            participant_count: 42,
+        };
+
+        store_for(&server)
+            .await
+            .upsert_chat(&chat)
+            .await
+            .expect("upsert");
+
+        let runs = server.runs();
+        assert!(runs[0].query.contains("MERGE (c:Chat {chat_id: $chat_id})"));
+        assert_eq!(runs[0].param("chat_id"), &Pack::Int(-1001));
+        assert_eq!(runs[0].param("chat_type"), &Pack::Str("group".to_string()));
+        assert_eq!(runs[0].param("message_count"), &Pack::Int(500));
+        assert_eq!(runs[0].param("participant_count"), &Pack::Int(42));
+    }
+
+    #[tokio::test]
+    async fn test_upsert_message_links_sender_chat_and_reply_target() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+        let msg = message(Some(100));
+
+        store_for(&server)
+            .await
+            .upsert_message(&msg)
+            .await
+            .expect("upsert");
+
+        let runs = server.runs();
+        assert_eq!(runs.len(), 4);
+        let uuid = Pack::Str(msg.id.to_string());
+        assert!(runs[0].query.contains("MERGE (m:Message {uuid: $uuid})"));
+        assert_eq!(runs[0].param("uuid"), &uuid);
+        assert_eq!(runs[0].param("telegram_id"), &Pack::Int(101));
+        assert_eq!(
+            runs[0].param("timestamp"),
+            &Pack::Str("2025-01-02T03:04:05+00:00".to_string())
+        );
+        assert_eq!(
+            runs[0].param("topics"),
+            &Pack::List(vec![Pack::Str("rust".to_string())])
+        );
+        assert_eq!(runs[0].param("sentiment"), &Pack::Float(0.25));
+        assert_eq!(runs[0].param("is_outgoing"), &Pack::Bool(true));
+        assert!(runs[1].query.contains("MERGE (u)-[:SENT]->(m)"));
+        assert_eq!(runs[1].param("sender_id"), &Pack::Int(7));
+        assert!(runs[2].query.contains("MERGE (m)-[:IN_CHAT]->(c)"));
+        assert_eq!(runs[2].param("chat_id"), &Pack::Int(-1001));
+        assert!(runs[3].query.contains("MERGE (m)-[:REPLIES_TO]->(target)"));
+        assert_eq!(runs[3].param("reply_to_id"), &Pack::Int(100));
+        assert_eq!(runs[3].param("uuid"), &uuid);
+    }
+
+    #[tokio::test]
+    async fn test_upsert_messages_counts_messages_without_reply_links() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+
+        let count = store_for(&server)
+            .await
+            .upsert_messages(&[message(None), message(None)])
+            .await
+            .expect("upsert");
+
+        assert_eq!(count, 2);
+        let queries = server.queries();
+        assert_eq!(queries.len(), 6);
+        assert!(queries.iter().all(|q| !q.contains("REPLIES_TO")));
+    }
+
+    #[tokio::test]
+    async fn test_create_relation_uses_relation_type_label() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+        let relation = MessageRelation {
+            from_id: "a".to_string(),
+            to_id: "b".to_string(),
+            relation_type: RelationType::SimilarTo,
+            weight: 0.75,
+            properties: serde_json::json!({ "score": 1 }),
+        };
+
+        store_for(&server)
+            .await
+            .create_relation(&relation)
+            .await
+            .expect("relation");
+
+        let runs = server.runs();
+        assert!(runs[0].query.contains("MERGE (a)-[r:SIMILAR_TO]->(b)"));
+        assert_eq!(runs[0].param("from_id"), &Pack::Str("a".to_string()));
+        assert_eq!(runs[0].param("to_id"), &Pack::Str("b".to_string()));
+        assert_eq!(runs[0].param("weight"), &Pack::Float(0.75));
+        assert_eq!(
+            runs[0].param("properties"),
+            &Pack::Str(r#"{"score":1}"#.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_find_interacting_users_maps_user_nodes() {
+        let server = FakeNeo4j::start(|_| {
+            Reply::rows(
+                &["other"],
+                vec![
+                    vec![node(
+                        1,
+                        "User",
+                        vec![
+                            ("user_id", Pack::Int(8)),
+                            ("name", Pack::Str("Bob".to_string())),
+                            ("username", Pack::Str("bob".to_string())),
+                            ("message_count", Pack::Int(30)),
+                            ("reactions_received", Pack::Int(4)),
+                            ("avg_sentiment", Pack::Float(0.5)),
+                        ],
+                    )],
+                    vec![node(2, "User", vec![])],
+                    vec![Pack::Null],
+                ],
+            )
+        })
+        .await;
+
+        let users = store_for(&server)
+            .await
+            .find_interacting_users(7, 5)
+            .await
+            .expect("users");
+
+        let runs = server.runs();
+        assert!(runs[0].query.contains("WHERE other.user_id <> $user_id"));
+        assert_eq!(runs[0].param("user_id"), &Pack::Int(7));
+        assert_eq!(runs[0].param("limit"), &Pack::Int(5));
+        assert_eq!(users.len(), 2, "non-node rows are skipped");
+        assert_eq!(users[0].user_id, 8);
+        assert_eq!(users[0].name, "Bob");
+        assert_eq!(users[0].username.as_deref(), Some("bob"));
+        assert_eq!(users[0].message_count, 30);
+        assert_eq!(users[0].reactions_received, 4);
+        assert_eq!(users[0].avg_sentiment, Some(0.5));
+        assert_eq!(users[1].user_id, 0);
+        assert_eq!(users[1].name, "");
+        assert_eq!(users[1].username, None);
+        assert_eq!(users[1].avg_sentiment, None);
+    }
+
+    #[tokio::test]
+    async fn test_find_conversation_thread_maps_messages() {
+        let uuid = uuid::Uuid::new_v4();
+        let full_message = node(
+            1,
+            "Message",
+            vec![
+                ("uuid", Pack::Str(uuid.to_string())),
+                ("telegram_id", Pack::Int(101)),
+                ("text", Pack::Str("Hello".to_string())),
+                (
+                    "timestamp",
+                    Pack::Str("2025-01-02T03:04:05+00:00".to_string()),
+                ),
+                ("reply_to_id", Pack::Int(100)),
+                ("reaction_count", Pack::Int(2)),
+                ("reactions", Pack::List(vec![Pack::Str("🔥".to_string())])),
+                ("is_outgoing", Pack::Bool(true)),
+                ("topics", Pack::List(vec![Pack::Str("rust".to_string())])),
+                ("sentiment", Pack::Float(0.25)),
+            ],
+        );
+        let sender = node(
+            2,
+            "User",
+            vec![
+                ("user_id", Pack::Int(7)),
+                ("name", Pack::Str("Alice".to_string())),
+            ],
+        );
+        let chat = node(
+            3,
+            "Chat",
+            vec![
+                ("chat_id", Pack::Int(-1001)),
+                ("name", Pack::Str("Rustaceans".to_string())),
+            ],
+        );
+        let rows = vec![
+            vec![full_message, sender.clone(), chat.clone()],
+            vec![node(4, "Message", vec![]), sender.clone(), chat.clone()],
+            vec![Pack::Null, sender, chat],
+        ];
+        let server =
+            FakeNeo4j::start(move |_| Reply::rows(&["m", "sender", "chat"], rows.clone())).await;
+
+        let messages = store_for(&server)
+            .await
+            .find_conversation_thread(&uuid.to_string(), 3)
+            .await
+            .expect("thread");
+
+        let runs = server.runs();
+        assert!(runs[0].query.contains("[:REPLIES_TO*0..$depth]"));
+        assert_eq!(runs[0].param("depth"), &Pack::Int(3));
+        assert_eq!(messages.len(), 2, "rows without a message node are skipped");
+        let first = &messages[0];
+        assert_eq!(first.id, uuid);
+        assert_eq!(first.telegram_id, 101);
+        assert_eq!(first.chat_id, -1001);
+        assert_eq!(first.chat_name, "Rustaceans");
+        assert_eq!(first.sender_id, 7);
+        assert_eq!(first.sender_name, "Alice");
+        assert_eq!(first.text, "Hello");
+        assert_eq!(
+            first.timestamp,
+            chrono::Utc.with_ymd_and_hms(2025, 1, 2, 3, 4, 5).unwrap()
+        );
+        assert_eq!(first.reply_to_id, Some(100));
+        assert_eq!(first.reaction_count, 2);
+        assert_eq!(first.reactions, vec!["🔥".to_string()]);
+        assert!(first.is_outgoing);
+        assert_eq!(first.topics, vec!["rust".to_string()]);
+        assert_eq!(first.sentiment, Some(0.25));
+        let sparse = &messages[1];
+        assert_ne!(sparse.id, uuid, "missing uuid gets a fresh one");
+        assert_eq!(sparse.telegram_id, 0);
+        assert!(sparse.text.is_empty());
+        assert!(chrono::Utc::now() - sparse.timestamp < chrono::Duration::minutes(1));
+        assert!(!sparse.is_outgoing);
+        assert_eq!(sparse.sentiment, None);
+    }
+
+    #[tokio::test]
+    async fn test_stats_reads_counts() {
+        let server = FakeNeo4j::start(|_| {
+            Reply::rows(
+                &["users", "chats", "messages", "relations"],
+                vec![vec![
+                    Pack::Int(5),
+                    Pack::Int(2),
+                    Pack::Int(300),
+                    Pack::Int(900),
+                ]],
+            )
+        })
+        .await;
+
+        let stats = store_for(&server).await.stats().await.expect("stats");
+
+        assert_eq!(stats.user_count, 5);
+        assert_eq!(stats.chat_count, 2);
+        assert_eq!(stats.message_count, 300);
+        assert_eq!(stats.relation_count, 900);
+    }
+
+    #[tokio::test]
+    async fn test_stats_without_rows_returns_zeroes() {
+        let server = FakeNeo4j::start(|_| Reply::rows(&["users"], vec![])).await;
+
+        let stats = store_for(&server).await.stats().await.expect("stats");
+
+        assert_eq!(
+            stats.user_count + stats.chat_count + stats.message_count + stats.relation_count,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_failure_is_propagated() {
+        let server = FakeNeo4j::start(|_| Reply::failure("Invalid input 'MERGE'")).await;
+
+        let err = store_for(&server)
+            .await
+            .upsert_user(&user_node())
+            .await
+            .expect_err("server failure must surface");
+
+        assert!(err.to_string().contains("Invalid input 'MERGE'"));
+    }
+}
+
+/// Minimal in-process Bolt 4.1 server: records RUN statements and replies with canned rows.
+#[cfg(test)]
+mod fake_bolt {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const HELLO: u8 = 0x01;
+    const RUN: u8 = 0x10;
+    const PULL: u8 = 0x3F;
+    const SUCCESS: u8 = 0x70;
+    const RECORD: u8 = 0x71;
+    const FAILURE: u8 = 0x7F;
+    const NODE: u8 = 0x4E;
+
+    /// PackStream values used by the fake server.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Pack {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Str(String),
+        List(Vec<Pack>),
+        Map(Vec<(String, Pack)>),
+        Struct(u8, Vec<Pack>),
+    }
+
+    /// Node with a single label.
+    pub fn node(id: i64, label: &str, properties: Vec<(&str, Pack)>) -> Pack {
+        let properties = properties
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        Pack::Struct(
+            NODE,
+            vec![
+                Pack::Int(id),
+                Pack::List(vec![Pack::Str(label.to_string())]),
+                Pack::Map(properties),
+            ],
+        )
+    }
+
+    /// Canned answer for one RUN statement.
+    pub enum Reply {
+        Rows(Vec<String>, Vec<Vec<Pack>>),
+        Failure(String),
+    }
+
+    impl Reply {
+        pub fn empty() -> Self {
+            Self::Rows(Vec::new(), Vec::new())
+        }
+
+        pub fn rows(fields: &[&str], rows: Vec<Vec<Pack>>) -> Self {
+            Self::Rows(fields.iter().map(|f| f.to_string()).collect(), rows)
+        }
+
+        pub fn failure(message: &str) -> Self {
+            Self::Failure(message.to_string())
+        }
+    }
+
+    /// A RUN statement received by the server.
+    #[derive(Debug, Clone)]
+    pub struct Run {
+        pub query: String,
+        params: Pack,
+    }
+
+    impl Run {
+        pub fn param(&self, key: &str) -> &Pack {
+            map_get(&self.params, key).expect("query parameter present")
+        }
+    }
+
+    type Responder = Arc<dyn Fn(&str) -> Reply + Send + Sync>;
+
+    #[derive(Default)]
+    struct Log {
+        runs: Vec<Run>,
+        principals: Vec<Option<Pack>>,
+    }
+
+    pub struct FakeNeo4j {
+        pub uri: String,
+        log: Arc<Mutex<Log>>,
+    }
+
+    impl FakeNeo4j {
+        pub async fn start(responder: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let uri = format!("bolt://{}", listener.local_addr().expect("addr"));
+            let log = Arc::new(Mutex::new(Log::default()));
+            let responder: Responder = Arc::new(responder);
+            let server_log = log.clone();
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::spawn(serve(socket, responder.clone(), server_log.clone()));
+                }
+            });
+            Self { uri, log }
+        }
+
+        pub fn runs(&self) -> Vec<Run> {
+            self.log.lock().expect("log").runs.clone()
+        }
+
+        pub fn queries(&self) -> Vec<String> {
+            self.runs().into_iter().map(|r| r.query).collect()
+        }
+
+        pub fn principals(&self) -> Vec<Option<Pack>> {
+            self.log.lock().expect("log").principals.clone()
+        }
+    }
+
+    /// Serve one client connection until it disconnects.
+    async fn serve(
+        mut socket: TcpStream,
+        responder: Responder,
+        log: Arc<Mutex<Log>>,
+    ) -> Option<()> {
+        let mut handshake = [0u8; 20];
+        socket.read_exact(&mut handshake).await.ok()?;
+        assert_eq!(handshake[..4], [0x60, 0x60, 0xB0, 0x17], "Bolt magic");
+        socket.write_all(&[0, 0, 1, 4]).await.ok()?; // Bolt 4.1
+
+        let mut pending_rows = Vec::new();
+        while let Some(message) = read_message(&mut socket).await {
+            let Pack::Struct(signature, fields) = decode(&message, &mut 0) else {
+                panic!("client message is not a struct");
+            };
+            let replies = match signature {
+                HELLO => {
+                    let principal = map_get(&fields[0], "principal").cloned();
+                    log.lock().expect("log").principals.push(principal);
+                    vec![success(vec![])]
+                }
+                RUN => {
+                    let Pack::Str(query) = &fields[0] else {
+                        panic!("RUN without query");
+                    };
+                    log.lock().expect("log").runs.push(Run {
+                        query: query.clone(),
+                        params: fields[1].clone(),
+                    });
+                    match responder(query) {
+                        Reply::Rows(columns, rows) => {
+                            pending_rows = rows;
+                            let columns = columns.into_iter().map(Pack::Str).collect();
+                            vec![success(vec![("fields", Pack::List(columns))])]
+                        }
+                        Reply::Failure(message) => vec![Pack::Struct(
+                            FAILURE,
+                            vec![Pack::Map(vec![
+                                (
+                                    "code".to_string(),
+                                    Pack::Str("Neo.ClientError.Statement.SyntaxError".to_string()),
+                                ),
+                                ("message".to_string(), Pack::Str(message)),
+                            ])],
+                        )],
+                    }
+                }
+                PULL => {
+                    let mut replies: Vec<Pack> = pending_rows
+                        .drain(..)
+                        .map(|row| Pack::Struct(RECORD, vec![Pack::List(row)]))
+                        .collect();
+                    replies.push(success(vec![("has_more", Pack::Bool(false))]));
+                    replies
+                }
+                _ => vec![success(vec![])],
+            };
+            for reply in replies {
+                write_message(&mut socket, &reply).await.ok()?;
+            }
+        }
+        Some(())
+    }
+
+    fn success(metadata: Vec<(&str, Pack)>) -> Pack {
+        let metadata = metadata
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        Pack::Struct(SUCCESS, vec![Pack::Map(metadata)])
+    }
+
+    fn map_get<'a>(map: &'a Pack, key: &str) -> Option<&'a Pack> {
+        let Pack::Map(entries) = map else {
+            panic!("expected a map, got {map:?}");
+        };
+        entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    async fn read_message(socket: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut message = Vec::new();
+        loop {
+            let size = socket.read_u16().await.ok()? as usize;
+            if size == 0 {
+                return Some(message);
+            }
+            let start = message.len();
+            message.resize(start + size, 0);
+            socket.read_exact(&mut message[start..]).await.ok()?;
+        }
+    }
+
+    async fn write_message(socket: &mut TcpStream, message: &Pack) -> std::io::Result<()> {
+        let mut body = Vec::new();
+        encode(message, &mut body);
+        let mut framed = Vec::with_capacity(body.len() + 4);
+        for chunk in body.chunks(u16::MAX as usize) {
+            framed.extend((chunk.len() as u16).to_be_bytes());
+            framed.extend(chunk);
+        }
+        framed.extend([0, 0]);
+        socket.write_all(&framed).await
+    }
+
+    /// Encode with fixed-width forms (INT_64, 16-bit sizes): valid PackStream and branch-free.
+    fn encode(value: &Pack, out: &mut Vec<u8>) {
+        match value {
+            Pack::Null => out.push(0xC0),
+            Pack::Bool(b) => out.push(if *b { 0xC3 } else { 0xC2 }),
+            Pack::Int(i) => {
+                out.push(0xCB);
+                out.extend(i.to_be_bytes());
+            }
+            Pack::Float(f) => {
+                out.push(0xC1);
+                out.extend(f.to_be_bytes());
+            }
+            Pack::Str(s) => {
+                encode_size(0xD1, s.len(), out);
+                out.extend(s.as_bytes());
+            }
+            Pack::List(items) => {
+                encode_size(0xD5, items.len(), out);
+                items.iter().for_each(|item| encode(item, out));
+            }
+            Pack::Map(entries) => {
+                encode_size(0xD9, entries.len(), out);
+                for (key, value) in entries {
+                    encode(&Pack::Str(key.clone()), out);
+                    encode(value, out);
+                }
+            }
+            Pack::Struct(signature, fields) => {
+                out.push(0xB0 | fields.len() as u8);
+                out.push(*signature);
+                fields.iter().for_each(|field| encode(field, out));
+            }
+        }
+    }
+
+    fn encode_size(marker: u8, len: usize, out: &mut Vec<u8>) {
+        out.push(marker);
+        out.extend(u16::try_from(len).expect("fits in 16 bits").to_be_bytes());
+    }
+
+    fn take<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> &'a [u8] {
+        let bytes = &buf[*pos..*pos + len];
+        *pos += len;
+        bytes
+    }
+
+    fn read_len(buf: &[u8], pos: &mut usize, width: usize) -> usize {
+        take(buf, pos, width)
+            .iter()
+            .fold(0, |acc, b| (acc << 8) | *b as usize)
+    }
+
+    fn decode(buf: &[u8], pos: &mut usize) -> Pack {
+        let marker = take(buf, pos, 1)[0];
+        match marker {
+            0x00..=0x7F => Pack::Int(i64::from(marker)),
+            0xF0..=0xFF => Pack::Int(i64::from(marker as i8)),
+            0xC0 => Pack::Null,
+            0xC2 => Pack::Bool(false),
+            0xC3 => Pack::Bool(true),
+            0xC1 => {
+                let bytes: [u8; 8] = take(buf, pos, 8).try_into().expect("f64");
+                Pack::Float(f64::from_be_bytes(bytes))
+            }
+            0xC8..=0xCB => {
+                let width = 1 << (marker - 0xC8);
+                let bytes = take(buf, pos, width);
+                let unsigned = bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+                let shift = 64 - 8 * width as u32;
+                Pack::Int(((unsigned << shift) as i64) >> shift)
+            }
+            0x80..=0x8F => decode_str(buf, pos, usize::from(marker & 0x0F)),
+            0xD0..=0xD2 => {
+                let len = read_len(buf, pos, 1 << (marker - 0xD0));
+                decode_str(buf, pos, len)
+            }
+            0x90..=0x9F => decode_list(buf, pos, usize::from(marker & 0x0F)),
+            0xD4..=0xD6 => {
+                let len = read_len(buf, pos, 1 << (marker - 0xD4));
+                decode_list(buf, pos, len)
+            }
+            0xA0..=0xAF => decode_map(buf, pos, usize::from(marker & 0x0F)),
+            0xD8..=0xDA => {
+                let len = read_len(buf, pos, 1 << (marker - 0xD8));
+                decode_map(buf, pos, len)
+            }
+            0xB0..=0xBF => {
+                let signature = take(buf, pos, 1)[0];
+                let fields = (0..marker & 0x0F).map(|_| decode(buf, pos)).collect();
+                Pack::Struct(signature, fields)
+            }
+            other => panic!("unsupported PackStream marker {other:#04x}"),
+        }
+    }
+
+    fn decode_str(buf: &[u8], pos: &mut usize, len: usize) -> Pack {
+        Pack::Str(String::from_utf8(take(buf, pos, len).to_vec()).expect("UTF-8 string"))
+    }
+
+    fn decode_list(buf: &[u8], pos: &mut usize, len: usize) -> Pack {
+        Pack::List((0..len).map(|_| decode(buf, pos)).collect())
+    }
+
+    fn decode_map(buf: &[u8], pos: &mut usize, len: usize) -> Pack {
+        let entries = (0..len)
+            .map(|_| {
+                let Pack::Str(key) = decode(buf, pos) else {
+                    panic!("map key is not a string");
+                };
+                (key, decode(buf, pos))
+            })
+            .collect();
+        Pack::Map(entries)
     }
 }

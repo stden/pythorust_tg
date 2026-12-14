@@ -252,6 +252,7 @@ pub const TTS_VOICES: &[&str] = &["alloy", "echo", "fable", "onyx", "nova", "shi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::embeddings::test_env::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
     use std::sync::{LazyLock, Mutex};
@@ -658,5 +659,145 @@ mod tests {
 
         let msg = err.to_string();
         assert!(msg.contains("Whisper error 500"));
+    }
+
+    #[test]
+    fn test_from_env_requires_api_key() {
+        let _no_key = crate::analysis::embeddings::test_env::WithoutOpenAiKey::new();
+
+        let err = OpenAIClient::from_env().unwrap_err();
+
+        assert!(err.to_string().contains("OPENAI_API_KEY не установлен"));
+    }
+
+    #[tokio::test]
+    async fn test_requests_to_unreachable_api_return_errors() {
+        let tmp = tempdir().expect("tempdir");
+        let audio = tmp.path().join("voice.ogg");
+        std::fs::write(&audio, b"OggS").expect("write audio");
+        let mut client = OpenAIClient::new("test_key").expect("client");
+        client.base_url = unreachable_url();
+
+        let chat_err = client
+            .chat_completion(Vec::new(), "gpt-4o-mini", 0.1, 10)
+            .await
+            .unwrap_err();
+        let whisper_err = client.transcribe_audio(&audio, "ru").await.unwrap_err();
+        let tts_err = client
+            .text_to_speech("hi", &tmp.path().join("out.mp3"), "alloy")
+            .await
+            .unwrap_err();
+
+        assert!(chat_err.to_string().contains("OpenAI request failed"));
+        assert!(whisper_err.to_string().contains("Whisper request failed"));
+        assert!(tts_err.to_string().contains("TTS request failed"));
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_response_sends_system_prompt_with_context() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .header("authorization", "Bearer test_key")
+                .is_true(|req| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body_ref()).expect("json body");
+                    body["model"] == "gpt-4o-mini"
+                        && body["max_tokens"] == 1000
+                        && body["messages"][0]["role"] == "system"
+                        && body["messages"][0]["content"]
+                            .as_str()
+                            .is_some_and(|s| s.ends_with("\n\nКонтекст: VIP client"))
+                        && body["messages"][1]["role"] == "user"
+                        && body["messages"][1]["content"] == "Сколько стоит?"
+                });
+            then.status(200).json_body(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "100 рублей" } }]
+            }));
+        });
+
+        let reply = client(&server)
+            .sales_agent_response("Сколько стоит?", "VIP client")
+            .await
+            .unwrap();
+
+        assert_eq!(reply, "100 рублей");
+        mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn test_transcribe_audio_missing_file_returns_error() {
+        let tmp = tempdir().expect("tempdir");
+        let server = MockServer::start_async().await;
+
+        let err = client(&server)
+            .transcribe_audio(&tmp.path().join("absent.ogg"), "ru")
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to read audio file"));
+    }
+
+    #[tokio::test]
+    async fn test_transcribe_audio_invalid_json_returns_error() {
+        let tmp = tempdir().expect("tempdir");
+        let audio = tmp.path().join("voice.ogg");
+        std::fs::write(&audio, b"OggS").expect("write audio");
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/audio/transcriptions");
+            then.status(200)
+                .json_body(json!({ "transcript": "wrong field" }));
+        });
+
+        let err = client(&server)
+            .transcribe_audio(&audio, "ru")
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Invalid transcription response"));
+    }
+
+    #[tokio::test]
+    async fn test_text_to_speech_unwritable_output_returns_error() {
+        let tmp = tempdir().expect("tempdir");
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/audio/speech");
+            then.status(200).body("mp3-bytes");
+        });
+
+        let err = client(&server)
+            .text_to_speech("hi", &tmp.path().join("missing/dir/out.mp3"), "alloy")
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Failed to write file"));
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_response_without_context_sends_plain_prompt() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions").is_true(|req| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body_ref()).expect("json body");
+                body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && !s.contains("Контекст:"))
+            });
+            then.status(200).json_body(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
+            }));
+        });
+
+        let reply = client(&server)
+            .sales_agent_response("Привет", "")
+            .await
+            .unwrap();
+
+        assert_eq!(reply, "ok");
+        mock.assert_calls(1);
     }
 }

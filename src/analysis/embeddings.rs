@@ -20,13 +20,18 @@ impl EmbeddingService {
         let api_key = std::env::var("OPENAI_API_KEY")
             .map_err(|_| anyhow::anyhow!("OPENAI_API_KEY not set"))?;
 
-        let config = OpenAIConfig::new().with_api_key(api_key);
-        let client = OpenAIClient::with_config(config);
+        Ok(Self::with_config(
+            OpenAIConfig::new().with_api_key(api_key),
+            "text-embedding-3-small",
+        ))
+    }
 
-        Ok(Self {
-            client,
-            model: "text-embedding-3-small".to_string(),
-        })
+    /// Create from an explicit OpenAI configuration (custom API base, key, ...).
+    pub(crate) fn with_config(config: OpenAIConfig, model: impl Into<String>) -> Self {
+        Self {
+            client: OpenAIClient::with_config(config),
+            model: model.into(),
+        }
     }
 
     /// Create with custom model
@@ -59,7 +64,8 @@ impl EmbeddingService {
             .map(|t| {
                 let trimmed = t.trim();
                 if trimmed.len() > 8000 {
-                    trimmed[..8000].to_string()
+                    // Cut at the last char boundary so multi-byte text cannot panic.
+                    trimmed[..trimmed.floor_char_boundary(8000)].to_string()
                 } else {
                     trimmed.to_string()
                 }
@@ -116,16 +122,233 @@ impl Default for EmbeddingService {
     }
 }
 
+/// Test-only helpers shared by tests that touch the network or the OpenAI key.
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Base URL of a local port nobody listens on, so requests fail with "connection refused".
+    pub(crate) fn unreachable_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{}", port)
+    }
+
+    static OPENAI_KEY_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Removes `OPENAI_API_KEY` while alive (serialized across tests) and restores it on drop.
+    pub(crate) struct WithoutOpenAiKey {
+        original: Option<String>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl WithoutOpenAiKey {
+        pub(crate) fn new() -> Self {
+            let lock = OPENAI_KEY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let original = std::env::var("OPENAI_API_KEY").ok();
+            std::env::remove_var("OPENAI_API_KEY");
+            Self {
+                original,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for WithoutOpenAiKey {
+        fn drop(&mut self) {
+            if let Some(value) = self.original.take() {
+                std::env::set_var("OPENAI_API_KEY", value);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_env::WithoutOpenAiKey;
     use super::*;
+    use httpmock::prelude::*;
+    use serde_json::json;
 
     fn make_service(model: &str) -> EmbeddingService {
-        let client = OpenAIClient::with_config(OpenAIConfig::new().with_api_key("test_key"));
-        EmbeddingService {
-            client,
-            model: model.to_string(),
-        }
+        EmbeddingService::with_config(OpenAIConfig::new().with_api_key("test_key"), model)
+    }
+
+    fn mock_service(server: &MockServer) -> EmbeddingService {
+        EmbeddingService::with_config(
+            OpenAIConfig::new()
+                .with_api_key("test_key")
+                .with_api_base(server.base_url()),
+            "text-embedding-3-small",
+        )
+    }
+
+    fn embeddings_response(vectors: &[Vec<f32>]) -> serde_json::Value {
+        let data: Vec<serde_json::Value> = vectors
+            .iter()
+            .enumerate()
+            .map(|(index, embedding)| {
+                json!({ "object": "embedding", "index": index, "embedding": embedding })
+            })
+            .collect();
+        json!({
+            "object": "list",
+            "data": data,
+            "model": "text-embedding-3-small",
+            "usage": { "prompt_tokens": 3, "total_tokens": 3 }
+        })
+    }
+
+    fn request_inputs(req: &httpmock::HttpMockRequest) -> Vec<String> {
+        let body: serde_json::Value =
+            serde_json::from_slice(req.body_ref()).expect("JSON request body");
+        body["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .map(|v| v.as_str().expect("string input").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_new_without_api_key_returns_error() {
+        let _no_key = WithoutOpenAiKey::new();
+
+        let err = EmbeddingService::new()
+            .err()
+            .expect("missing key must fail");
+        assert!(err.to_string().contains("OPENAI_API_KEY not set"));
+        assert!(EmbeddingService::with_model("text-embedding-3-large").is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "Failed to create embedding service")]
+    fn test_default_without_api_key_panics() {
+        let _no_key = WithoutOpenAiKey::new();
+        let _ = EmbeddingService::default();
+    }
+
+    #[tokio::test]
+    async fn test_embed_batch_maps_embeddings_back_to_input_positions() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/embeddings")
+                .header("authorization", "Bearer test_key")
+                .json_body_includes(r#"{"model":"text-embedding-3-small"}"#)
+                .is_true(|req| request_inputs(req) == ["first", "second"]);
+            then.status(200)
+                .json_body(embeddings_response(&[vec![0.1, 0.2], vec![0.3, 0.4]]));
+        });
+        let texts = vec![
+            "  first  ".to_string(),
+            "   ".to_string(),
+            "second".to_string(),
+        ];
+
+        let embeddings = mock_service(&server).embed_batch(&texts).await.unwrap();
+
+        mock.assert_calls(1);
+        assert_eq!(embeddings, vec![vec![0.1, 0.2], Vec::new(), vec![0.3, 0.4]]);
+    }
+
+    #[tokio::test]
+    async fn test_embed_batch_truncates_long_texts() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/embeddings")
+                .is_true(|req| request_inputs(req).first().map(String::len) == Some(8000));
+            then.status(200)
+                .json_body(embeddings_response(&[vec![1.0]]));
+        });
+
+        let embeddings = mock_service(&server)
+            .embed_batch(&["a".repeat(9000)])
+            .await
+            .unwrap();
+
+        mock.assert_calls(1);
+        assert_eq!(embeddings, vec![vec![1.0]]);
+    }
+
+    #[tokio::test]
+    async fn test_embed_batch_truncates_multibyte_text_on_char_boundary() {
+        // 1 ASCII byte + 4001 two-byte Cyrillic chars: byte 8000 falls inside a character.
+        let text = format!("a{}", "я".repeat(4001));
+        assert!(!text.is_char_boundary(8000));
+        let expected = format!("a{}", "я".repeat(3999));
+        let server = MockServer::start_async().await;
+        let expected_input = expected.clone();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/embeddings")
+                .is_true(move |req| request_inputs(req) == [expected_input.clone()]);
+            then.status(200)
+                .json_body(embeddings_response(&[vec![1.0]]));
+        });
+
+        let embeddings = mock_service(&server).embed_batch(&[text]).await.unwrap();
+
+        mock.assert_calls(1);
+        assert_eq!(expected.len(), 7999);
+        assert_eq!(embeddings, vec![vec![1.0]]);
+    }
+
+    #[tokio::test]
+    async fn test_embed_returns_single_vector() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/embeddings")
+                .is_true(|req| request_inputs(req) == ["Hello, world!"]);
+            then.status(200)
+                .json_body(embeddings_response(&[vec![0.5, 0.25, 0.125]]));
+        });
+
+        let embedding = mock_service(&server).embed("Hello, world!").await.unwrap();
+
+        assert_eq!(embedding, vec![0.5, 0.25, 0.125]);
+    }
+
+    #[tokio::test]
+    async fn test_embed_errors_when_api_returns_no_vectors() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/embeddings");
+            then.status(200).json_body(embeddings_response(&[]));
+        });
+
+        let err = mock_service(&server).embed("hello").await.unwrap_err();
+
+        assert!(err.to_string().contains("No embedding returned"));
+    }
+
+    #[tokio::test]
+    async fn test_embed_batch_propagates_api_error() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/embeddings");
+            then.status(400).json_body(json!({
+                "error": {
+                    "message": "Invalid model",
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": null
+                }
+            }));
+        });
+
+        let err = mock_service(&server)
+            .embed_batch(&["hello".to_string()])
+            .await
+            .unwrap_err();
+
+        mock.assert_calls(1);
+        assert!(err.to_string().contains("Invalid model"));
     }
 
     #[test]

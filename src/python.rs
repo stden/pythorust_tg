@@ -79,9 +79,9 @@ pub fn sanitize_filename(name: Option<&str>, fallback: &str, max_length: Option<
         normalized.to_string()
     };
 
-    // Truncate to max length
+    // Truncate to max length without splitting a multi-byte character
     if result.len() > max_len {
-        result[..max_len].to_string()
+        result[..result.floor_char_boundary(max_len)].to_string()
     } else {
         result
     }
@@ -145,36 +145,39 @@ pub fn is_meaningful_message(text: &str) -> bool {
 /// Returns a dict with year, month, day, hour, minute, second, or None if parsing fails.
 #[pyfunction]
 pub fn parse_iso_datetime(py: Python<'_>, s: &str) -> PyResult<Option<Py<PyAny>>> {
-    // Handle Z suffix and parse
-    let normalized = s.replace('Z', "+00:00");
+    let Some(parts) = datetime_parts(s) else {
+        return Ok(None);
+    };
 
-    // Try parsing with chrono
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&normalized) {
-        let dict = PyDict::new(py);
-        dict.set_item("year", dt.format("%Y").to_string())?;
-        dict.set_item("month", dt.format("%m").to_string())?;
-        dict.set_item("day", dt.format("%d").to_string())?;
-        dict.set_item("hour", dt.format("%H").to_string())?;
-        dict.set_item("minute", dt.format("%M").to_string())?;
-        dict.set_item("second", dt.format("%S").to_string())?;
-        dict.set_item("iso", dt.to_rfc3339())?;
-        return Ok(Some(dict.into()));
+    let dict = PyDict::new(py);
+    for (key, value) in parts {
+        dict.set_item(key, value)?;
     }
+    Ok(Some(dict.into()))
+}
 
-    // Try parsing datetime without timezone
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        let dict = PyDict::new(py);
-        dict.set_item("year", dt.format("%Y").to_string())?;
-        dict.set_item("month", dt.format("%m").to_string())?;
-        dict.set_item("day", dt.format("%d").to_string())?;
-        dict.set_item("hour", dt.format("%H").to_string())?;
-        dict.set_item("minute", dt.format("%M").to_string())?;
-        dict.set_item("second", dt.format("%S").to_string())?;
-        dict.set_item("iso", dt.format("%Y-%m-%dT%H:%M:%S").to_string())?;
-        return Ok(Some(dict.into()));
-    }
+/// Date/time components of an ISO 8601 string, with or without a timezone.
+///
+/// Components are in the string's own offset; `iso` is the normalized form.
+fn datetime_parts(s: &str) -> Option<[(&'static str, String); 7]> {
+    // Handle Z suffix; fall back to a datetime without timezone
+    let (dt, iso) = match chrono::DateTime::parse_from_rfc3339(&s.replace('Z', "+00:00")) {
+        Ok(dt) => (dt.naive_local(), dt.to_rfc3339()),
+        Err(_) => {
+            let dt = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok()?;
+            (dt, dt.format("%Y-%m-%dT%H:%M:%S").to_string())
+        }
+    };
 
-    Ok(None)
+    Some([
+        ("year", dt.format("%Y").to_string()),
+        ("month", dt.format("%m").to_string()),
+        ("day", dt.format("%d").to_string()),
+        ("hour", dt.format("%H").to_string()),
+        ("minute", dt.format("%M").to_string()),
+        ("second", dt.format("%S").to_string()),
+        ("iso", iso),
+    ])
 }
 
 /// Parse reactions from a list of dicts with emoji and count.
@@ -658,17 +661,24 @@ pub fn list_configured_chats(py: Python<'_>) -> PyResult<Py<PyAny>> {
 /// Resolve a chat name to ChatTarget.
 #[pyfunction]
 pub fn resolve_chat(chat: &str) -> PyResult<ChatTarget> {
+    resolve_chat_target(chat, || Config::new().chats).map_err(PyRuntimeError::new_err)
+}
+
+/// Resolve a chat name, `@username` or numeric ID; configured chats come from `load_chats`,
+/// which is only called for non-empty input.
+fn resolve_chat_target(
+    chat: &str,
+    load_chats: impl FnOnce() -> HashMap<String, ChatEntity>,
+) -> Result<ChatTarget, String> {
     let chat = chat.trim();
     if chat.is_empty() {
-        return Err(PyRuntimeError::new_err(
-            "Chat name or identifier is required.",
-        ));
+        return Err("Chat name or identifier is required.".to_string());
     }
 
-    let config = Config::new();
+    let chats = load_chats();
 
     // Check if it's a configured chat
-    if let Some(entity) = config.chats.get(chat) {
+    if let Some(entity) = chats.get(chat) {
         return Ok(ChatTarget::from((chat, entity)));
     }
 
@@ -695,17 +705,17 @@ pub fn resolve_chat(chat: &str) -> PyResult<ChatTarget> {
         });
     }
 
-    let available: Vec<String> = config.chats.keys().cloned().collect();
+    let available: Vec<String> = chats.keys().cloned().collect();
     let available_str = if available.is_empty() {
         "no chats configured".to_string()
     } else {
         available.join(", ")
     };
 
-    Err(PyRuntimeError::new_err(format!(
+    Err(format!(
         "Chat '{}' not found in config.yml. Available: {}",
         chat, available_str
-    )))
+    ))
 }
 
 /// Check if Telegram session exists.
@@ -876,6 +886,23 @@ mod tests {
     fn test_sanitize_filename_custom_max_length() {
         let result = sanitize_filename(Some("LongNameHere"), "fallback", Some(5));
         assert_eq!(result, "LongN");
+    }
+
+    #[test]
+    fn test_sanitize_filename_truncate_cyrillic_mid_char() {
+        // Cyrillic letters are 2 bytes: byte 5 falls inside the third letter.
+        let result = sanitize_filename(Some("Привет мир"), "fallback", Some(5));
+
+        assert_eq!(result, "Пр");
+        assert!(result.len() <= 5);
+        assert!("Привет_мир".starts_with(&result));
+    }
+
+    #[test]
+    fn test_sanitize_filename_truncate_cyrillic_on_boundary() {
+        let result = sanitize_filename(Some("Привет мир"), "fallback", Some(6));
+
+        assert_eq!(result, "При");
     }
 
     #[test]
@@ -1623,6 +1650,159 @@ mod tests {
         assert!(
             repr.contains("50.0"),
             "repr must contain d1_rate percentage"
+        );
+    }
+
+    #[test]
+    fn test_datetime_parts_utc_suffix() {
+        let parts = datetime_parts("2024-03-05T07:08:09Z").expect("parsed");
+
+        assert_eq!(
+            parts.map(|(key, value)| format!("{key}={value}")),
+            [
+                "year=2024",
+                "month=03",
+                "day=05",
+                "hour=07",
+                "minute=08",
+                "second=09",
+                "iso=2024-03-05T07:08:09+00:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_datetime_parts_keep_original_offset() {
+        let parts = datetime_parts("2024-12-31T23:30:00+03:00").expect("parsed");
+
+        assert_eq!(parts[2], ("day", "31".to_string()));
+        assert_eq!(parts[3], ("hour", "23".to_string()));
+        assert_eq!(parts[6], ("iso", "2024-12-31T23:30:00+03:00".to_string()));
+    }
+
+    #[test]
+    fn test_datetime_parts_without_timezone() {
+        let parts = datetime_parts("2024-03-05T07:08:09").expect("parsed");
+
+        assert_eq!(parts[0], ("year", "2024".to_string()));
+        assert_eq!(parts[5], ("second", "09".to_string()));
+        assert_eq!(parts[6], ("iso", "2024-03-05T07:08:09".to_string()));
+    }
+
+    #[test]
+    fn test_datetime_parts_rejects_invalid_input() {
+        assert!(datetime_parts("").is_none());
+        assert!(datetime_parts("2024-03-05").is_none());
+        assert!(datetime_parts("not a date").is_none());
+    }
+
+    fn assert_target(target: &ChatTarget, kind: &str, id: Option<i64>, username: Option<&str>) {
+        assert_eq!(target.kind, kind);
+        assert_eq!(target.id, id);
+        assert_eq!(target.username.as_deref(), username);
+        assert_eq!(target.title, None);
+    }
+
+    #[test]
+    fn test_chat_target_from_group_username_and_user_entities() {
+        let group = ChatTarget::from(("family", &ChatEntity::Chat(42)));
+        let named = ChatTarget::from(("news", &ChatEntity::Username("news_feed".to_string())));
+        let user = ChatTarget::from(("ann", &ChatEntity::UserId(7)));
+
+        assert_eq!(group.name, "family");
+        assert_target(&group, "group", Some(42), None);
+        assert_target(&named, "username", None, Some("news_feed"));
+        assert_target(&user, "user", Some(7), None);
+    }
+
+    fn configured_chats() -> HashMap<String, ChatEntity> {
+        HashMap::from([("team".to_string(), ChatEntity::Channel(-100123))])
+    }
+
+    #[test]
+    fn test_resolve_chat_target_rejects_blank_name() {
+        // An unknown name would report "not found"; a blank one is rejected up front.
+        let result = resolve_chat_target("   ", HashMap::new);
+
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Chat name or identifier is required.")
+        );
+    }
+
+    #[test]
+    fn test_resolve_chat_target_prefers_configured_chat() {
+        let target = resolve_chat_target("  team ", configured_chats).expect("configured");
+
+        assert_eq!(target.name, "team");
+        assert_target(&target, "channel", Some(-100123), None);
+    }
+
+    #[test]
+    fn test_resolve_chat_target_username_and_numeric_id() {
+        let named = resolve_chat_target("@durov", configured_chats).expect("username");
+        let numeric = resolve_chat_target("-100500", configured_chats).expect("id");
+
+        assert_eq!(named.name, "@durov");
+        assert_target(&named, "username", None, Some("durov"));
+        assert_target(&numeric, "user", Some(-100500), None);
+    }
+
+    #[test]
+    fn test_resolve_chat_target_unknown_lists_available_chats() {
+        let with_chats = resolve_chat_target("missing", configured_chats);
+        let without_chats = resolve_chat_target("missing", HashMap::new);
+
+        assert_eq!(
+            with_chats.err().as_deref(),
+            Some("Chat 'missing' not found in config.yml. Available: team")
+        );
+        assert_eq!(
+            without_chats.err().as_deref(),
+            Some("Chat 'missing' not found in config.yml. Available: no chats configured")
+        );
+    }
+
+    #[test]
+    fn test_session_metrics_py_new_matches_new() {
+        let metrics = SessionMetrics::py_new(1, 2, "bot".to_string(), "2024-01-01".to_string());
+
+        assert_eq!(metrics.session_id, 1);
+        assert_eq!(metrics.user_id, 2);
+        assert_eq!(metrics.bot_name, "bot");
+        assert_eq!(metrics.session_start, "2024-01-01");
+        assert_eq!(metrics.total_messages(), 0);
+        assert!(!metrics.phone_shared);
+    }
+
+    #[test]
+    fn test_retention_metrics_py_new_matches_new() {
+        let metrics = RetentionMetrics::py_new(10, 4);
+
+        assert_eq!(metrics.total_users, 10);
+        assert_eq!(metrics.d1_base, 4);
+        assert_eq!(metrics.d1_returned, 0);
+    }
+
+    #[test]
+    fn test_retention_metrics_d7_rate_zero_base() {
+        let metrics = RetentionMetrics::new(10, 4);
+
+        assert_eq!(metrics.d7_rate(), 0.0);
+    }
+
+    #[test]
+    fn test_format_messages_for_llm_missing_reactions_adds_nothing() {
+        let messages = vec![MessageData {
+            sender: "User".to_string(),
+            text: "Test".to_string(),
+            date: "10:00".to_string(),
+            reactions: None,
+        }];
+
+        assert_eq!(
+            format_messages_for_llm(&messages, true),
+            "**User** (10:00):\nTest\n\n"
         );
     }
 }

@@ -268,6 +268,7 @@ pub const RECOMMENDED_MODELS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::embeddings::test_env::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
 
@@ -641,5 +642,45 @@ mod tests {
     #[test]
     fn recommended_models_count() {
         assert_eq!(RECOMMENDED_MODELS.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_requests_to_unreachable_server_return_errors() {
+        let client = OllamaClient::with_url(&unreachable_url());
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+
+        let list_err = client.list_models().await.unwrap_err();
+        let generate_err = client
+            .generate("hi", "llama3", None, 0.1, 10)
+            .await
+            .unwrap_err();
+        let chat_err = client.chat(messages, "llama3", 0.1).await.unwrap_err();
+        let pull_err = client.pull_model("llama3").await.unwrap_err();
+
+        assert!(list_err.to_string().contains("Ollama request failed"));
+        assert!(generate_err.to_string().contains("Ollama request failed"));
+        assert!(chat_err.to_string().contains("Ollama request failed"));
+        assert!(pull_err.to_string().contains("Ollama pull failed"));
+    }
+
+    #[tokio::test]
+    async fn test_chat_invalid_json_response_returns_error() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/api/chat");
+            then.status(200).body("{\"message\": 42}");
+        });
+        let client = OllamaClient::with_url(&server.base_url());
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+
+        let err = client.chat(messages, "llama3", 0.1).await.unwrap_err();
+
+        assert!(err.to_string().contains("Invalid response"));
     }
 }
