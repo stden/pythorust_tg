@@ -9,28 +9,44 @@
 //! Usage:
 //!   DEVOPS_BOT_TOKEN=... cargo run --bin devops_ai_bot
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use dotenvy::dotenv;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use teloxide::dispatching::UpdateFilterExt;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use tokio::net::TcpStream;
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 use telegram_reader::integrations::openai::{ChatMessage, OpenAIClient};
+use telegram_reader::operator_access::OperatorAllowlist;
+use telegram_reader::restart_registry::RestartRegistry;
+use telegram_reader::subprocess::{run_bounded, RunLimits};
+use telegram_reader::text_limits::tail_bytes;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "Ты — DevOps/Backend ассистент. Отвечай коротко и по шагам. \
     Всегда предлагай безопасные команды, проверяй статус сервисов, помни про логи и порты. \
     Не придумывай данные, если их нет.";
+
+/// Environment variable with additional operator user ids, comma separated.
+const ALLOWED_USERS_ENV: &str = "DEVOPS_ALLOWED_USERS";
+/// Largest reply sent to Telegram, in bytes. Telegram allows 4096 UTF-16 units, and
+/// every character needs at least one byte, so this byte limit is always safe.
+const REPLY_TAIL_BYTES: usize = 3500;
+/// Output kept from one command. Longer output keeps only its last bytes.
+const COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
+/// Restart output shown in the edited message. Longer output keeps only its last bytes.
+const RESTART_OUTPUT_BYTES: usize = 1500;
+/// Matching log lines sent back for one `/logs` request.
+const LOG_LINES: usize = 60;
+/// Largest service timeout accepted from the configuration, in seconds.
+const MAX_TIMEOUT_SECS: f64 = 3600.0;
 
 /// Service configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -75,7 +91,7 @@ struct MonitorConfig {
 /// Bot configuration.
 #[derive(Debug, Clone, Deserialize, Default)]
 struct BotConfig {
-    allowed_users: Option<Vec<i64>>,
+    allowed_users: Vec<i64>,
 }
 
 /// YAML config structure.
@@ -104,44 +120,75 @@ struct AppState {
     config: Config,
     ai: OpenAIClient,
     ai_model: String,
-    allowed_users: Vec<i64>,
+    allowlist: OperatorAllowlist,
     last_status: Mutex<HashMap<String, bool>>,
     last_alert: Mutex<HashMap<String, Instant>>,
+    restarts: Arc<RestartRegistry>,
 }
 
 impl AppState {
     fn is_allowed(&self, user_id: i64) -> bool {
-        self.allowed_users.is_empty() || self.allowed_users.contains(&user_id)
+        self.allowlist.allows(user_id)
     }
 }
 
-/// Load config from YAML file.
-fn load_config() -> Config {
+/// Loads the config named by `DEVOPS_BOT_CONFIG`, or `devops_bot.yml`. The file is
+/// required, so a bot never runs on a configuration it silently replaced with defaults.
+fn load_config() -> Result<Config> {
     let config_path =
         env::var("DEVOPS_BOT_CONFIG").unwrap_or_else(|_| "devops_bot.yml".to_string());
-    let path = Path::new(&config_path);
+    read_config(&config_path)
+}
 
-    if !path.exists() {
-        warn!("Config file {} not found, using defaults", config_path);
-        return Config::default();
-    }
+/// Reads and validates the config file at `config_path`.
+fn read_config(config_path: &str) -> Result<Config> {
+    let content = std::fs::read_to_string(config_path).with_context(|| {
+        format!("reading {config_path}; set DEVOPS_BOT_CONFIG to the bot's config file")
+    })?;
+    let config = parse_config(&content).with_context(|| format!("parsing {config_path}"))?;
+    info!("Loaded config from {}", config_path);
+    Ok(config)
+}
 
-    match std::fs::read_to_string(path) {
-        Ok(content) => match serde_yaml::from_str(&expand_env_vars(&content)) {
-            Ok(cfg) => {
-                info!("Loaded config from {}", config_path);
-                cfg
-            }
-            Err(e) => {
-                error!("Failed to parse config: {}", e);
-                Config::default()
-            }
-        },
-        Err(e) => {
-            error!("Failed to read config: {}", e);
-            Config::default()
+/// Parses YAML after `${VAR}` placeholders are expanded, then validates it.
+fn parse_config(content: &str) -> Result<Config> {
+    let config: Config = serde_yaml::from_str(&expand_env_vars(content))?;
+    validate_timeouts(&config)?;
+    Ok(config)
+}
+
+/// Service timeouts are seconds. `Duration` panics on negative, NaN or huge values,
+/// so they are rejected at load time instead of at the first check.
+fn validate_timeouts(config: &Config) -> Result<()> {
+    for (name, svc) in &config.services {
+        let valid = svc.timeout.is_finite() && svc.timeout > 0.0 && svc.timeout <= MAX_TIMEOUT_SECS;
+        if !valid {
+            bail!(
+                "service `{name}`: timeout must be above 0 and at most {MAX_TIMEOUT_SECS} seconds, got {}",
+                svc.timeout
+            );
         }
     }
+    Ok(())
+}
+
+/// Keeps the last `max_lines` lines of `text` that contain `needle`, ignoring case.
+/// `needle` is literal text, never a pattern. An empty needle keeps every line.
+fn filter_log_lines(text: &str, needle: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let needle = needle.to_lowercase();
+    let mut kept: VecDeque<&str> = VecDeque::with_capacity(max_lines);
+    for line in text.lines() {
+        if needle.is_empty() || line.to_lowercase().contains(&needle) {
+            if kept.len() == max_lines {
+                kept.pop_front();
+            }
+            kept.push_back(line);
+        }
+    }
+    kept.into_iter().collect::<Vec<_>>().join("\n")
 }
 
 fn expand_env_vars(input: &str) -> String {
@@ -179,11 +226,20 @@ async fn check_http(svc: &ServiceConfig) -> CheckResult {
         }
     };
 
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs_f64(svc.timeout))
-        .danger_accept_invalid_certs(true)
         .build()
-        .unwrap();
+    {
+        Ok(client) => client,
+        Err(e) => {
+            return CheckResult {
+                name: svc.name.clone(),
+                ok: false,
+                detail: format!("HTTP client could not be built: {e}"),
+                latency_ms: None,
+            }
+        }
+    };
 
     let start = Instant::now();
 
@@ -315,19 +371,22 @@ async fn check_service(svc: &ServiceConfig) -> CheckResult {
     }
 }
 
-/// Run a shell command.
-async fn run_command(cmd: &str, timeout_secs: f64) -> Result<(i32, String, String)> {
-    let output = timeout(
-        Duration::from_secs_f64(timeout_secs),
-        Command::new("sh").args(["-c", cmd]).output(),
+/// Runs an operator-configured command template with `sh -c` under a deadline.
+/// Only the configuration supplies the template. Text typed in Telegram never
+/// reaches it. A timeout kills the whole process group.
+async fn run_command(template: &str, timeout_secs: f64) -> Result<(i32, String, String)> {
+    let deadline = Duration::try_from_secs_f64(timeout_secs)
+        .with_context(|| format!("invalid command timeout {timeout_secs}"))?;
+    let output = run_bounded(
+        "sh",
+        &["-c", template],
+        RunLimits {
+            deadline,
+            max_output_bytes: COMMAND_OUTPUT_BYTES,
+        },
     )
-    .await??;
-
-    Ok((
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    ))
+    .await?;
+    Ok((output.exit_code.unwrap_or(-1), output.stdout, output.stderr))
 }
 
 /// Handle /start command.
@@ -429,32 +488,27 @@ async fn handle_logs(bot: Bot, msg: Message, state: Arc<AppState>, parts: Vec<&s
         }
     };
 
-    let grep_term = if parts.len() > 2 { parts[2] } else { "" };
-    let cmd = if grep_term.is_empty() {
-        log_cmd
-    } else {
-        format!("{} | grep -i '{}'", log_cmd, grep_term)
-    };
+    // The filter is literal text applied in Rust. It never reaches the shell.
+    let needle = parts.get(2).copied().unwrap_or("");
 
     bot.send_message(msg.chat.id, format!("🪵 Читаю логи {}...", svc_name))
         .await?;
 
-    match run_command(&cmd, svc.timeout).await {
+    match run_command(&log_cmd, svc.timeout).await {
         Ok((code, stdout, stderr)) => {
-            let mut output = if stdout.trim().is_empty() {
-                stderr.trim().to_string()
+            let raw = if stdout.trim().is_empty() {
+                stderr
             } else {
-                stdout.trim().to_string()
+                stdout
             };
+            let mut output = filter_log_lines(&raw, needle, LOG_LINES);
 
-            if output.is_empty() {
+            if output.trim().is_empty() {
                 output = format!("empty (exit {})", code);
             }
 
-            // Truncate if too long
-            if output.len() > 3500 {
-                output = output[output.len() - 3500..].to_string();
-            }
+            // Keeps the tail: the newest lines are the useful ones.
+            let output = tail_bytes(&output, REPLY_TAIL_BYTES).to_string();
 
             bot.send_message(msg.chat.id, format!("```\n{}\n```", output))
                 .await?;
@@ -466,6 +520,20 @@ async fn handle_logs(bot: Bot, msg: Message, state: Arc<AppState>, parts: Vec<&s
     }
 
     Ok(())
+}
+
+/// Reply text for a finished restart: stdout, else stderr, else the exit code.
+/// Long output keeps its last bytes, cut on a character boundary.
+fn restart_output(code: i32, stdout: &str, stderr: &str) -> String {
+    let text = if stdout.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    if text.is_empty() {
+        return format!("exit {code}");
+    }
+    tail_bytes(text, RESTART_OUTPUT_BYTES).to_string()
 }
 
 /// Handle /restart command - show confirmation.
@@ -611,6 +679,13 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
         return Ok(());
     }
 
+    let Some(_ticket) = state.restarts.try_begin(svc_name) else {
+        bot.answer_callback_query(q.id.clone())
+            .text("Перезапуск уже выполняется")
+            .await?;
+        return Ok(());
+    };
+
     if let Some(msg) = &q.message {
         bot.edit_message_text(
             msg.chat().id,
@@ -621,15 +696,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
     }
 
     let (code, stdout, stderr) = run_command(restart_cmd, f64::max(30.0, svc.timeout)).await?;
-    let mut result = if stdout.trim().is_empty() {
-        stderr.trim().to_string()
-    } else {
-        stdout.trim().to_string()
-    };
-
-    if result.is_empty() {
-        result = format!("exit {}", code);
-    }
+    let result = restart_output(code, &stdout, &stderr);
 
     // Check status after restart
     let status_line = {
@@ -637,11 +704,6 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
         let emoji = if check.ok { "✅" } else { "❌" };
         format!("\n{} После перезапуска: {}", emoji, check.detail)
     };
-
-    // Truncate
-    if result.len() > 1500 {
-        result = result[result.len() - 1500..].to_string();
-    }
 
     if let Some(msg) = &q.message {
         bot.edit_message_text(
@@ -753,7 +815,7 @@ async fn main() -> Result<()> {
     let ai = OpenAIClient::from_env()?;
     let ai_model = env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
 
-    let mut config = load_config();
+    let mut config = load_config()?;
 
     // Ensure service names are set
     for (name, svc) in config.services.iter_mut() {
@@ -767,25 +829,22 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Get allowed users from config and env
-    let mut allowed_users: Vec<i64> = config.bot.allowed_users.clone().unwrap_or_default();
-    if let Ok(env_users) = env::var("DEVOPS_ALLOWED_USERS") {
-        for part in env_users.split(',') {
-            if let Ok(id) = part.trim().parse() {
-                if !allowed_users.contains(&id) {
-                    allowed_users.push(id);
-                }
-            }
-        }
-    }
+    // Fails closed: without at least one operator user id the bot does not start.
+    let env_users = env::var(ALLOWED_USERS_ENV).ok();
+    let allowlist = OperatorAllowlist::from_sources(
+        &config.bot.allowed_users,
+        env_users.as_deref(),
+        ALLOWED_USERS_ENV,
+    )?;
 
     let state = Arc::new(AppState {
         config,
         ai,
         ai_model,
-        allowed_users,
+        allowlist,
         last_status: Mutex::new(HashMap::new()),
         last_alert: Mutex::new(HashMap::new()),
+        restarts: Arc::new(RestartRegistry::default()),
     });
 
     info!("Starting DevOps AI Bot...");
@@ -795,7 +854,7 @@ async fn main() -> Result<()> {
     // Start monitor loop
     let bot_clone = bot.clone();
     let state_clone = state.clone();
-    tokio::spawn(async move {
+    let monitor = tokio::spawn(async move {
         monitor_loop(bot_clone, state_clone).await;
     });
 
@@ -858,12 +917,36 @@ async fn main() -> Result<()> {
         .dispatch()
         .await;
 
+    // The monitor stops only after the dispatcher has stopped taking commands.
+    monitor.abort();
+    if let Err(join_error) = monitor.await {
+        if join_error.is_panic() {
+            error!("monitor task panicked: {join_error}");
+        }
+    }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_restart_output_prefers_stdout_then_stderr_then_exit_code() {
+        assert_eq!(restart_output(0, " ok \n", "warn"), "ok");
+        assert_eq!(restart_output(1, "  ", " failed "), "failed");
+        assert_eq!(restart_output(3, "", ""), "exit 3");
+    }
+
+    #[test]
+    fn test_restart_output_tails_multibyte_text_without_panic() {
+        // 1000 two-byte characters and one ASCII byte: the cut falls inside a character.
+        let long = format!("{}x", "я".repeat(1000));
+        let shown = restart_output(0, &long, "");
+        assert!(shown.len() <= RESTART_OUTPUT_BYTES);
+        assert!(shown.ends_with('x'));
+    }
 
     struct EnvGuard {
         key: &'static str,
@@ -885,6 +968,93 @@ mod tests {
                 None => env::remove_var(self.key),
             }
         }
+    }
+
+    #[test]
+    fn test_filter_log_lines_matches_literal_text_only() {
+        assert_eq!(filter_log_lines("a.c here\nabc", "a.c", 10), "a.c here");
+    }
+
+    #[test]
+    fn test_filter_log_lines_ignores_case() {
+        assert_eq!(
+            filter_log_lines("ERROR one\ninfo two", "error", 10),
+            "ERROR one"
+        );
+    }
+
+    #[test]
+    fn test_filter_log_lines_keeps_last_matches_in_order() {
+        assert_eq!(filter_log_lines("e1\ne2\ne3", "e", 2), "e2\ne3");
+    }
+
+    #[test]
+    fn test_filter_log_lines_empty_needle_keeps_recent_lines() {
+        assert_eq!(filter_log_lines("a\nb\nc", "", 2), "b\nc");
+    }
+
+    #[test]
+    fn test_filter_log_lines_zero_limit_returns_empty() {
+        assert_eq!(filter_log_lines("a\nb", "", 0), "");
+    }
+
+    #[test]
+    fn test_filter_log_lines_treats_shell_syntax_as_text() {
+        let needle = "x'; touch /tmp/pwned; '";
+        assert_eq!(filter_log_lines("ok line", needle, 10), "");
+    }
+
+    #[test]
+    fn test_filter_log_lines_matches_cyrillic_case_insensitively() {
+        assert_eq!(
+            filter_log_lines("ОШИБКА запуска\nok", "ошибка", 10),
+            "ОШИБКА запуска"
+        );
+    }
+
+    #[test]
+    fn test_parse_config_reads_listed_allowed_users() {
+        let config = parse_config("bot:\n  allowed_users: [42]\n").expect("valid config");
+        assert_eq!(config.bot.allowed_users, vec![42]);
+    }
+
+    #[test]
+    fn test_parse_config_misspelled_allowed_users_key_is_an_error() {
+        assert!(parse_config("bot:\n  allowed_user: [42]\n").is_err());
+    }
+
+    #[test]
+    fn test_read_config_missing_file_is_an_error() {
+        assert!(read_config("/nonexistent/devops-bot-config.yml").is_err());
+    }
+
+    #[test]
+    fn test_shipped_config_alone_grants_no_access() {
+        let config =
+            parse_config(include_str!("../../../devops_bot.yml")).expect("shipped config parses");
+        assert!(OperatorAllowlist::from_sources(
+            &config.bot.allowed_users,
+            None,
+            ALLOWED_USERS_ENV
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_parse_config_rejects_malformed_yaml() {
+        assert!(parse_config("bot: [unclosed").is_err());
+    }
+
+    #[test]
+    fn test_parse_config_accepts_positive_service_timeout() {
+        let yaml = "services:\n  n8n:\n    kind: http\n    timeout: 5\n";
+        assert!(parse_config(yaml).is_ok());
+    }
+
+    #[test]
+    fn test_parse_config_rejects_negative_service_timeout() {
+        let yaml = "services:\n  n8n:\n    kind: http\n    timeout: -1\n";
+        assert!(parse_config(yaml).is_err());
     }
 
     #[test]

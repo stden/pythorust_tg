@@ -1,6 +1,6 @@
 bot:
   token: ${DEVOPS_BOT_TOKEN}
-  allowed_users: []  # Telegram user_id list; empty means open access
+  allowed_users: []  # Telegram user_id list. Set at least one id here or in DEVOPS_ALLOWED_USERS; the bot refuses to start with none.
 
 monitor:
   enabled: true
