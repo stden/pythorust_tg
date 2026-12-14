@@ -24,52 +24,10 @@ env:
   UV_LINK_MODE: copy
 
 jobs:
-  changes:
-    name: Detect changed areas
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    outputs:
-      python: ${{ steps.filter.outputs.python }}
-      rust: ${{ steps.filter.outputs.rust }}
-      workflows: ${{ steps.filter.outputs.workflows }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Filter changed files
-        id: filter
-        uses: dorny/paths-filter@v4
-        with:
-          filters: |
-            workflows:
-              - ".github/workflows/**"
-              - ".github/dependabot.yml"
-            python:
-              - "pyproject.toml"
-              - "uv.lock"
-              - "requirements*.txt"
-              - "*.py"
-              - "chat_analysis/**"
-              - "features/**"
-              - "integrations/**"
-              - "python/**"
-              - "tests/**/*.py"
-            rust:
-              - "Cargo.toml"
-              - "Cargo.lock"
-              - "rust-toolchain.toml"
-              - "src/**"
-              - "benches/**/*.rs"
-              - "tests/**/*.rs"
-
   python:
     name: Python lint & test
     runs-on: ubuntu-latest
-    needs: changes
     timeout-minutes: 15
-    if: |
-      startsWith(github.ref, 'refs/tags/') ||
-      needs.changes.outputs.python == 'true' ||
-      needs.changes.outputs.workflows == 'true'
     steps:
       - uses: actions/checkout@v7
 
@@ -109,12 +67,7 @@ jobs:
   rust-fmt:
     name: Rust fmt
     runs-on: ubuntu-latest
-    needs: changes
     timeout-minutes: 5
-    if: |
-      startsWith(github.ref, 'refs/tags/') ||
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.workflows == 'true'
     steps:
       - uses: actions/checkout@v7
 
@@ -130,16 +83,11 @@ jobs:
   rust-clippy:
     name: Rust clippy
     runs-on: ubuntu-latest
-    needs: changes
     timeout-minutes: 25
     # mold cuts link time ~2-5x — this repo links 53 binaries + a cdylib against
     # heavy deps (tokio, pyo3, teloxide, kube, grammers), so linking dominates.
     env:
       RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
-    if: |
-      startsWith(github.ref, 'refs/tags/') ||
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.workflows == 'true'
     steps:
       - uses: actions/checkout@v7
 
@@ -170,14 +118,9 @@ jobs:
   rust-test:
     name: Rust test
     runs-on: ubuntu-latest
-    needs: changes
     timeout-minutes: 30
     env:
       RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
-    if: |
-      startsWith(github.ref, 'refs/tags/') ||
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.workflows == 'true'
     steps:
       - uses: actions/checkout@v7
 
@@ -209,17 +152,11 @@ jobs:
   rust-coverage:
     name: Rust coverage
     runs-on: ubuntu-latest
-    needs: [changes, rust-test]
+    needs: rust-test
     timeout-minutes: 25
     env:
       RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
-    if: |
-      github.event_name != 'pull_request' &&
-      (
-        startsWith(github.ref, 'refs/tags/') ||
-        needs.changes.outputs.rust == 'true' ||
-        needs.changes.outputs.workflows == 'true'
-      )
+    if: github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v7
 
@@ -250,7 +187,7 @@ jobs:
   ci-status:
     name: CI status
     runs-on: ubuntu-latest
-    needs: [changes, python, rust-fmt, rust-clippy, rust-test]
+    needs: [python, rust-fmt, rust-clippy, rust-test, rust-coverage]
     timeout-minutes: 3
     if: always()
     steps:
@@ -264,7 +201,7 @@ jobs:
             echo "A required CI job was cancelled."
             exit 1
           fi
-          echo "Required CI jobs passed or were skipped by path filters."
+          echo "Required CI jobs passed or were skipped (coverage runs on pushes only)."
 
   build-rust:
     name: Build Rust release artifacts
