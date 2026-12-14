@@ -300,7 +300,9 @@ fn mysql_opts(lookup: impl Fn(&str) -> Option<String>) -> Result<OptsBuilder> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{message_at, offline_telegram_client, tl_channel, tl_chat, tl_user};
+    use crate::test_support::{
+        message_at, offline_telegram_client, tl_channel, tl_chat, tl_community, tl_user,
+    };
     use grammers_client::peer::User;
     use grammers_client::Client;
     use std::collections::HashMap;
@@ -403,6 +405,15 @@ mod tests {
             unread_unmuted_messages_count: unmuted,
         }
         .into()
+    }
+
+    #[test]
+    fn test_chat_type_skips_communities() {
+        // grammers 0.10 never returned communities, so the export keeps skipping them.
+        let client = offline_telegram_client();
+        let community = chat_peer(&client, tl_community(8, "Hub"));
+
+        assert_eq!(chat_type(&community), None);
     }
 
     #[test]
