@@ -224,7 +224,7 @@ pub fn detect_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::embeddings::test_env::unreachable_url;
+    use crate::test_support::unreachable_url;
 
     #[tokio::test]
     async fn test_check_url_success() {

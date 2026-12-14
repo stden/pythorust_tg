@@ -268,7 +268,7 @@ pub const RECOMMENDED_MODELS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::embeddings::test_env::unreachable_url;
+    use crate::test_support::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
 

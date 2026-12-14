@@ -354,7 +354,7 @@ fn normalize(vec: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::embeddings::test_env::WithoutOpenAiKey;
+    use crate::test_support::WithoutOpenAiKey;
     use async_openai::config::OpenAIConfig;
     use httpmock::prelude::*;
 

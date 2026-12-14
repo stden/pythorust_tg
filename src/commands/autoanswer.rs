@@ -13,6 +13,7 @@ use async_openai::{
     },
     Client as OpenAIClient,
 };
+use grammers_client::message::Message;
 use tokio::signal;
 
 const SYSTEM_INSTRUCTIONS: &str = r#"Ты - полезный ассистент, который отвечает на вопросы в Telegram-чате.
@@ -70,40 +71,13 @@ pub async fn run(model: &str) -> Result<()> {
                         let mut messages = client.iter_messages(reference);
 
                         if let Some(Ok(msg)) = messages.next().await.transpose() {
-                            // Check if this is a new message we haven't seen
-                            let msg_id = msg.id();
-                            if let Some(last_id) = last_seen_id {
-                                if msg_id <= last_id {
-                                    continue;
-                                }
-                            }
-
-                            // Skip outgoing messages
-                            if msg.outgoing() {
-                                last_seen_id = Some(msg_id);
+                            let Some(user_message) = message_to_answer(&msg, &mut last_seen_id)
+                            else {
                                 continue;
-                            }
-
-                            let user_message = msg.text().trim().to_string();
-                            if user_message.is_empty() {
-                                last_seen_id = Some(msg_id);
-                                continue;
-                            }
+                            };
 
                             println!("Получено сообщение: {}", user_message);
-                            last_seen_id = Some(msg_id);
-
-                            // Generate AI response
-                            match generate_response(&openai_client, model, &user_message).await {
-                                Ok(response) => {
-                                    if let Err(e) = msg.reply(response).await {
-                                        eprintln!("Ошибка при отправке ответа: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("Ошибка при генерации ответа: {}", e);
-                                }
-                            }
+                            reply_with_ai(&openai_client, model, &msg, &user_message).await;
                             break; // Process one message per cycle
                         }
                     }
@@ -113,6 +87,42 @@ pub async fn run(model: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Text to answer, or `None` for messages already seen, outgoing or empty.
+///
+/// Every message newer than `last_seen_id` becomes the last one seen.
+fn message_to_answer(msg: &Message, last_seen_id: &mut Option<i32>) -> Option<String> {
+    let msg_id = msg.id();
+    if last_seen_id.is_some_and(|last_id| msg_id <= last_id) {
+        return None;
+    }
+    *last_seen_id = Some(msg_id);
+
+    if msg.outgoing() {
+        return None;
+    }
+    let user_message = msg.text().trim().to_string();
+    (!user_message.is_empty()).then_some(user_message)
+}
+
+/// Generate an AI answer and send it as a reply; failures are printed, not returned.
+async fn reply_with_ai(
+    client: &OpenAIClient<OpenAIConfig>,
+    model: &str,
+    msg: &Message,
+    user_message: &str,
+) {
+    match generate_response(client, model, user_message).await {
+        Ok(response) => {
+            if let Err(e) = msg.reply(response).await {
+                eprintln!("Ошибка при отправке ответа: {}", e);
+            }
+        }
+        Err(e) => {
+            eprintln!("Ошибка при генерации ответа: {}", e);
+        }
+    }
 }
 
 fn build_chat_completion_request(model: &str, user_message: &str) -> CreateChatCompletionRequest {
@@ -161,6 +171,13 @@ async fn generate_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::WithoutOpenAiKey;
+    use crate::test_support::{
+        incoming_text, message_from_raw, mock_openai_client, offline_telegram_client,
+        openai_completion_body, tl_message,
+    };
+    use grammers_tl_types as tl;
+    use httpmock::prelude::*;
 
     #[test]
     fn build_chat_completion_request_includes_system_and_user_messages() {
@@ -170,24 +187,173 @@ mod tests {
         assert_eq!(request.temperature, Some(0.7));
         assert_eq!(request.messages.len(), 2);
 
-        match &request.messages[0] {
-            ChatCompletionRequestMessage::System(message) => {
-                let ChatCompletionRequestSystemMessageContent::Text(text) = &message.content else {
-                    panic!("expected system text content");
-                };
-                assert_eq!(text, SYSTEM_INSTRUCTIONS);
-            }
-            _ => panic!("expected system message"),
-        }
+        assert!(matches!(
+            &request.messages[0],
+            ChatCompletionRequestMessage::System(ChatCompletionRequestSystemMessage {
+                content: ChatCompletionRequestSystemMessageContent::Text(text),
+                ..
+            }) if text == SYSTEM_INSTRUCTIONS
+        ));
+        assert!(matches!(
+            &request.messages[1],
+            ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
+                content: ChatCompletionRequestUserMessageContent::Text(text),
+                ..
+            }) if text == "Hello"
+        ));
+    }
 
-        match &request.messages[1] {
-            ChatCompletionRequestMessage::User(message) => {
-                let ChatCompletionRequestUserMessageContent::Text(text) = &message.content else {
-                    panic!("expected user text content");
-                };
-                assert_eq!(text, "Hello");
-            }
-            _ => panic!("expected user message"),
-        }
+    #[test]
+    fn test_message_to_answer_returns_new_incoming_text() {
+        let client = offline_telegram_client();
+        let mut last_seen = Some(4);
+
+        let text = message_to_answer(&incoming_text(&client, 5, "  How?  ", 0), &mut last_seen);
+
+        assert_eq!(text.as_deref(), Some("How?"));
+        assert_eq!(last_seen, Some(5));
+    }
+
+    #[test]
+    fn test_message_to_answer_ignores_already_seen_messages() {
+        let client = offline_telegram_client();
+        let mut last_seen = Some(5);
+
+        assert!(
+            message_to_answer(&incoming_text(&client, 5, "again", 0), &mut last_seen).is_none()
+        );
+        assert!(
+            message_to_answer(&incoming_text(&client, 3, "older", 0), &mut last_seen).is_none()
+        );
+        assert_eq!(last_seen, Some(5));
+    }
+
+    #[test]
+    fn test_message_to_answer_marks_outgoing_and_empty_as_seen() {
+        let client = offline_telegram_client();
+        let outgoing = message_from_raw(
+            &client,
+            tl::types::Message {
+                id: 7,
+                message: "my own".to_string(),
+                ..tl_message(0)
+            },
+        );
+        let mut last_seen = None;
+
+        assert!(message_to_answer(&outgoing, &mut last_seen).is_none());
+        assert_eq!(last_seen, Some(7));
+        assert!(message_to_answer(&incoming_text(&client, 8, "   ", 0), &mut last_seen).is_none());
+        assert_eq!(last_seen, Some(8));
+    }
+
+    #[tokio::test]
+    async fn test_generate_response_trims_first_choice() {
+        let server = MockServer::start_async().await;
+        let completion = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"model\":\"answer-model\"")
+                .body_includes("What is Rust?");
+            then.status(200)
+                .json_body(openai_completion_body(Some("  A language.  ")));
+        });
+
+        let reply = generate_response(
+            &mock_openai_client(&server),
+            "answer-model",
+            "What is Rust?",
+        )
+        .await
+        .expect("reply");
+
+        completion.assert_calls(1);
+        assert_eq!(reply, "A language.");
+    }
+
+    #[tokio::test]
+    async fn test_generate_response_without_choices_uses_placeholder() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200).json_body(openai_completion_body(None));
+        });
+
+        let reply = generate_response(&mock_openai_client(&server), "m", "hi")
+            .await
+            .expect("placeholder");
+
+        assert_eq!(reply, "Не удалось сгенерировать ответ.");
+    }
+
+    #[tokio::test]
+    async fn test_generate_response_api_error_is_reported() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(400).json_body(serde_json::json!({
+                "error": {"message": "bad request", "type": "invalid_request_error"}
+            }));
+        });
+
+        let result = generate_response(&mock_openai_client(&server), "m", "hi").await;
+
+        assert!(matches!(result, Err(Error::OpenAiError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_reply_with_ai_asks_openai_even_when_reply_cannot_be_sent() {
+        let server = MockServer::start_async().await;
+        let completion = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("Ping?");
+            then.status(200)
+                .json_body(openai_completion_body(Some("Pong")));
+        });
+        let client = offline_telegram_client();
+
+        reply_with_ai(
+            &mock_openai_client(&server),
+            "m",
+            &incoming_text(&client, 1, "Ping?", 0),
+            "Ping?",
+        )
+        .await;
+
+        completion.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn test_reply_with_ai_survives_openai_failure() {
+        let server = MockServer::start_async().await;
+        let completion = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(400).json_body(serde_json::json!({
+                "error": {"message": "bad request", "type": "invalid_request_error"}
+            }));
+        });
+        let client = offline_telegram_client();
+
+        reply_with_ai(
+            &mock_openai_client(&server),
+            "m",
+            &incoming_text(&client, 1, "Ping?", 0),
+            "Ping?",
+        )
+        .await;
+
+        completion.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn test_run_without_api_key_fails_before_connecting() {
+        let _no_key = WithoutOpenAiKey::new();
+
+        let result = run("gpt-4o-mini").await;
+
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(ref msg)) if msg.contains("OPENAI_API_KEY"))
+        );
     }
 }

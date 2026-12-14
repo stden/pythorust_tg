@@ -252,7 +252,7 @@ pub const TTS_VOICES: &[&str] = &["alloy", "echo", "fable", "onyx", "nova", "shi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::embeddings::test_env::unreachable_url;
+    use crate::test_support::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
     use std::sync::{LazyLock, Mutex};
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn test_from_env_requires_api_key() {
-        let _no_key = crate::analysis::embeddings::test_env::WithoutOpenAiKey::new();
+        let _no_key = crate::test_support::WithoutOpenAiKey::new();
 
         let err = OpenAIClient::from_env().unwrap_err();
 

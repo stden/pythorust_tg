@@ -8,6 +8,8 @@ use grammers_tl_types as tl;
 use mysql_async::{params, prelude::Queryable, OptsBuilder, Pool};
 use tracing::{info, warn};
 
+use super::peer_info::extract_unread_count;
+use crate::chat::peer_raw_id;
 use crate::error::{Error, Result};
 use crate::session::{get_client, SessionLock};
 
@@ -143,7 +145,7 @@ impl ChatRecord {
         let chat_type = chat_type(&dialog.peer)?;
 
         Some(Self {
-            id: peer_id(&dialog.peer),
+            id: peer_raw_id(&dialog.peer),
             title: chat_title(&dialog.peer),
             username: username(&dialog.peer),
             chat_type: chat_type.to_string(),
@@ -269,25 +271,6 @@ fn is_admin(peer: &Peer) -> bool {
             _ => false,
         },
         Peer::User(_) => false,
-    }
-}
-
-fn peer_id(peer: &Peer) -> i64 {
-    match peer {
-        Peer::Channel(c) => c.raw.id,
-        Peer::Community(c) => c.raw.id,
-        Peer::Group(g) => g.raw.id(),
-        Peer::User(u) => u.raw.id(),
-    }
-}
-
-fn extract_unread_count(dialog: &Dialog) -> i32 {
-    match &dialog.raw {
-        tl::enums::Dialog::Dialog(d) => d.unread_count,
-        tl::enums::Dialog::Folder(folder) => {
-            folder.unread_muted_messages_count + folder.unread_unmuted_messages_count
-        }
-        tl::enums::Dialog::Community(_) => 0,
     }
 }
 
@@ -445,7 +428,12 @@ mod tests {
         ];
 
         for (peer, expected) in &cases {
-            assert_eq!(chat_type(peer), Some(*expected), "peer {}", peer_id(peer));
+            assert_eq!(
+                chat_type(peer),
+                Some(*expected),
+                "peer {}",
+                peer_raw_id(peer)
+            );
         }
     }
 
@@ -658,13 +646,13 @@ mod tests {
         };
 
         let ids = [
-            peer_id(&chat_peer(&client, tl_channel(10, "News"))),
-            peer_id(&chat_peer(&client, tl::types::ChatEmpty { id: 11 })),
-            peer_id(&chat_peer(&client, tl_chat(12, "Family"))),
-            peer_id(&chat_peer(&client, forbidden_chat)),
-            peer_id(&chat_peer(&client, megagroup(14, "Community"))),
-            peer_id(&chat_peer(&client, forbidden_channel)),
-            peer_id(&user_peer(&client, tl_user(16))),
+            peer_raw_id(&chat_peer(&client, tl_channel(10, "News"))),
+            peer_raw_id(&chat_peer(&client, tl::types::ChatEmpty { id: 11 })),
+            peer_raw_id(&chat_peer(&client, tl_chat(12, "Family"))),
+            peer_raw_id(&chat_peer(&client, forbidden_chat)),
+            peer_raw_id(&chat_peer(&client, megagroup(14, "Community"))),
+            peer_raw_id(&chat_peer(&client, forbidden_channel)),
+            peer_raw_id(&user_peer(&client, tl_user(16))),
         ];
 
         assert_eq!(ids, [10, 11, 12, 13, 14, 15, 16]);

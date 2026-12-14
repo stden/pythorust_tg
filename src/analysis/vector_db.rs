@@ -325,7 +325,7 @@ pub struct CollectionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::embeddings::test_env::unreachable_url;
+    use crate::test_support::unreachable_url;
     use chrono::TimeZone;
     use qdrant_client::qdrant::condition::ConditionOneOf;
     use qdrant_client::qdrant::point_id::PointIdOptions;

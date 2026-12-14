@@ -14,6 +14,7 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::chat::find_chat;
+use crate::chat::{peer_raw_id, peer_title};
 use crate::error::{Error, Result};
 use crate::session::{get_client, SessionLock};
 
@@ -107,16 +108,6 @@ struct SenderInfo {
     display_name: String,
 }
 
-/// Get title from a Peer
-fn get_peer_title(peer: &Peer) -> String {
-    match peer {
-        Peer::Channel(c) => c.title().to_string(),
-        Peer::Community(c) => c.title().to_string(),
-        Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-        Peer::User(u) => u.full_name(),
-    }
-}
-
 /// Get optional username from a Peer
 fn get_peer_username(peer: &Peer) -> Option<String> {
     match peer {
@@ -127,23 +118,18 @@ fn get_peer_username(peer: &Peer) -> Option<String> {
     }
 }
 
-/// Get numeric id from a Peer, if available
-fn get_peer_id(peer: &Peer) -> Option<i64> {
-    match peer {
-        Peer::User(user) => Some(user.raw.id()),
-        Peer::Channel(channel) => Some(channel.raw.id),
-        Peer::Community(community) => Some(community.raw.id),
-        Peer::Group(group) => Some(group.raw.id()),
-    }
-}
-
 /// Build a normalized sender info struct
 fn extract_sender_info(peer: &Peer) -> SenderInfo {
     SenderInfo {
-        id: get_peer_id(peer),
+        id: Some(peer_raw_id(peer)),
         username: get_peer_username(peer),
-        display_name: get_peer_title(peer),
+        display_name: peer_title(peer),
     }
+}
+
+/// Whether the peer's title contains `name_lower` (already lowercase); communities never match.
+fn title_matches(peer: &Peer, name_lower: &str) -> bool {
+    !matches!(peer, Peer::Community(_)) && peer_title(peer).to_lowercase().contains(name_lower)
 }
 
 /// Find chat by name (partial match in title)
@@ -156,11 +142,10 @@ async fn find_chat_by_name(client: &Client, name: &str) -> Result<Peer> {
         .await
         .map_err(|e| Error::TelegramError(e.to_string()))?
     {
-        let title = get_peer_title(&dialog.peer).to_lowercase();
-        if title.contains(&name_lower) {
+        if title_matches(&dialog.peer, &name_lower) {
             info!(
                 "Found chat: {} (searching for '{}')",
-                get_peer_title(&dialog.peer),
+                peer_title(&dialog.peer),
                 name
             );
             return Ok(dialog.peer);
@@ -300,8 +285,6 @@ pub async fn like_user_messages(
     user_name: &str,
     config: LikeConfig,
 ) -> Result<LikeResult> {
-    let mut rng = rand::rng();
-    let mut delay_strategy = HumanDelayStrategy::new(config.delay_ms);
     let target = SenderMatcher::from_input(user_name);
 
     // Acquire session lock
@@ -322,6 +305,51 @@ pub async fn like_user_messages(
         }
     };
 
+    like_in_chat(&client, &chat, &target, &config).await
+}
+
+/// What to do with a scanned message.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// No sender, or not the target sender.
+    Skip,
+    AlreadyReacted,
+    React,
+}
+
+/// Verdict for `message`, whose sender is `sender` (`message.sender()`).
+fn like_verdict(
+    sender: Option<&Peer>,
+    message: &Message,
+    target: &SenderMatcher,
+    emoji: &str,
+) -> Verdict {
+    let Some(sender) = sender else {
+        return Verdict::Skip;
+    };
+    if !target.matches(&extract_sender_info(sender)) {
+        return Verdict::Skip;
+    }
+    if already_reacted_with_emoji(message, emoji) {
+        return Verdict::AlreadyReacted;
+    }
+    Verdict::React
+}
+
+/// First 50 characters of a message on one line.
+fn text_preview(text: &str) -> String {
+    text.chars().take(50).collect::<String>().replace('\n', " ")
+}
+
+/// Scan the newest `config.limit` messages of `chat` and react to the target sender's ones.
+async fn like_in_chat(
+    client: &Client,
+    chat: &Peer,
+    target: &SenderMatcher,
+    config: &LikeConfig,
+) -> Result<LikeResult> {
+    let mut rng = rand::rng();
+    let mut delay_strategy = HumanDelayStrategy::new(config.delay_ms);
     let mut result = LikeResult::default();
 
     info!(
@@ -330,7 +358,7 @@ pub async fn like_user_messages(
     );
 
     // Iterate messages
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.iter_messages(crate::chat::peer_ref(chat).await?);
 
     while let Some(msg) = iter.next().await.transpose() {
         let msg = msg.map_err(|e| Error::TelegramError(e.to_string()))?;
@@ -340,63 +368,53 @@ pub async fn like_user_messages(
             break;
         }
 
-        // Check sender
-        if let Some(sender) = msg.sender() {
-            let sender_info = extract_sender_info(sender);
-            if !target.matches(&sender_info) {
+        match like_verdict(msg.sender(), &msg, target, &config.emoji) {
+            Verdict::Skip => {
                 result.skipped_count += 1;
                 continue;
             }
-
-            if already_reacted_with_emoji(&msg, &config.emoji) {
+            Verdict::AlreadyReacted => {
                 result.already_reacted_count += 1;
                 continue;
             }
+            Verdict::React => {}
+        }
 
-            // Try to send reaction
-            match client
-                .send_reactions(
-                    crate::chat::peer_ref(&chat).await?,
+        // Try to send reaction
+        match client
+            .send_reactions(
+                crate::chat::peer_ref(chat).await?,
+                msg.id(),
+                InputReactions::emoticon(&config.emoji),
+            )
+            .await
+        {
+            Ok(()) => {
+                result.liked_count += 1;
+                println!(
+                    "{} Лайк на сообщение {}: {}...",
+                    config.emoji,
                     msg.id(),
-                    InputReactions::emoticon(&config.emoji),
-                )
-                .await
-            {
-                Ok(()) => {
-                    result.liked_count += 1;
-                    let text_preview = msg
-                        .text()
-                        .chars()
-                        .take(50)
-                        .collect::<String>()
-                        .replace('\n', " ");
-                    println!(
-                        "{} Лайк на сообщение {}: {}...",
-                        config.emoji,
-                        msg.id(),
-                        text_preview
-                    );
+                    text_preview(msg.text())
+                );
 
-                    // Delay to avoid rate limits
-                    let delay_ms = delay_strategy.next_pause_ms(&mut rng);
-                    sleep(Duration::from_millis(delay_ms)).await;
-                }
-                Err(e) => {
-                    let err_str = e.to_string();
-                    if let Some(wait_secs) = parse_flood_wait_seconds(&err_str) {
-                        let wait = wait_secs + 1;
-                        warn!("Rate limit hit, waiting {}s: {}", wait, err_str);
-                        sleep(Duration::from_secs(wait)).await;
-                        // Increase delay to reduce future flood waits and reset burst counter
-                        delay_strategy.register_flood_wait();
-                        continue;
-                    }
-                    warn!("Error on message {}: {}", msg.id(), err_str);
-                    result.error_count += 1;
-                }
+                // Delay to avoid rate limits
+                let delay_ms = delay_strategy.next_pause_ms(&mut rng);
+                sleep(Duration::from_millis(delay_ms)).await;
             }
-        } else {
-            result.skipped_count += 1;
+            Err(e) => {
+                let err_str = e.to_string();
+                if let Some(wait_secs) = parse_flood_wait_seconds(&err_str) {
+                    let wait = wait_secs + 1;
+                    warn!("Rate limit hit, waiting {}s: {}", wait, err_str);
+                    sleep(Duration::from_secs(wait)).await;
+                    // Increase delay to reduce future flood waits and reset burst counter
+                    delay_strategy.register_flood_wait();
+                    continue;
+                }
+                warn!("Error on message {}: {}", msg.id(), err_str);
+                result.error_count += 1;
+            }
         }
     }
 
@@ -419,19 +437,27 @@ pub async fn run(chat: &str, user: &str, emoji: Option<&str>, limit: usize) -> R
 
     let result = like_user_messages(chat, user, config).await?;
 
-    println!();
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("📊 Результат:");
-    println!("   Просканировано сообщений: {}", result.messages_scanned);
-    println!("   Поставлено лайков: {}", result.liked_count);
-    println!(
-        "   Пропущено по фильтру отправителя: {}",
-        result.skipped_count
-    );
-    println!("   Уже была наша реакция: {}", result.already_reacted_count);
-    println!("   Ошибок: {}", result.error_count);
+    print!("{}", like_summary(&result));
 
     Ok(())
+}
+
+/// Final report printed by [`run`].
+fn like_summary(result: &LikeResult) -> String {
+    format!(
+        "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
+         📊 Результат:\n\
+         \x20  Просканировано сообщений: {}\n\
+         \x20  Поставлено лайков: {}\n\
+         \x20  Пропущено по фильтру отправителя: {}\n\
+         \x20  Уже была наша реакция: {}\n\
+         \x20  Ошибок: {}\n",
+        result.messages_scanned,
+        result.liked_count,
+        result.skipped_count,
+        result.already_reacted_count,
+        result.error_count
+    )
 }
 
 #[cfg(test)]
@@ -676,5 +702,257 @@ mod tests {
         assert_eq!(id.description(), "ID 123");
         assert_eq!(username.description(), "@username");
         assert_eq!(name.description(), "example_sender");
+    }
+
+    // --- group C2 tests ---
+
+    use crate::test_support::{
+        chat_peer, message_from_raw, offline_telegram_client, tl_channel, tl_chat, tl_community,
+        tl_megagroup, tl_message, tl_user, user_peer,
+    };
+
+    fn my_reactions(emoji: &str) -> tl::enums::MessageReactions {
+        tl::types::MessageReactions {
+            min: false,
+            can_see_list: true,
+            reactions_as_tags: false,
+            results: Vec::new(),
+            recent_reactions: Some(vec![make_peer_reaction(true, emoji)]),
+            top_reactors: None,
+        }
+        .into()
+    }
+
+    fn message_with_reactions(
+        client: &Client,
+        reactions: Option<tl::enums::MessageReactions>,
+    ) -> Message {
+        message_from_raw(
+            client,
+            tl::types::Message {
+                reactions,
+                ..tl_message(0)
+            },
+        )
+    }
+
+    fn ann() -> tl::types::User {
+        tl::types::User {
+            first_name: Some("Ann".to_string()),
+            username: Some("Ann_K".to_string()),
+            ..tl_user(7)
+        }
+    }
+
+    #[test]
+    fn test_get_peer_username_for_every_peer_kind() {
+        let client = offline_telegram_client();
+        let channel = tl::types::Channel {
+            username: Some("news".to_string()),
+            ..tl_channel(1, "News")
+        };
+        let group = tl::types::Channel {
+            username: Some("devs".to_string()),
+            ..tl_megagroup(2, "Devs")
+        };
+
+        let usernames = [
+            get_peer_username(&user_peer(&client, ann())),
+            get_peer_username(&chat_peer(&client, channel)),
+            get_peer_username(&chat_peer(&client, group)),
+            get_peer_username(&chat_peer(&client, tl_chat(3, "Family"))),
+            get_peer_username(&chat_peer(&client, tl_community(4, "Hub"))),
+        ];
+
+        assert_eq!(
+            usernames,
+            [
+                Some("Ann_K".to_string()),
+                Some("news".to_string()),
+                Some("devs".to_string()),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_sender_info_collects_id_username_and_name() {
+        let client = offline_telegram_client();
+
+        let info = extract_sender_info(&user_peer(&client, ann()));
+
+        assert_eq!(info.id, Some(7));
+        assert_eq!(info.username.as_deref(), Some("Ann_K"));
+        assert_eq!(info.display_name, "Ann");
+    }
+
+    #[test]
+    fn test_already_reacted_with_emoji_reads_regular_and_service_messages() {
+        let client = offline_telegram_client();
+        let service = message_from_raw(
+            &client,
+            tl::types::MessageService {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                reactions_are_possible: true,
+                silent: false,
+                post: false,
+                legacy: false,
+                id: 2,
+                from_id: None,
+                peer_id: tl::types::PeerUser { user_id: 1 }.into(),
+                saved_peer_id: None,
+                reply_to: None,
+                date: 0,
+                action: tl::enums::MessageAction::Empty,
+                reactions: Some(my_reactions("🔥")),
+                ttl_period: None,
+            },
+        );
+        let mut plain_service = service.clone();
+        if let tl::enums::Message::Service(raw) = &mut plain_service.raw {
+            raw.reactions = None;
+        }
+        let liked = message_with_reactions(&client, Some(my_reactions("❤️")));
+
+        assert!(already_reacted_with_emoji(&liked, "❤️"));
+        assert!(!already_reacted_with_emoji(&liked, "🔥"));
+        assert!(already_reacted_with_emoji(&service, "🔥"));
+        assert!(!already_reacted_with_emoji(&plain_service, "🔥"));
+    }
+
+    #[test]
+    fn test_already_reacted_with_emoji_false_without_reactions() {
+        let client = offline_telegram_client();
+        let plain = message_with_reactions(&client, None);
+        let empty = message_from_raw(
+            &client,
+            tl::types::MessageEmpty {
+                id: 3,
+                peer_id: None,
+            },
+        );
+
+        assert!(!already_reacted_with_emoji(&plain, "❤️"));
+        assert!(!already_reacted_with_emoji(&empty, "❤️"));
+    }
+
+    #[test]
+    fn test_reactions_contain_my_emoji_false_without_recent_list() {
+        let reactions = tl::types::MessageReactions {
+            min: false,
+            can_see_list: false,
+            reactions_as_tags: false,
+            results: Vec::new(),
+            recent_reactions: None,
+            top_reactors: None,
+        };
+
+        assert!(!reactions_contain_my_emoji(&reactions, "❤️"));
+    }
+
+    #[test]
+    fn test_like_verdict_for_each_case() {
+        let client = offline_telegram_client();
+        let target = SenderMatcher::from_input("@ann_k");
+        let ann = user_peer(&client, ann());
+        let other = user_peer(&client, tl_user(8));
+        let fresh = message_with_reactions(&client, None);
+        let liked = message_with_reactions(&client, Some(my_reactions("❤️")));
+
+        assert_eq!(like_verdict(None, &fresh, &target, "❤️"), Verdict::Skip);
+        assert_eq!(
+            like_verdict(Some(&other), &fresh, &target, "❤️"),
+            Verdict::Skip
+        );
+        assert_eq!(
+            like_verdict(Some(&ann), &liked, &target, "❤️"),
+            Verdict::AlreadyReacted
+        );
+        assert_eq!(
+            like_verdict(Some(&ann), &fresh, &target, "❤️"),
+            Verdict::React
+        );
+    }
+
+    #[test]
+    fn test_title_matches_substring_ignoring_case() {
+        let client = offline_telegram_client();
+
+        assert!(title_matches(
+            &chat_peer(&client, tl_chat(1, "Rust Club")),
+            "rust"
+        ));
+        assert!(!title_matches(
+            &chat_peer(&client, tl_chat(1, "Rust Club")),
+            "go"
+        ));
+    }
+
+    #[test]
+    fn test_title_matches_skips_communities() {
+        let client = offline_telegram_client();
+
+        assert!(!title_matches(
+            &chat_peer(&client, tl_community(2, "Rust Hub")),
+            "rust"
+        ));
+    }
+
+    #[test]
+    fn test_text_preview_keeps_fifty_characters_on_one_line() {
+        let text = format!("Привет\nмир {}", "я".repeat(60));
+
+        let preview = text_preview(&text);
+
+        assert_eq!(preview.chars().count(), 50);
+        assert!(preview.starts_with("Привет мир яя"));
+    }
+
+    #[tokio::test]
+    async fn test_like_in_chat_reports_telegram_errors() {
+        let client = offline_telegram_client();
+        let chat = chat_peer(&client, tl_channel(1, "News"));
+
+        let err = like_in_chat(
+            &client,
+            &chat,
+            &SenderMatcher::from_input("ann"),
+            &LikeConfig::default(),
+        )
+        .await
+        .expect_err("offline client cannot read messages");
+
+        assert!(matches!(err, Error::TelegramError(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_find_chat_by_name_reports_telegram_errors() {
+        let err = find_chat_by_name(&offline_telegram_client(), "News")
+            .await
+            .expect_err("offline client cannot list dialogs");
+
+        assert!(matches!(err, Error::TelegramError(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_like_summary_lists_every_counter() {
+        let result = LikeResult {
+            liked_count: 3,
+            skipped_count: 4,
+            already_reacted_count: 2,
+            error_count: 1,
+            messages_scanned: 10,
+        };
+
+        assert_eq!(
+            like_summary(&result),
+            "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n📊 Результат:\n   \
+             Просканировано сообщений: 10\n   Поставлено лайков: 3\n   \
+             Пропущено по фильтру отправителя: 4\n   Уже была наша реакция: 2\n   \
+             Ошибок: 1\n"
+        );
     }
 }

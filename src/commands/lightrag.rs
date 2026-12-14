@@ -308,7 +308,7 @@ fn mysql_opts_from_vars(var: impl Fn(&str) -> Option<String>) -> Result<OptsBuil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::embeddings::test_env::WithoutOpenAiKey;
+    use crate::test_support::WithoutOpenAiKey;
     use mysql_async::Opts;
     use std::collections::HashMap;
 

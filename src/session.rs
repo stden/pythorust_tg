@@ -202,7 +202,6 @@ mod tests {
     use crate::config::{LOCK_FILE, SESSION_NAME};
     use std::env;
     use std::path::PathBuf;
-    use std::process::{self, Command};
     use std::sync::{LazyLock, Mutex};
     use tempfile::tempdir;
 
@@ -239,49 +238,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // Flaky in CI - depends on child process timing
-    fn session_lock_blocks_second_acquire() {
+    fn test_session_lock_second_acquire_reports_locked() {
         let _lock = WORKDIR_LOCK.lock().unwrap();
         let temp = tempdir().expect("tempdir");
         let _guard = DirGuard::change_to(temp.path());
 
-        let mut first = SessionLock::acquire().expect("first lock");
+        let first = SessionLock::acquire().expect("first lock");
+        let second = SessionLock::acquire();
+        assert!(matches!(second, Err(Error::SessionLocked)));
 
-        let status = Command::new(env::current_exe().expect("current exe"))
-            .env("SESSION_LOCK_CHILD", "1")
-            .env("SESSION_LOCK_DIR", temp.path())
-            .arg("--")
-            .arg("session::tests::session_lock_child_runner")
-            .status()
-            .expect("child status");
-
-        assert!(status.success(), "child process unexpectedly acquired lock");
-
-        first.release();
-
-        let third = SessionLock::acquire();
-        assert!(third.is_ok());
-    }
-
-    #[test]
-    fn session_lock_child_runner() {
-        if env::var("SESSION_LOCK_CHILD").is_err() {
-            return;
-        }
-
-        if let Ok(dir) = env::var("SESSION_LOCK_DIR") {
-            let _ = env::set_current_dir(&dir);
-        }
-
-        let result = SessionLock::acquire();
-        match result {
-            Err(Error::SessionLocked) => process::exit(0),
-            Ok(mut lock) => {
-                lock.release();
-                process::exit(2);
-            }
-            Err(_) => process::exit(1),
-        }
+        drop(first);
+        assert!(SessionLock::acquire().is_ok());
     }
 
     #[test]
@@ -391,5 +358,100 @@ mod tests {
         let mut lock = SessionLock::acquire().expect("lock");
         assert!(PathBuf::from(LOCK_FILE).exists());
         lock.release();
+    }
+
+    // --- group C2 tests ---
+
+    #[test]
+    fn test_session_lock_reports_unopenable_lock_file() {
+        let _lock = WORKDIR_LOCK.lock().unwrap();
+        let temp = tempdir().expect("tempdir");
+        let _guard = DirGuard::change_to(temp.path());
+        std::fs::create_dir(LOCK_FILE).expect("directory in place of the lock file");
+
+        let result = SessionLock::acquire();
+
+        assert!(
+            matches!(result, Err(Error::LockError(ref msg)) if msg.contains("Failed to open lock file"))
+        );
+    }
+
+    #[test]
+    fn test_session_file_path_uses_env_and_appends_suffix_once() {
+        let _lock = WORKDIR_LOCK.lock().unwrap();
+        let original = env::var("TELEGRAM_SESSION_FILE").ok();
+
+        env::set_var("TELEGRAM_SESSION_FILE", "custom");
+        let bare = session_file_path();
+        env::set_var("TELEGRAM_SESSION_FILE", "custom.session");
+        let suffixed = session_file_path();
+        match original {
+            Some(value) => env::set_var("TELEGRAM_SESSION_FILE", value),
+            None => env::remove_var("TELEGRAM_SESSION_FILE"),
+        }
+
+        assert_eq!(bare, "custom.session");
+        assert_eq!(suffixed, "custom.session");
+    }
+
+    #[test]
+    fn test_telegram_client_hands_out_updates_once() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("c2.session");
+
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let session = SqliteSession::open(&path).await.expect("session");
+                let mut client = TelegramClient::connect(Arc::new(session))
+                    .await
+                    .expect("client");
+
+                assert!(client.take_updates().is_some());
+                assert!(client.take_updates().is_none());
+                client.save().expect("save");
+                assert!(std::ptr::eq(&*client, &client.client));
+            });
+    }
+
+    #[test]
+    fn test_get_client_for_init_creates_session_that_get_client_opens() {
+        let _lock = WORKDIR_LOCK.lock().unwrap();
+        let temp = tempdir().expect("tempdir");
+        let _guard = DirGuard::change_to(temp.path());
+
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                drop(get_client_for_init().await.expect("new session"));
+                check_session_exists().expect("session file created");
+
+                let mut client = get_client().await.expect("existing session");
+                assert!(client.take_updates().is_some());
+            });
+    }
+
+    #[test]
+    fn test_get_client_reports_unopenable_session_file() {
+        let _lock = WORKDIR_LOCK.lock().unwrap();
+        let temp = tempdir().expect("tempdir");
+        let _guard = DirGuard::change_to(temp.path());
+        std::fs::create_dir(format!("{}.session", SESSION_NAME)).expect("directory");
+
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let load = get_client().await.map(|_| ());
+                let create = get_client_for_init().await.map(|_| ());
+
+                assert!(
+                    matches!(load, Err(Error::SessionNotFound(ref msg)) if msg.starts_with("Failed to load session")),
+                    "{load:?}"
+                );
+                assert!(
+                    matches!(create, Err(Error::SessionNotFound(ref msg)) if msg.starts_with("Failed to create session")),
+                    "{create:?}"
+                );
+            });
     }
 }

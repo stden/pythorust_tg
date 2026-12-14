@@ -122,55 +122,10 @@ impl Default for EmbeddingService {
     }
 }
 
-/// Test-only helpers shared by tests that touch the network or the OpenAI key.
-#[cfg(test)]
-pub(crate) mod test_env {
-    use std::sync::{Mutex, MutexGuard};
-
-    /// Base URL of a local port nobody listens on, so requests fail with "connection refused".
-    pub(crate) fn unreachable_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        format!("http://127.0.0.1:{}", port)
-    }
-
-    static OPENAI_KEY_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Removes `OPENAI_API_KEY` while alive (serialized across tests) and restores it on drop.
-    pub(crate) struct WithoutOpenAiKey {
-        original: Option<String>,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl WithoutOpenAiKey {
-        pub(crate) fn new() -> Self {
-            let lock = OPENAI_KEY_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let original = std::env::var("OPENAI_API_KEY").ok();
-            std::env::remove_var("OPENAI_API_KEY");
-            Self {
-                original,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for WithoutOpenAiKey {
-        fn drop(&mut self) {
-            match self.original.take() {
-                Some(value) => std::env::set_var("OPENAI_API_KEY", value),
-                None => std::env::remove_var("OPENAI_API_KEY"),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::test_env::WithoutOpenAiKey;
     use super::*;
+    use crate::test_support::WithoutOpenAiKey;
     use httpmock::prelude::*;
     use serde_json::json;
 

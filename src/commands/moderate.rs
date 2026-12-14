@@ -4,6 +4,9 @@
 
 use crate::error::Result;
 use crate::session::{get_client, SessionLock};
+use grammers_client::message::Message;
+use grammers_client::peer::Peer;
+use grammers_client::Client;
 use regex::Regex;
 use std::collections::HashSet;
 use tokio::signal;
@@ -295,59 +298,7 @@ pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
                 let mut messages = client.iter_messages(crate::chat::peer_ref(&chat).await?);
 
                 if let Some(Ok(msg)) = messages.next().await.transpose() {
-                    let msg_id = msg.id();
-
-                    // Skip already seen messages
-                    if let Some(last_id) = last_seen_id {
-                        if msg_id <= last_id {
-                            continue;
-                        }
-                    }
-                    last_seen_id = Some(msg_id);
-
-                    // Skip outgoing messages
-                    if msg.outgoing() {
-                        continue;
-                    }
-
-                    let text = msg.text().trim();
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    // Check for profanity
-                    if filter.contains_profanity(text) {
-                        let sender = if let Some(sender) = msg.sender() {
-                            match sender {
-                                grammers_client::peer::Peer::User(u) => {
-                                    u.username().map(|s| format!("@{}", s))
-                                        .unwrap_or_else(|| u.full_name())
-                                }
-                                _ => "Unknown".to_string(),
-                            }
-                        } else {
-                            "Unknown".to_string()
-                        };
-
-                        let found = filter.find_profanity(text);
-                        println!("⚠️ Обнаружен мат от {}: {:?}", sender, found);
-
-                        if config.delete_profanity {
-                            // Note: Deleting messages requires admin rights
-                            println!("🗑️ Удаление сообщения (требуются права админа)");
-                        }
-
-                        if config.send_warning {
-                            let censored = filter.censor(text);
-                            let warning = format!(
-                                "⚠️ {}, пожалуйста, общайтесь культурно!\n\nВаше сообщение:\n{}",
-                                sender, censored
-                            );
-                            if let Err(e) = msg.reply(warning).await {
-                                eprintln!("Ошибка отправки предупреждения: {}", e);
-                            }
-                        }
-                    }
+                    moderate_message(&msg, &filter, &config, &mut last_seen_id).await;
                 }
             }
         }
@@ -356,16 +307,83 @@ pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
     Ok(())
 }
 
+/// Warn about profanity in `msg` if it is new and incoming; remember the newest message seen.
+async fn moderate_message(
+    msg: &Message,
+    filter: &ProfanityFilter,
+    config: &ModerateConfig,
+    last_seen_id: &mut Option<i32>,
+) {
+    let msg_id = msg.id();
+
+    // Skip already seen messages
+    if let Some(last_id) = *last_seen_id {
+        if msg_id <= last_id {
+            return;
+        }
+    }
+    *last_seen_id = Some(msg_id);
+
+    // Skip outgoing messages
+    if msg.outgoing() {
+        return;
+    }
+
+    let text = msg.text().trim();
+    if text.is_empty() || !filter.contains_profanity(text) {
+        return;
+    }
+
+    let sender = sender_label(msg.sender());
+    let found = filter.find_profanity(text);
+    println!("⚠️ Обнаружен мат от {}: {:?}", sender, found);
+
+    if config.delete_profanity {
+        // Note: Deleting messages requires admin rights
+        println!("🗑️ Удаление сообщения (требуются права админа)");
+    }
+
+    if config.send_warning {
+        if let Err(e) = msg.reply(profanity_warning(filter, &sender, text)).await {
+            eprintln!("Ошибка отправки предупреждения: {}", e);
+        }
+    }
+}
+
+/// Reply asking `sender` to keep it civil, quoting their message censored.
+fn profanity_warning(filter: &ProfanityFilter, sender: &str, text: &str) -> String {
+    format!(
+        "⚠️ {}, пожалуйста, общайтесь культурно!\n\nВаше сообщение:\n{}",
+        sender,
+        filter.censor(text)
+    )
+}
+
+/// "@username" or full name of a user sender; "Unknown" for other or missing senders.
+fn sender_label(sender: Option<&Peer>) -> String {
+    match sender {
+        Some(Peer::User(u)) => u
+            .username()
+            .map(|s| format!("@{}", s))
+            .unwrap_or_else(|| u.full_name()),
+        _ => "Unknown".to_string(),
+    }
+}
+
 /// Analyze chat for profanity statistics
 pub async fn analyze(chat_name: &str, limit: usize) -> Result<ProfanityStats> {
     let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
-    let filter = ProfanityFilter::new(REPLACEMENT);
     let chat = crate::chat::find_chat(&client, chat_name).await?;
+    profanity_stats(&client, &chat, limit).await
+}
 
+/// Profanity statistics over the last `limit` messages of `chat`.
+async fn profanity_stats(client: &Client, chat: &Peer, limit: usize) -> Result<ProfanityStats> {
+    let filter = ProfanityFilter::new(REPLACEMENT);
     let mut stats = ProfanityStats::default();
-    let mut messages = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut messages = client.iter_messages(crate::chat::peer_ref(chat).await?);
     let mut count = 0;
 
     while let Some(msg_result) = messages.next().await.transpose() {
@@ -374,30 +392,8 @@ pub async fn analyze(chat_name: &str, limit: usize) -> Result<ProfanityStats> {
         }
         count += 1;
 
-        if let Ok(msg) = msg_result {
-            let text = msg.text().trim();
-            if filter.contains_profanity(text) {
-                stats.messages_with_profanity += 1;
-
-                let sender = if let Some(sender) = msg.sender() {
-                    match sender {
-                        grammers_client::peer::Peer::User(u) => u
-                            .username()
-                            .map(|s| format!("@{}", s))
-                            .unwrap_or_else(|| u.full_name()),
-                        _ => "Unknown".to_string(),
-                    }
-                } else {
-                    "Unknown".to_string()
-                };
-
-                *stats.offenders.entry(sender).or_insert(0) += 1;
-
-                for word in filter.find_profanity(text) {
-                    *stats.word_frequency.entry(word.to_lowercase()).or_insert(0) += 1;
-                }
-            }
-        }
+        let msg = msg_result?;
+        stats.record(&filter, msg.text().trim(), msg.sender());
         stats.total_messages += 1;
     }
 
@@ -419,6 +415,19 @@ impl ProfanityStats {
             return 0.0;
         }
         (self.messages_with_profanity as f64 / self.total_messages as f64) * 100.0
+    }
+
+    /// Count a profane message: its sender and every matched word.
+    fn record(&mut self, filter: &ProfanityFilter, text: &str, sender: Option<&Peer>) {
+        if !filter.contains_profanity(text) {
+            return;
+        }
+
+        self.messages_with_profanity += 1;
+        *self.offenders.entry(sender_label(sender)).or_insert(0) += 1;
+        for word in filter.find_profanity(text) {
+            *self.word_frequency.entry(word.to_lowercase()).or_insert(0) += 1;
+        }
     }
 
     pub fn top_offenders(&self, n: usize) -> Vec<(&String, &usize)> {
@@ -558,5 +567,162 @@ mod tests {
         let patterns =
             filter.find_spam_patterns("Bybit - лучшая криптобиржа! Получите бонус до 1000 USDT");
         assert!(!patterns.is_empty());
+    }
+
+    // --- group C2 tests ---
+
+    use crate::test_support::{
+        chat_peer, incoming_text, message_from_raw, offline_telegram_client, tl_channel,
+        tl_message, tl_user, user_peer,
+    };
+    use crate::Error;
+    use grammers_tl_types as tl;
+
+    #[test]
+    fn test_moderate_config_default_warns_without_deleting() {
+        let config = ModerateConfig::default();
+
+        assert!(!config.delete_profanity);
+        assert!(!config.delete_spam);
+        assert!(config.send_warning);
+        assert_eq!(config.replacement, REPLACEMENT);
+        assert!(config.banned_words.is_empty());
+        assert!(config.detect_spam);
+        assert!(config.flag_suspicious_urls);
+    }
+
+    #[test]
+    fn test_spam_filter_default_matches_new() {
+        let filter = SpamFilter::default();
+
+        assert!(filter.is_spam("Пассивный доход без вложений"));
+        assert!(!filter.is_spam("Привет"));
+    }
+
+    #[test]
+    fn test_spam_score_counts_shouting_and_many_links() {
+        let filter = SpamFilter::new();
+
+        assert_eq!(filter.spam_score("ОЧЕНЬ ВАЖНОЕ ОБЪЯВЛЕНИЕ ДЛЯ ВСЕХ"), 15);
+        assert_eq!(
+            filter.spam_score("links: http://a.ru/1 http://b.ru/2 http://c.ru/3"),
+            20
+        );
+    }
+
+    #[test]
+    fn test_sender_label_prefers_username_then_full_name() {
+        let client = offline_telegram_client();
+        let with_username = tl::types::User {
+            username: Some("ann".to_string()),
+            ..tl_user(1)
+        };
+        let with_name = tl::types::User {
+            first_name: Some("Bob".to_string()),
+            ..tl_user(2)
+        };
+
+        assert_eq!(
+            sender_label(Some(&user_peer(&client, with_username))),
+            "@ann"
+        );
+        assert_eq!(sender_label(Some(&user_peer(&client, with_name))), "Bob");
+        assert_eq!(
+            sender_label(Some(&chat_peer(&client, tl_channel(3, "News")))),
+            "Unknown"
+        );
+        assert_eq!(sender_label(None), "Unknown");
+    }
+
+    #[test]
+    fn test_profanity_warning_quotes_censored_message() {
+        let filter = ProfanityFilter::new("***");
+
+        assert_eq!(
+            profanity_warning(&filter, "@ann", "ну блядь"),
+            "⚠️ @ann, пожалуйста, общайтесь культурно!\n\nВаше сообщение:\nну ***"
+        );
+    }
+
+    #[test]
+    fn test_profanity_stats_rate_and_top_offenders() {
+        let filter = ProfanityFilter::new("***");
+        let mut stats = ProfanityStats::default();
+        assert_eq!(stats.profanity_rate(), 0.0);
+
+        stats.record(&filter, "Блядь и хуйня", None);
+        stats.record(&filter, "блядь", None);
+        stats.record(&filter, "Нормальный текст", None);
+        stats.total_messages = 4;
+
+        assert_eq!(stats.messages_with_profanity, 2);
+        assert_eq!(stats.profanity_rate(), 50.0);
+        assert_eq!(stats.word_frequency.get("блядь"), Some(&2));
+        assert_eq!(stats.word_frequency.get("хуйня"), Some(&1));
+        assert_eq!(
+            stats.top_offenders(1),
+            vec![(&"Unknown".to_string(), &2usize)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_moderate_message_skips_seen_messages() {
+        let client = offline_telegram_client();
+        let filter = ProfanityFilter::new("***");
+        let mut last_seen_id = Some(5);
+
+        let msg = incoming_text(&client, 4, "блядь", 0);
+        moderate_message(&msg, &filter, &ModerateConfig::default(), &mut last_seen_id).await;
+
+        assert_eq!(last_seen_id, Some(5));
+    }
+
+    #[tokio::test]
+    async fn test_moderate_message_remembers_every_new_message() {
+        let client = offline_telegram_client();
+        let filter = ProfanityFilter::new("***");
+        let config = ModerateConfig {
+            delete_profanity: true,
+            ..ModerateConfig::default()
+        };
+        let outgoing = message_from_raw(
+            &client,
+            tl::types::Message {
+                id: 1,
+                message: "блядь".to_string(),
+                ..tl_message(0)
+            },
+        );
+        let mut last_seen_id = None;
+
+        moderate_message(&outgoing, &filter, &config, &mut last_seen_id).await;
+        assert_eq!(last_seen_id, Some(1));
+
+        for (id, text) in [(2, "   "), (3, "Привет"), (4, "ну блядь")] {
+            let msg = incoming_text(&client, id, text, 0);
+            moderate_message(&msg, &filter, &config, &mut last_seen_id).await;
+            assert_eq!(last_seen_id, Some(id), "{text}");
+        }
+
+        let silent = ModerateConfig {
+            send_warning: false,
+            ..ModerateConfig::default()
+        };
+        let msg = incoming_text(&client, 5, "ну блядь", 0);
+        moderate_message(&msg, &filter, &silent, &mut last_seen_id).await;
+        assert_eq!(last_seen_id, Some(5));
+    }
+
+    #[tokio::test]
+    async fn test_profanity_stats_reports_telegram_errors() {
+        let client = offline_telegram_client();
+        let chat = chat_peer(&client, tl_channel(1, "News"));
+
+        let err = match profanity_stats(&client, &chat, 3).await {
+            Err(err) => err,
+            Ok(stats) => panic!("expected an error, got {} messages", stats.total_messages),
+        };
+
+        assert!(matches!(err, Error::TelegramError(_)), "{err:?}");
     }
 }

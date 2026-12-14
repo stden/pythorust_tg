@@ -28,36 +28,27 @@ pub async fn run(chat_name: &str, limit: usize) -> Result<()> {
     info!("Reading messages from: {}", chat_name);
 
     // Collect messages
-    let mut messages: Vec<Message> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
-
-    while let Some(msg) = iter.next().await.transpose() {
-        let msg = msg.map_err(|e| crate::error::Error::TelegramError(e.to_string()))?;
-        messages.push(msg);
-        if messages.len() >= limit {
-            break;
-        }
-    }
+    let mut messages = crate::chat::fetch_messages(&client, &chat, limit).await?;
 
     // Reverse for chronological order
     messages.reverse();
 
-    // Create export writer
+    write_export(chat_name, &messages)?;
+
+    println!("Экспорт завершён: {}.md", chat_name);
+
+    Ok(())
+}
+
+/// Write `messages` (oldest first) to `<chat_name>.md` under the "most likes" prompt.
+fn write_export(chat_name: &str, messages: &[Message]) -> Result<()> {
     let mut writer = ExportWriter::new(chat_name)?;
     writer.write_header(
         "Напиши сообщение которое соберёт максимум лайков (сердечек). Используй эмоджи:",
     )?;
 
-    for msg in &messages {
-        let sender_id = msg
-            .sender()
-            .map(|s| match s {
-                grammers_client::peer::Peer::User(u) => u.raw.id(),
-                grammers_client::peer::Peer::Group(g) => g.raw.id(),
-                grammers_client::peer::Peer::Channel(c) => c.raw.id,
-                grammers_client::peer::Peer::Community(c) => c.raw.id,
-            })
-            .unwrap_or(0);
+    for msg in messages {
+        let sender_id = crate::chat::sender_raw_id(msg);
 
         let sender_name = writer.get_sender_name(sender_id, msg);
         let text = msg.text().to_string();
@@ -107,11 +98,7 @@ pub async fn run(chat_name: &str, limit: usize) -> Result<()> {
         }
     }
 
-    writer.finish()?;
-
-    println!("Экспорт завершён: {}.md", chat_name);
-
-    Ok(())
+    writer.finish()
 }
 
 /// Resolve chat input into a ChatEntity.
@@ -138,6 +125,50 @@ fn resolve_chat_entity(chat_input: &str, config: &Config) -> Result<ChatEntity> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        dice_media, incoming_text, message_from_raw, offline_telegram_client, tl_message,
+    };
+    use grammers_tl_types as tl;
+
+    #[test]
+    fn test_write_export_writes_header_text_and_media_markers() {
+        let client = offline_telegram_client();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat_name = dir.path().join("chat").to_string_lossy().into_owned();
+        let messages = vec![
+            incoming_text(&client, 1, "hello", 0),
+            message_from_raw(
+                &client,
+                tl::types::Message {
+                    media: dice_media(),
+                    message: "dice".to_string(),
+                    ..tl_message(120)
+                },
+            ),
+        ];
+
+        write_export(&chat_name, &messages).expect("export");
+
+        let exported = std::fs::read_to_string(format!("{chat_name}.md")).expect("read export");
+        assert_eq!(
+            exported,
+            "Напиши сообщение которое соберёт максимум лайков (сердечек). Используй эмоджи:\n\
+             Неизвестный отправитель: hello\n\
+             01.01.1970 00:02:00 Неизвестный отправитель: dice  [Media]\n"
+        );
+    }
+
+    #[test]
+    fn test_write_export_fails_when_file_cannot_be_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat_name = dir
+            .path()
+            .join("missing/chat")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(write_export(&chat_name, &[]).is_err());
+    }
 
     #[test]
     fn resolve_chat_entity_prefers_config() {

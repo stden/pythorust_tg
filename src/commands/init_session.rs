@@ -2,13 +2,18 @@
 //!
 //! Equivalent to Python's init_session.py
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::session::get_client_for_init;
 
 pub async fn run() -> Result<()> {
+    run_with_input(&mut io::BufReader::new(io::stdin())).await
+}
+
+/// Init flow reading the confirmation and the login code from `input`.
+async fn run_with_input(input: &mut (impl BufRead + Send)) -> Result<()> {
     let config = Config::new();
 
     println!(
@@ -32,10 +37,10 @@ pub async fn run() -> Result<()> {
 
     io::stdout().flush()?;
 
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
 
-    if input.trim() != "YES" {
+    if answer.trim() != "YES" {
         println!("\n❌ Отменено. Session файл не создан.");
         return Ok(());
     }
@@ -56,7 +61,7 @@ pub async fn run() -> Result<()> {
     io::stdout().flush()?;
 
     let mut code = String::new();
-    io::stdin().read_line(&mut code)?;
+    input.read_line(&mut code)?;
     let code = code.trim();
 
     // Sign in
@@ -91,4 +96,35 @@ pub async fn run() -> Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[tokio::test]
+    async fn test_run_with_input_stops_unless_confirmed_with_uppercase_yes() {
+        for answer in ["yes\n", "NO\n", "\n"] {
+            let mut input = io::Cursor::new(format!("{answer}12345\n"));
+
+            run_with_input(&mut input)
+                .await
+                .expect("cancel is not an error");
+
+            let mut unread = String::new();
+            input.read_to_string(&mut unread).unwrap();
+            assert_eq!(
+                unread, "12345\n",
+                "answer {answer:?} must not ask for a code"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_with_input_cancels_on_end_of_input() {
+        let mut input = io::Cursor::new("");
+
+        assert!(run_with_input(&mut input).await.is_ok());
+    }
 }

@@ -15,7 +15,7 @@ use grammers_client::peer::Peer;
 use grammers_client::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -130,21 +130,27 @@ pub struct AnalyzerConfig {
 impl Default for AnalyzerConfig {
     fn default() -> Self {
         // Prefer environment overrides for compatibility with the Python tool.
-        let provider = std::env::var("CHAT_ANALYZER_LLM_PROVIDER")
-            .ok()
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+}
+
+impl AnalyzerConfig {
+    /// Defaults with overrides read through `lookup` (the environment in production).
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let provider = lookup("CHAT_ANALYZER_LLM_PROVIDER")
             .map(|p| LlmProvider::parse(&p))
             .unwrap_or(LlmProvider::OpenAI);
 
-        let output_dir = std::env::var("ANALYSIS_RESULTS_DIR")
-            .or_else(|_| std::env::var("CHAT_ANALYZER_OUTPUT_DIR"))
+        let output_dir = lookup("ANALYSIS_RESULTS_DIR")
+            .or_else(|| lookup("CHAT_ANALYZER_OUTPUT_DIR"))
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("analysis_results"));
+            .unwrap_or_else(|| PathBuf::from("analysis_results"));
 
         Self {
             message_limit: 1000,
             days_back: 30,
             llm_provider: provider,
-            model: std::env::var("CHAT_ANALYZER_MODEL").ok(),
+            model: lookup("CHAT_ANALYZER_MODEL"),
             temperature: 0.3,
             max_tokens: 2000,
             min_message_length: 10,
@@ -156,9 +162,7 @@ impl Default for AnalyzerConfig {
             verbose: true,
         }
     }
-}
 
-impl AnalyzerConfig {
     pub fn resolved_model(&self) -> String {
         self.model
             .clone()
@@ -417,6 +421,15 @@ async fn analyze_with_client(
     }
 
     let collected = collect_messages(client, chat, &config).await?;
+    analyze_collected(chat, collected, &config).await
+}
+
+/// Ask the LLM about already collected messages, then write the reports.
+async fn analyze_collected(
+    chat: &str,
+    collected: CollectedMessages,
+    config: &AnalyzerConfig,
+) -> Result<ChatAnalysisResult> {
     if collected.messages.is_empty() {
         return Err(Error::InvalidArgument(format!(
             "No messages found in chat '{}'",
@@ -426,7 +439,7 @@ async fn analyze_with_client(
 
     let messages_text = format_messages_for_llm(&collected.messages);
     let metadata = build_metadata(&collected.stats);
-    let prompt_template = load_prompt(config.prompt_path.as_deref());
+    let prompt_template = load_prompt(config.prompt_path.as_deref(), &prompt_dir());
     let prompt = build_prompt(&prompt_template, &messages_text, &metadata, chat);
 
     let llm_raw = call_llm(
@@ -440,7 +453,7 @@ async fn analyze_with_client(
 
     let result = build_result(chat, &llm_raw, &collected.stats, &collected.sender_counts);
 
-    write_outputs(&result, &config)?;
+    write_outputs(&result, config)?;
 
     if config.verbose {
         info!("Analysis complete");
@@ -479,21 +492,13 @@ async fn collect_messages(
         None
     };
 
-    let mut messages = Vec::new();
-    let mut sender_counts: HashMap<String, usize> = HashMap::new();
-    let mut unique_senders: HashSet<String> = HashSet::new();
-    let mut total_reactions = 0;
-    let mut total_length: usize = 0;
-    let mut media_count = 0;
-    let mut earliest: Option<DateTime<Utc>> = None;
-    let mut latest: Option<DateTime<Utc>> = None;
-
+    let mut collector = MessageCollector::default();
     let mut iter = client.iter_messages(crate::chat::peer_ref(&peer).await?);
     while let Some(msg) = iter.next().await.transpose() {
         let msg = msg.map_err(|e| Error::TelegramError(e.to_string()))?;
         let date = crate::chat::message_date(&msg);
 
-        if messages.len() >= config.message_limit {
+        if collector.messages.len() >= config.message_limit {
             break;
         }
 
@@ -503,85 +508,114 @@ async fn collect_messages(
             }
         }
 
-        let text = msg.text();
-        if text.is_empty() || text.chars().count() < config.min_message_length {
-            continue;
+        if let Some(formatted) = format_message(&msg, date, config) {
+            collector.add(formatted);
         }
-
-        if config.exclude_bots && is_bot(&msg) {
-            continue;
-        }
-
-        let has_media = msg.media().is_some();
-        if !config.include_media && has_media && text.chars().count() < config.min_message_length {
-            continue;
-        }
-
-        let sender_name = sender_name(&msg);
-        let reactions_count = count_reactions(&msg);
-
-        messages.push(FormattedMessage {
-            date,
-            sender_name: sender_name.clone(),
-            text: text.to_string(),
-            message_id: msg.id(),
-            reactions_count,
-            has_media,
-        });
-
-        *sender_counts.entry(sender_name.clone()).or_insert(0) += 1;
-        unique_senders.insert(sender_name);
-        total_reactions += reactions_count;
-        total_length += text.chars().count();
-        if has_media {
-            media_count += 1;
-        }
-
-        earliest = Some(earliest.map_or(date, |d| d.min(date)));
-        latest = Some(latest.map_or(date, |d| d.max(date)));
     }
 
-    // Reverse to chronological order for better LLM context.
-    messages.reverse();
+    Ok(collector.finish())
+}
 
-    let total_messages = messages.len();
-    let avg_length = if total_messages > 0 {
-        total_length as f32 / total_messages as f32
-    } else {
-        0.0
-    };
-    let media_percentage = if total_messages > 0 {
-        (media_count as f32 / total_messages as f32) * 100.0
-    } else {
-        0.0
-    };
-    let messages_per_day = if let Some((start, end)) = earliest.zip(latest) {
-        let days = (end - start).num_days().max(0) + 1;
-        if days > 0 {
-            total_messages as f32 / days as f32
-        } else {
-            total_messages as f32
-        }
-    } else {
-        0.0
-    };
+/// Message in analyzer form, or `None` when the config filters it out.
+fn format_message(
+    msg: &grammers_client::message::Message,
+    date: DateTime<Utc>,
+    config: &AnalyzerConfig,
+) -> Option<FormattedMessage> {
+    let text = msg.text();
+    if text.is_empty() || text.chars().count() < config.min_message_length {
+        return None;
+    }
 
-    let stats = MessageStats {
-        total_messages,
-        unique_senders: unique_senders.len(),
-        total_reactions,
-        has_media: media_count > 0,
-        avg_length,
-        media_percentage,
-        messages_per_day,
-        date_range: earliest.zip(latest),
-    };
+    if config.exclude_bots && is_bot(msg.sender()) {
+        return None;
+    }
 
-    Ok(CollectedMessages {
-        messages,
-        sender_counts,
-        stats,
+    let has_media = msg.media().is_some();
+    if !config.include_media && has_media && text.chars().count() < config.min_message_length {
+        return None;
+    }
+
+    Some(FormattedMessage {
+        date,
+        sender_name: crate::chat::sender_label(msg.sender()),
+        text: text.to_string(),
+        message_id: msg.id(),
+        reactions_count: count_reactions(msg),
+        has_media,
     })
+}
+
+/// Running totals over messages that arrive newest first.
+#[derive(Default)]
+struct MessageCollector {
+    messages: Vec<FormattedMessage>,
+    sender_counts: HashMap<String, usize>,
+    total_reactions: i32,
+    total_length: usize,
+    media_count: usize,
+    earliest: Option<DateTime<Utc>>,
+    latest: Option<DateTime<Utc>>,
+}
+
+impl MessageCollector {
+    fn add(&mut self, message: FormattedMessage) {
+        *self
+            .sender_counts
+            .entry(message.sender_name.clone())
+            .or_insert(0) += 1;
+        self.total_reactions += message.reactions_count;
+        self.total_length += message.text.chars().count();
+        if message.has_media {
+            self.media_count += 1;
+        }
+
+        let date = message.date;
+        self.earliest = Some(self.earliest.map_or(date, |d| d.min(date)));
+        self.latest = Some(self.latest.map_or(date, |d| d.max(date)));
+        self.messages.push(message);
+    }
+
+    fn finish(mut self) -> CollectedMessages {
+        // Reverse to chronological order for better LLM context.
+        self.messages.reverse();
+
+        let total_messages = self.messages.len();
+        let avg_length = if total_messages > 0 {
+            self.total_length as f32 / total_messages as f32
+        } else {
+            0.0
+        };
+        let media_percentage = if total_messages > 0 {
+            (self.media_count as f32 / total_messages as f32) * 100.0
+        } else {
+            0.0
+        };
+        let date_range = self.earliest.zip(self.latest);
+        let messages_per_day = date_range.map_or(0.0, |(start, end)| {
+            // At least one day, so the division is always defined.
+            let days = (end - start).num_days().max(0) + 1;
+            total_messages as f32 / days as f32
+        });
+
+        let stats = MessageStats {
+            total_messages,
+            // Every sender of a collected message is counted once in `sender_counts`.
+            unique_senders: self.sender_counts.len(),
+            total_reactions: self.total_reactions,
+            has_media: self.media_count > 0,
+            avg_length,
+            media_percentage,
+            messages_per_day,
+            date_range,
+        };
+
+        CollectedMessages {
+            messages: self.messages,
+            sender_counts: self.sender_counts,
+            stats,
+        }
+    }
 }
 
 fn format_messages_for_llm(messages: &[FormattedMessage]) -> String {
@@ -622,14 +656,14 @@ fn build_metadata(stats: &MessageStats) -> Value {
     })
 }
 
-fn load_prompt(prompt_path: Option<&Path>) -> String {
+fn load_prompt(prompt_path: Option<&Path>, prompt_dir: &Path) -> String {
     if let Some(path) = prompt_path {
         if let Ok(text) = std::fs::read_to_string(path) {
             return text;
         }
     }
 
-    let default_path = prompt_dir().join("chat_categorizer.md");
+    let default_path = prompt_dir.join("chat_categorizer.md");
     if let Ok(text) = std::fs::read_to_string(&default_path) {
         return text;
     }
@@ -638,19 +672,23 @@ fn load_prompt(prompt_path: Option<&Path>) -> String {
 }
 
 fn prompt_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("PROMPTS_DIR") {
+    // An empty base keeps the paths relative to the working directory.
+    prompt_dir_from(std::env::var("PROMPTS_DIR").ok(), Path::new(""))
+}
+
+/// `override_dir` when given, else the first existing `prompts` directory at or
+/// above `base` (up to two levels), else `base/prompts`.
+fn prompt_dir_from(override_dir: Option<String>, base: &Path) -> PathBuf {
+    if let Some(dir) = override_dir {
         return PathBuf::from(dir);
     }
-    for candidate in [
-        PathBuf::from("prompts"),
-        PathBuf::from("../prompts"),
-        PathBuf::from("../../prompts"),
-    ] {
+    for candidate in ["prompts", "../prompts", "../../prompts"] {
+        let candidate = base.join(candidate);
         if candidate.exists() {
             return candidate;
         }
     }
-    PathBuf::from("prompts")
+    base.join("prompts")
 }
 
 fn build_prompt(template: &str, messages: &str, metadata: &Value, chat: &str) -> String {
@@ -1003,31 +1041,11 @@ fn ensure_dir(path: &Path) -> Result<()> {
     })
 }
 
-fn sender_name(msg: &grammers_client::message::Message) -> String {
-    if let Some(sender) = msg.sender() {
-        match sender {
-            Peer::User(u) => u
-                .username()
-                .map(|u| format!("@{}", u))
-                .unwrap_or_else(|| u.full_name()),
-            Peer::Channel(c) => c.title().to_string(),
-            Peer::Community(c) => c.title().to_string(),
-            Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
-        }
-    } else {
-        "Unknown".to_string()
-    }
-}
-
-fn is_bot(msg: &grammers_client::message::Message) -> bool {
-    if let Some(Peer::User(u)) = msg.sender() {
-        match &u.raw {
-            grammers_tl_types::enums::User::User(user) => user.bot,
-            grammers_tl_types::enums::User::Empty(_) => false,
-        }
-    } else {
-        false
-    }
+fn is_bot(sender: Option<&Peer>) -> bool {
+    let Some(Peer::User(user)) = sender else {
+        return false;
+    };
+    matches!(&user.raw, grammers_tl_types::enums::User::User(raw) if raw.bot)
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -1052,7 +1070,144 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::WithoutOpenAiKey;
+    use crate::test_support::{
+        chat_peer, dice_media, incoming_text, message_from_raw, offline_telegram_client,
+        tl_channel, tl_message, tl_user, user_peer, EnvVarGuard, LogCapture,
+    };
     use chrono::TimeZone;
+    use grammers_tl_types as tl;
+    use httpmock::prelude::*;
+
+    fn at(day: u32, hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2024, 1, day, hour, 0, 0)
+            .single()
+            .expect("valid date")
+    }
+
+    fn formatted(
+        sender: &str,
+        text: &str,
+        date: DateTime<Utc>,
+        reactions: i32,
+    ) -> FormattedMessage {
+        FormattedMessage {
+            date,
+            sender_name: sender.to_string(),
+            text: text.to_string(),
+            message_id: 1,
+            reactions_count: reactions,
+            has_media: false,
+        }
+    }
+
+    /// Config with no environment overrides, writing quietly to `output_dir`.
+    fn test_config(output_dir: &Path, output_format: OutputFormat) -> AnalyzerConfig {
+        AnalyzerConfig {
+            output_dir: output_dir.to_path_buf(),
+            output_format,
+            verbose: false,
+            ..AnalyzerConfig::from_lookup(|_| None)
+        }
+    }
+
+    fn empty_stats() -> MessageStats {
+        MessageStats {
+            total_messages: 0,
+            unique_senders: 0,
+            total_reactions: 0,
+            has_media: false,
+            avg_length: 0.0,
+            media_percentage: 0.0,
+            messages_per_day: 0.0,
+            date_range: None,
+        }
+    }
+
+    fn minimal_result() -> ChatAnalysisResult {
+        build_result("Chat", "{}", &empty_stats(), &HashMap::new())
+    }
+
+    fn full_result() -> ChatAnalysisResult {
+        let participants: Vec<String> = (1..=12).map(|i| format!("P{i}")).collect();
+        ChatAnalysisResult {
+            chat_name: "Team Chat".to_string(),
+            analyzed_at: at(5, 9),
+            category: "IT".to_string(),
+            subcategories: vec!["Rust".to_string(), "DevOps".to_string()],
+            sentiment: "positive".to_string(),
+            activity_level: "high".to_string(),
+            professionalism: "professional".to_string(),
+            topics: vec![
+                Topic {
+                    name: "Async".to_string(),
+                    mentions: 4,
+                    sentiment: "neutral".to_string(),
+                    key_message_ids: vec![10, 11],
+                },
+                Topic {
+                    name: "Hiring".to_string(),
+                    mentions: 1,
+                    sentiment: "positive".to_string(),
+                    key_message_ids: Vec::new(),
+                },
+            ],
+            discussions: vec![
+                Discussion {
+                    title: "Release".to_string(),
+                    date: Some("2024-01-02".to_string()),
+                    participants,
+                    messages_count: 30,
+                    summary: "Shipped v2".to_string(),
+                },
+                Discussion {
+                    title: "Lunch".to_string(),
+                    date: None,
+                    participants: vec!["Ann".to_string(), "Bob".to_string()],
+                    messages_count: 3,
+                    summary: String::new(),
+                },
+                Discussion {
+                    title: "Standup".to_string(),
+                    messages_count: 2,
+                    ..Default::default()
+                },
+            ],
+            key_participants: vec![KeyParticipant {
+                name: "Ann".to_string(),
+                message_count: 12,
+                engagement_score: 8.5,
+            }],
+            activity_metrics: ActivityMetrics {
+                total_messages: 40,
+                active_users: 6,
+                messages_per_day: 13.333,
+                avg_message_length: 42.26,
+                media_percentage: 12.5,
+                reactions_count: 9,
+            },
+            date_range_start: Some("2024-01-01".to_string()),
+            date_range_end: Some("2024-01-03".to_string()),
+            summary: "Busy week".to_string(),
+            insights: vec!["Releases go smoothly".to_string()],
+            recommendations: vec!["Write more docs".to_string()],
+        }
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read output dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
 
     #[test]
     fn strips_code_fences() {
@@ -1150,5 +1305,658 @@ mod tests {
         // Ensure sorted descending
         let counts_sorted: Vec<i64> = participants.iter().map(|p| p.message_count).collect();
         assert!(counts_sorted.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn test_output_format_parse_accepts_aliases() {
+        assert_eq!(OutputFormat::parse("JSON"), OutputFormat::Json);
+        assert_eq!(OutputFormat::parse("markdown"), OutputFormat::Markdown);
+        assert_eq!(OutputFormat::parse("md"), OutputFormat::Markdown);
+        assert_eq!(OutputFormat::parse("both"), OutputFormat::Both);
+        assert_eq!(OutputFormat::parse("pdf"), OutputFormat::Both);
+    }
+
+    #[test]
+    fn test_llm_provider_parse_and_default_models() {
+        let cases = [
+            ("openai", LlmProvider::OpenAI, "gpt-4o-mini"),
+            ("Claude", LlmProvider::Claude, "claude-sonnet-4-5-20250929"),
+            ("gemini", LlmProvider::Gemini, "gemini-2.0-flash"),
+            ("OLLAMA", LlmProvider::Ollama, "qwen2.5:3b"),
+            ("unknown", LlmProvider::OpenAI, "gpt-4o-mini"),
+        ];
+
+        for (input, provider, model) in cases {
+            assert_eq!(LlmProvider::parse(input), provider, "{input}");
+            assert_eq!(provider.default_model(), model, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_analyzer_config_from_lookup_without_overrides_uses_defaults() {
+        let config = AnalyzerConfig::from_lookup(|_| None);
+
+        assert_eq!(config.llm_provider, LlmProvider::OpenAI);
+        assert_eq!(config.output_dir, PathBuf::from("analysis_results"));
+        assert_eq!(config.model, None);
+        assert_eq!(config.resolved_model(), "gpt-4o-mini");
+        assert_eq!(config.message_limit, 1000);
+        assert_eq!(config.days_back, 30);
+        assert_eq!(config.min_message_length, 10);
+        assert!(config.exclude_bots);
+        assert!(!config.include_media);
+        assert_eq!(config.output_format, OutputFormat::Both);
+    }
+
+    #[test]
+    fn test_analyzer_config_from_lookup_reads_overrides() {
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("CHAT_ANALYZER_LLM_PROVIDER", "ollama"),
+            ("ANALYSIS_RESULTS_DIR", "/data/reports"),
+            ("CHAT_ANALYZER_OUTPUT_DIR", "/ignored"),
+            ("CHAT_ANALYZER_MODEL", "llama3"),
+        ]);
+
+        let config = AnalyzerConfig::from_lookup(|key| env.get(key).map(|v| v.to_string()));
+
+        assert_eq!(config.llm_provider, LlmProvider::Ollama);
+        assert_eq!(config.output_dir, PathBuf::from("/data/reports"));
+        assert_eq!(config.resolved_model(), "llama3");
+    }
+
+    #[test]
+    fn test_analyzer_config_from_lookup_falls_back_to_output_dir_alias() {
+        let config = AnalyzerConfig::from_lookup(|key| {
+            (key == "CHAT_ANALYZER_OUTPUT_DIR").then(|| "/alias".to_string())
+        });
+
+        assert_eq!(config.output_dir, PathBuf::from("/alias"));
+    }
+
+    #[test]
+    fn test_analyzer_config_default_keeps_fixed_limits() {
+        let config = AnalyzerConfig::default();
+
+        assert_eq!(config.message_limit, 1000);
+        assert_eq!(config.max_tokens, 2000);
+        assert!(config.verbose);
+    }
+
+    #[test]
+    fn test_to_markdown_renders_every_section() {
+        let markdown = full_result().to_markdown();
+
+        for expected in [
+            "# Chat Analysis Report",
+            "**Chat:** Team Chat",
+            "**Analyzed:** 2024-01-05 09:00:00",
+            "- **Subcategories:** Rust, DevOps",
+            "## 📋 Summary\n\nBusy week",
+            "**Period:** 2024-01-01 → 2024-01-03",
+            "- **Messages/Day:** 13.3",
+            "- **Avg Message Length:** 42.3 characters",
+            "- **Media Percentage:** 12.5%",
+            "- **Total Reactions:** 9",
+            "### 1. Async",
+            "- **Key Messages:** 10, 11",
+            "### 2. Hiring",
+            "### 1. Release",
+            "- **Date:** 2024-01-02",
+            "- **Participants:** P1, P2, P3, P4, P5, P6, P7, P8, P9, P10 (+2 more)",
+            "- **Messages:** 30\n\nShipped v2",
+            "- **Participants:** Ann, Bob",
+            "- **Ann** — 12 messages (engagement: 8.5/10)",
+            "## 💡 Insights\n\n- Releases go smoothly",
+            "## 🎯 Recommendations\n\n- Write more docs",
+        ] {
+            assert!(markdown.contains(expected), "missing {expected:?}");
+        }
+        assert_eq!(markdown.matches("- **Key Messages:**").count(), 1);
+        assert_eq!(markdown.matches("- **Date:**").count(), 1);
+        assert_eq!(markdown.matches("- **Participants:**").count(), 2);
+        assert!(markdown.contains("### 3. Standup\n\n- **Messages:** 2\n"));
+    }
+
+    #[test]
+    fn test_to_markdown_skips_empty_sections() {
+        let markdown = minimal_result().to_markdown();
+
+        assert!(markdown.contains("- **Subcategories:** —"));
+        assert!(markdown.contains("- **Category:** Unknown"));
+        for absent in [
+            "Summary",
+            "**Period:**",
+            "Topics",
+            "Key Discussions",
+            "Key Participants",
+            "Insights",
+            "Recommendations",
+        ] {
+            assert!(!markdown.contains(absent), "unexpected {absent:?}");
+        }
+    }
+
+    #[test]
+    fn test_save_json_and_markdown_create_parent_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let json_path = dir.path().join("nested/report.json");
+        let md_path = dir.path().join("nested/deeper/report.md");
+        let result = full_result();
+
+        result.save_json(&json_path).expect("save json");
+        result.save_markdown(&md_path).expect("save markdown");
+
+        let json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read json"))
+                .expect("valid json");
+        assert_eq!(json["chat_name"], "Team Chat");
+        assert_eq!(json["analyzed_at"], "2024-01-05T09:00:00+00:00");
+        assert_eq!(json["topics"][1].get("key_message_ids"), None);
+        let markdown = std::fs::read_to_string(&md_path).expect("read markdown");
+        assert_eq!(markdown, result.to_markdown());
+    }
+
+    #[test]
+    fn test_save_reports_fail_when_target_is_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let result = minimal_result();
+
+        let json_err = result.save_json(dir.path()).expect_err("directory");
+        let md_err = result.save_markdown(dir.path()).expect_err("directory");
+        // The root has no parent, so no directories are created before writing.
+        let root_err = result.save_json(Path::new("/")).expect_err("root");
+
+        assert!(json_err.to_string().contains("Failed to write JSON"));
+        assert!(md_err.to_string().contains("Failed to write Markdown"));
+        assert!(root_err.to_string().contains("Failed to write JSON"));
+    }
+
+    #[test]
+    fn test_save_json_fails_when_parent_is_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").expect("write blocker");
+
+        let err = minimal_result()
+            .save_json(&blocker.join("sub/report.json"))
+            .expect_err("parent is a file");
+
+        assert!(err.to_string().contains("Failed to create directories"));
+    }
+
+    #[test]
+    fn test_write_outputs_writes_requested_formats() {
+        let cases = [
+            (OutputFormat::Json, vec!["json"]),
+            (OutputFormat::Markdown, vec!["md"]),
+            (OutputFormat::Both, vec!["json", "md"]),
+        ];
+        for (format, extensions) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = test_config(&dir.path().join("out"), format);
+            let logs = LogCapture::start();
+
+            write_outputs(&full_result(), &config).expect("write outputs");
+
+            let expected: Vec<String> = extensions
+                .iter()
+                .map(|ext| format!("Team_Chat_20240105_090000.{ext}"))
+                .collect();
+            assert_eq!(file_names(&config.output_dir), expected, "{format:?}");
+            assert!(!logs.text().contains("Saved"), "{format:?} is quiet");
+        }
+    }
+
+    #[test]
+    fn test_write_outputs_verbose_logs_saved_paths() {
+        for (format, expected) in [
+            (OutputFormat::Json, vec!["Saved JSON:"]),
+            (OutputFormat::Markdown, vec!["Saved Markdown:"]),
+            (OutputFormat::Both, vec!["Saved JSON:", "Saved Markdown:"]),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = AnalyzerConfig {
+                verbose: true,
+                ..test_config(&dir.path().join("out"), format)
+            };
+            let logs = LogCapture::start();
+
+            write_outputs(&full_result(), &config).expect("write outputs");
+
+            let text = logs.text();
+            for message in expected {
+                assert!(text.contains(message), "{format:?}: {text}");
+            }
+            assert!(
+                text.contains("Team_Chat_20240105_090000"),
+                "{format:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_write_outputs_fails_when_output_dir_is_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").expect("write blocker");
+
+        let err = write_outputs(&full_result(), &test_config(&blocker, OutputFormat::Json))
+            .expect_err("output dir is a file");
+
+        assert!(err.to_string().contains("Failed to create dir"));
+    }
+
+    #[test]
+    fn test_build_result_reads_full_llm_json() {
+        let raw = r#"```json
+        {
+          "category": "IT",
+          "subcategories": ["Rust", 5],
+          "sentiment": "positive",
+          "activity_level": "high",
+          "professionalism": "casual",
+          "topics": [{"name": "Async"}],
+          "discussions": [{"title": "Release"}],
+          "key_participants": [{"name": "Ann", "message_count": 7, "engagement_score": 9.5}],
+          "summary": "Good chat",
+          "insights": ["one", 2],
+          "recommendations": ["two"]
+        }
+        ```"#;
+        let stats = MessageStats {
+            total_messages: 8,
+            unique_senders: 3,
+            total_reactions: 4,
+            has_media: true,
+            avg_length: 20.0,
+            media_percentage: 25.0,
+            messages_per_day: 4.0,
+            date_range: Some((at(1, 0), at(2, 0))),
+        };
+
+        let result = build_result(
+            "Team",
+            raw,
+            &stats,
+            &HashMap::from([("Bob".to_string(), 9)]),
+        );
+
+        assert_eq!(result.chat_name, "Team");
+        assert_eq!(result.category, "IT");
+        assert_eq!(result.subcategories, vec!["Rust"]);
+        assert_eq!(result.sentiment, "positive");
+        assert_eq!(result.activity_level, "high");
+        assert_eq!(result.professionalism, "casual");
+        assert_eq!(result.topics[0].name, "Async");
+        assert_eq!(result.discussions[0].title, "Release");
+        assert_eq!(result.key_participants.len(), 1);
+        assert_eq!(result.key_participants[0].name, "Ann");
+        assert_eq!(result.summary, "Good chat");
+        assert_eq!(result.insights, vec!["one"]);
+        assert_eq!(result.recommendations, vec!["two"]);
+        assert_eq!(
+            result.date_range_start.as_deref(),
+            Some("2024-01-01T00:00:00+00:00")
+        );
+        assert_eq!(
+            result.date_range_end.as_deref(),
+            Some("2024-01-02T00:00:00+00:00")
+        );
+        assert_eq!(result.activity_metrics.total_messages, 8);
+        assert_eq!(result.activity_metrics.active_users, 3);
+        assert_eq!(result.activity_metrics.reactions_count, 4);
+        assert_eq!(result.activity_metrics.media_percentage, 25.0);
+    }
+
+    #[test]
+    fn test_build_result_defaults_and_falls_back_to_sender_counts() {
+        let counts = HashMap::from([("Ann".to_string(), 3), ("Bob".to_string(), 5)]);
+
+        let result = build_result("Team", "not json", &empty_stats(), &counts);
+
+        assert_eq!(result.category, "Unknown");
+        assert!(result.subcategories.is_empty());
+        assert_eq!(result.sentiment, "neutral");
+        assert_eq!(result.activity_level, "unknown");
+        assert_eq!(result.professionalism, "unknown");
+        assert!(result.summary.is_empty());
+        assert!(result.date_range_start.is_none());
+        let names: Vec<&str> = result
+            .key_participants
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Bob", "Ann"]);
+        assert_eq!(result.key_participants[0].engagement_score, 5.0);
+    }
+
+    #[test]
+    fn test_parse_topics_fills_missing_fields() {
+        let topics = parse_topics(&json!({"topics": [{"key_message_ids": [3, "x"]}]}));
+
+        assert_eq!(topics[0].name, "Unknown");
+        assert_eq!(topics[0].mentions, 0);
+        assert_eq!(topics[0].sentiment, "neutral");
+        assert_eq!(topics[0].key_message_ids, vec![3]);
+        assert!(parse_topics(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn test_parse_discussions_reads_fields_and_defaults() {
+        let data = json!({"discussions": [
+            {"title": "Release", "date": "2024-01-02", "participants": ["Ann", 1],
+             "messages_count": 4, "summary": "Done"},
+            {}
+        ]});
+
+        let discussions = parse_discussions(&data);
+
+        assert_eq!(discussions[0].title, "Release");
+        assert_eq!(discussions[0].date.as_deref(), Some("2024-01-02"));
+        assert_eq!(discussions[0].participants, vec!["Ann"]);
+        assert_eq!(discussions[0].messages_count, 4);
+        assert_eq!(discussions[0].summary, "Done");
+        assert_eq!(discussions[1].title, "Unknown Discussion");
+        assert_eq!(discussions[1].date, None);
+        assert!(discussions[1].participants.is_empty());
+        assert_eq!(discussions[1].messages_count, 0);
+        assert!(discussions[1].summary.is_empty());
+    }
+
+    #[test]
+    fn test_parse_participants_reads_fields_and_defaults() {
+        let data = json!({"key_participants": [
+            {"name": "Ann", "message_count": 7, "engagement_score": 9.5},
+            {}
+        ]});
+
+        let participants = parse_participants(&data);
+
+        assert_eq!(participants[0].name, "Ann");
+        assert_eq!(participants[0].message_count, 7);
+        assert_eq!(participants[0].engagement_score, 9.5);
+        assert_eq!(participants[1].name, "Unknown");
+        assert_eq!(participants[1].message_count, 0);
+        assert_eq!(participants[1].engagement_score, 0.0);
+    }
+
+    #[test]
+    fn test_strip_code_fences_handles_plain_and_missing_fences() {
+        assert_eq!(strip_code_fences("```\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(strip_code_fences("  {\"a\":1}  "), "{\"a\":1}");
+    }
+
+    #[test]
+    fn test_load_prompt_prefers_explicit_file_then_dir_then_builtin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let explicit = dir.path().join("custom.md");
+        std::fs::write(&explicit, "EXPLICIT").expect("write explicit");
+        let prompts = dir.path().join("prompts");
+        std::fs::create_dir(&prompts).expect("create prompts");
+        std::fs::write(prompts.join("chat_categorizer.md"), "FROM DIR").expect("write prompt");
+        let missing = dir.path().join("missing.md");
+
+        assert_eq!(load_prompt(Some(&explicit), &prompts), "EXPLICIT");
+        assert_eq!(load_prompt(Some(&missing), &prompts), "FROM DIR");
+        assert_eq!(load_prompt(None, dir.path()), FALLBACK_PROMPT);
+    }
+
+    #[test]
+    fn test_prompt_dir_from_prefers_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        assert_eq!(
+            prompt_dir_from(Some("/opt/prompts".to_string()), dir.path()),
+            PathBuf::from("/opt/prompts")
+        );
+    }
+
+    #[test]
+    fn test_prompt_dir_from_searches_up_two_levels_then_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("a/b");
+        std::fs::create_dir_all(&nested).expect("create nested");
+
+        assert_eq!(prompt_dir_from(None, &nested), nested.join("prompts"));
+
+        std::fs::create_dir(dir.path().join("prompts")).expect("create prompts");
+        assert_eq!(prompt_dir_from(None, &nested), nested.join("../../prompts"));
+
+        std::fs::create_dir(nested.join("prompts")).expect("create local prompts");
+        assert_eq!(prompt_dir_from(None, &nested), nested.join("prompts"));
+    }
+
+    #[test]
+    fn test_prompt_dir_from_empty_base_stays_relative() {
+        let found = prompt_dir_from(None, Path::new(""));
+
+        assert!(found.is_relative());
+        assert!(found.ends_with("prompts"));
+    }
+
+    #[test]
+    fn test_format_messages_for_llm_plain_message_has_no_markers() {
+        let formatted = format_messages_for_llm(&[formatted("Ann", "hi", at(2, 8), 0)]);
+
+        assert_eq!(formatted, "[02.01.2024 08:00] Ann: hi");
+    }
+
+    #[test]
+    fn test_build_prompt_appends_metadata_chat_and_messages() {
+        let prompt = build_prompt("TEMPLATE", "[01.01] Ann: hi", &json!({"total": 1}), "Team");
+
+        assert!(prompt.starts_with("TEMPLATE\n\n## Chat Metadata\n"));
+        assert!(prompt.contains("\"total\": 1"));
+        assert!(prompt.contains("## Chat Name\nTeam"));
+        assert!(prompt.contains("## Messages\n[01.01] Ann: hi"));
+        assert!(prompt.ends_with("Provide your analysis in JSON format as specified above."));
+    }
+
+    #[test]
+    fn test_is_bot_only_for_bot_users() {
+        let client = offline_telegram_client();
+        let bot = user_peer(
+            &client,
+            tl::types::User {
+                bot: true,
+                ..tl_user(1)
+            },
+        );
+        let human = user_peer(&client, tl_user(2));
+        let deleted = user_peer(&client, tl::types::UserEmpty { id: 3 });
+        let channel = chat_peer(&client, tl_channel(4, "News"));
+
+        assert!(is_bot(Some(&bot)));
+        assert!(!is_bot(Some(&human)));
+        assert!(!is_bot(Some(&deleted)));
+        assert!(!is_bot(Some(&channel)));
+        assert!(!is_bot(None));
+    }
+
+    #[test]
+    fn test_format_message_filters_short_and_empty_text() {
+        let client = offline_telegram_client();
+        let config = test_config(Path::new("unused"), OutputFormat::Json);
+        let date = at(1, 12);
+
+        assert!(format_message(&incoming_text(&client, 1, "", 0), date, &config).is_none());
+        assert!(
+            format_message(&incoming_text(&client, 2, "too short", 0), date, &config).is_none()
+        );
+
+        let kept = format_message(
+            &incoming_text(&client, 3, "long enough text", 0),
+            date,
+            &config,
+        )
+        .expect("message kept");
+        assert_eq!(kept.message_id, 3);
+        assert_eq!(kept.text, "long enough text");
+        assert_eq!(kept.sender_name, "Unknown");
+        assert_eq!(kept.date, date);
+        assert_eq!(kept.reactions_count, 0);
+        assert!(!kept.has_media);
+    }
+
+    #[test]
+    fn test_format_message_marks_media() {
+        let client = offline_telegram_client();
+        let config = test_config(Path::new("unused"), OutputFormat::Json);
+        let raw = tl::types::Message {
+            message: "photo with a caption".to_string(),
+            media: dice_media(),
+            ..tl_message(0)
+        };
+
+        let kept = format_message(&message_from_raw(&client, raw), at(1, 0), &config)
+            .expect("message kept");
+
+        assert!(kept.has_media);
+    }
+
+    #[test]
+    fn test_message_collector_computes_stats_in_chronological_order() {
+        let mut collector = MessageCollector::default();
+        // Telegram yields newest first.
+        collector.add(FormattedMessage {
+            has_media: true,
+            ..formatted("Ann", "abcdef", at(3, 10), 2)
+        });
+        collector.add(formatted("Bob", "abcd", at(2, 10), 1));
+        collector.add(formatted("Ann", "ab", at(1, 10), 0));
+
+        let collected = collector.finish();
+
+        let texts: Vec<&str> = collected.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["ab", "abcd", "abcdef"]);
+        assert_eq!(collected.sender_counts["Ann"], 2);
+        assert_eq!(collected.sender_counts["Bob"], 1);
+        let stats = &collected.stats;
+        assert_eq!(stats.total_messages, 3);
+        assert_eq!(stats.unique_senders, 2);
+        assert_eq!(stats.total_reactions, 3);
+        assert!(stats.has_media);
+        assert_eq!(stats.avg_length, 4.0);
+        assert!((stats.media_percentage - 100.0 / 3.0).abs() < 1e-4);
+        assert_eq!(stats.messages_per_day, 1.0);
+        assert_eq!(stats.date_range, Some((at(1, 10), at(3, 10))));
+    }
+
+    #[test]
+    fn test_message_collector_same_day_counts_as_one_day() {
+        let mut collector = MessageCollector::default();
+        collector.add(formatted("Ann", "x", at(1, 18), 0));
+        collector.add(formatted("Ann", "y", at(1, 9), 0));
+
+        assert_eq!(collector.finish().stats.messages_per_day, 2.0);
+    }
+
+    #[test]
+    fn test_message_collector_empty_has_zero_stats() {
+        let stats = MessageCollector::default().finish().stats;
+
+        assert_eq!(stats.total_messages, 0);
+        assert_eq!(stats.avg_length, 0.0);
+        assert_eq!(stats.media_percentage, 0.0);
+        assert_eq!(stats.messages_per_day, 0.0);
+        assert!(!stats.has_media);
+        assert!(stats.date_range.is_none());
+    }
+
+    fn one_message_collection() -> CollectedMessages {
+        let mut collector = MessageCollector::default();
+        collector.add(formatted("@ann", "Release went fine today", at(2, 10), 1));
+        collector.finish()
+    }
+
+    #[tokio::test]
+    async fn test_analyze_collected_rejects_empty_collection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(dir.path(), OutputFormat::Json);
+
+        let err = analyze_collected("Team", MessageCollector::default().finish(), &config)
+            .await
+            .expect_err("no messages");
+
+        assert!(err.to_string().contains("No messages found in chat 'Team'"));
+    }
+
+    #[tokio::test]
+    async fn test_analyze_collected_without_openai_key_writes_nothing() {
+        let _no_key = WithoutOpenAiKey::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(&dir.path().join("out"), OutputFormat::Both);
+
+        let err = analyze_collected("Team", one_message_collection(), &config)
+            .await
+            .expect_err("missing key");
+
+        assert!(err.to_string().contains("OPENAI_API_KEY"));
+        assert!(!config.output_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn test_analyze_collected_with_ollama_writes_reports() {
+        let server = MockServer::start_async().await;
+        let generate = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/generate")
+                .body_includes("\"model\":\"qwen2.5:3b\"")
+                .body_includes("CUSTOM PROMPT")
+                .body_includes("Release went fine today");
+            then.status(200).json_body(json!({
+                "response": "```json\n{\"category\": \"IT\", \"summary\": \"Calm\"}\n```"
+            }));
+        });
+        let _url = EnvVarGuard::set("OLLAMA_BASE_URL", Some(server.base_url().as_str()));
+
+        for verbose in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let prompt_path = dir.path().join("prompt.md");
+            std::fs::write(&prompt_path, "CUSTOM PROMPT").expect("write prompt");
+            let config = AnalyzerConfig {
+                llm_provider: LlmProvider::Ollama,
+                prompt_path: Some(prompt_path),
+                verbose,
+                ..test_config(&dir.path().join("out"), OutputFormat::Both)
+            };
+            let logs = LogCapture::start();
+
+            let result = analyze_collected("Team", one_message_collection(), &config)
+                .await
+                .expect("analysis");
+
+            assert_eq!(logs.text().contains("Analysis complete"), verbose);
+            assert_eq!(result.category, "IT");
+            assert_eq!(result.summary, "Calm");
+            assert_eq!(result.key_participants[0].name, "@ann");
+            let files = file_names(&config.output_dir);
+            assert_eq!(files.len(), 2);
+            assert!(files[0].starts_with("Team_") && files[0].ends_with(".json"));
+            assert!(files[1].ends_with(".md"));
+        }
+        generate.assert_calls(2);
+    }
+
+    #[tokio::test]
+    async fn test_analyze_with_client_offline_reports_telegram_error() {
+        let client = offline_telegram_client();
+
+        for verbose in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = AnalyzerConfig {
+                verbose,
+                ..test_config(dir.path(), OutputFormat::Json)
+            };
+            let logs = LogCapture::start();
+
+            let result = analyze_with_client(&client, "c1_chat_absent_from_config", config).await;
+
+            assert!(matches!(result, Err(Error::TelegramError(_))));
+            let announced = logs
+                .text()
+                .contains("Analyzing chat 'c1_chat_absent_from_config' (provider: OpenAI");
+            assert_eq!(announced, verbose);
+        }
     }
 }

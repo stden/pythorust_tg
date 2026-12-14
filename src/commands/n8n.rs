@@ -703,7 +703,7 @@ async fn run_backup_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::embeddings::test_env::unreachable_url;
+    use crate::test_support::unreachable_url;
     use httpmock::prelude::*;
     use serde_json::json;
     use std::time::SystemTime;

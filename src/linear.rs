@@ -841,10 +841,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_team_id_unreachable_api_returns_error() {
-        let url = format!(
-            "{}/graphql",
-            crate::analysis::embeddings::test_env::unreachable_url()
-        );
+        let url = format!("{}/graphql", crate::test_support::unreachable_url());
         let client = LinearClient::with_base_url("test-key", url).expect("client");
 
         let err = client.get_team_id("APP").await.unwrap_err();
