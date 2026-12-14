@@ -166,8 +166,30 @@ lto = false               # Faster compilation for benchmarks
 incremental = true
 
 # =============================================================================
-# Benchmarks (criterion; benches/*.rs are auto-discovered, harness=false here)
+# Benchmarks (criterion). Auto-discovered benches get the default libtest
+# harness and silently run 0 criterion benchmarks, so every benches/*.rs file
+# needs its own entry with `harness = false`.
 # =============================================================================
+[[bench]]
+name = "config"
+harness = false
+
+[[bench]]
+name = "export"
+harness = false
+
+[[bench]]
+name = "lightrag"
+harness = false
+
+[[bench]]
+name = "moderation"
+harness = false
+
+[[bench]]
+name = "serialization"
+harness = false
+
 [[bench]]
 name = "text_processing"
 harness = false

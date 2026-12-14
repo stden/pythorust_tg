@@ -43,7 +43,7 @@ Meta
 ├── codev/                SPIDER-SOLO protocol, specs, plans, reviews
 ├── features/             behave BDD suites
 ├── tests/                Rust integration + Python pytest + Playwright (mixed)
-├── benches/              Rust criterion (serialization, text_processing) + a stray .py
+├── benches/              Rust criterion (config, export, lightrag, moderation, serialization, text_processing) + a stray .py
 ├── migrations/           SQL migrations: viral questions + bot tables
 └── .github/, .githooks/, scripts/
 ```
@@ -68,9 +68,9 @@ sound DRY layout — no change planned.
 | F7 | Data | `bot_users` is INSERT-ed by `sales_bot`/`community_game_bot`/`credit_expert_bot` but **never created** (no `CREATE TABLE bot_users` anywhere); other bot DDL lives only inside `ensure_tables()` in Rust + duplicated in `ab_testing.py` | high (latent bug) |
 | F8 | Tests | `tests/` mixes Rust, Python, and Playwright artifacts flatly; behave suites live in top-level `features/` | low-med |
 | F9 | Build | ✅ **RESOLVED** — was: no committed `Cargo.lock` + a fully-yanked `core2` (via `grammers-crypto`→`glass_pumpkin`) made clean builds non-reproducible and failing. Fixed by vendoring `core2 0.4.0` + `[patch.crates-io]` + committing `Cargo.lock`; current verification and remaining full-gate follow-up are in §6. | resolved |
+| F10 | Cargo | ✅ **RESOLVED** — was: `benches/serialization.rs` had no `[[bench]]` entry. Auto-discovered benches get the libtest harness, so `criterion_main!` never ran and `cargo bench` measured 0 serialization benchmarks. Every `benches/*.rs` now has a `[[bench]]` entry with `harness = false`; `cargo test --benches` runs each benchmark once. | resolved |
 
 ### False positives caught during verification (no action)
-- "serialization bench not registered" — it **is** auto-discovered (`autobins=false` doesn't disable bench discovery). Adding `[[bench]]` would duplicate it.
 - "Rust imports `ab_testing.py`" — impossible; Rust cannot import Python. `ab_testing.py` only *consumes* the PyO3 binding.
 
 ---
