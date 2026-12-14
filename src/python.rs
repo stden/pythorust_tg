@@ -350,11 +350,7 @@ pub struct Message {
 #[pymethods]
 impl Message {
     fn __repr__(&self) -> String {
-        let text_preview = if self.text.len() > 50 {
-            format!("{}...", &self.text[..50])
-        } else {
-            self.text.clone()
-        };
+        let text_preview = crate::text_limits::ellipsize(&self.text, 50);
         format!(
             "Message(id={}, sender='{}', text='{}')",
             self.id, self.sender, text_preview

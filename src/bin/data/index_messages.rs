@@ -9,6 +9,7 @@ use telegram_reader::commands::{
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+use telegram_reader::text_limits::ellipsize;
 #[derive(Parser)]
 #[command(name = "index_messages")]
 #[command(about = "Index Telegram messages to vector and graph databases")]
@@ -163,7 +164,7 @@ async fn main() -> Result<()> {
                     result.message.chat_name
                 );
                 println!("   {}", result.message.timestamp.format("%Y-%m-%d %H:%M"));
-                println!("   {}", truncate(&result.message.text, 100));
+                println!("   {}", ellipsize(&result.message.text, 100));
                 println!();
             }
         }
@@ -209,12 +210,4 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len])
-    }
 }

@@ -122,12 +122,9 @@ impl AIProjectConsultant {
                         .to_string_lossy()
                         .to_string();
 
-                    // Take first 2000 chars
-                    let truncated = if content.len() > 2000 {
-                        content[..2000].to_string()
-                    } else {
-                        content
-                    };
+                    // LLM context budget: at most 2000 bytes, cut on a character boundary.
+                    let truncated =
+                        telegram_reader::text_limits::truncate_bytes(&content, 2000).to_string();
 
                     documents.push(KnowledgeDoc {
                         file: relative,

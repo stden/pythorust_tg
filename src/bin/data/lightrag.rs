@@ -12,6 +12,7 @@ use telegram_reader::commands::lightrag::{
 };
 use telegram_reader::lightrag::RetrievalResult;
 
+use telegram_reader::text_limits::ellipsize;
 #[derive(Parser)]
 #[command(name = "lightrag")]
 #[command(about = "Graph RAG over Telegram messages stored in MySQL")]
@@ -111,7 +112,7 @@ fn print_results(query: &str, results: &[RetrievalResult]) {
             res.chunk.source
         );
 
-        println!("   {}", truncate(&res.chunk.text.replace('\n', " "), 240));
+        println!("   {}", ellipsize(&res.chunk.text.replace('\n', " "), 240));
 
         if !res.matched_entities.is_empty() {
             println!("   matched entities: {}", res.matched_entities.join(", "));
@@ -122,13 +123,5 @@ fn print_results(query: &str, results: &[RetrievalResult]) {
         }
 
         println!();
-    }
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len])
     }
 }

@@ -15,6 +15,7 @@ use kube::{
     Client, Config,
 };
 
+use telegram_reader::text_limits::ellipsize;
 #[derive(Parser)]
 #[command(name = "k8s-dash")]
 #[command(about = "Простой K8s Dashboard на Rust")]
@@ -149,8 +150,8 @@ async fn list_pods(client: &Client, namespace: Option<&str>) -> anyhow::Result<(
 
         println!(
             "{:<40} {:<15} {:<10} {:<10} {:<20}",
-            truncate(&name, 40),
-            truncate(&ns, 15),
+            ellipsize(&name, 40),
+            ellipsize(&ns, 15),
             status,
             restarts,
             age
@@ -317,13 +318,5 @@ fn format_age(time: k8s_openapi::jiff::Timestamp) -> String {
         format!("{}m", minutes)
     } else {
         format!("{}s", secs)
-    }
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() > max {
-        format!("{}...", &s[..max - 3])
-    } else {
-        s.to_string()
     }
 }
