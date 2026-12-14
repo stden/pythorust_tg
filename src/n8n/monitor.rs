@@ -76,7 +76,7 @@ impl N8NMonitor {
         let http = Client::builder()
             .user_agent("n8n_monitor/0.1.0")
             .timeout(Duration::from_secs(config.timeout_secs))
-            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_certs(super::accept_invalid_certs())
             .build()
             .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
 
@@ -115,7 +115,15 @@ impl N8NMonitor {
 
         let params = [("chat_id", chat_id.to_string()), ("text", text)];
 
-        match self.http.post(&url).form(&params).send().await {
+        // The URL carries the bot token, so it is dropped from any error before it is logged.
+        let sent = self
+            .http
+            .post(&url)
+            .form(&params)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url);
+        match sent {
             Ok(resp) if resp.status().is_success() => {
                 info!(message = message, "Telegram alert sent");
             }

@@ -137,7 +137,7 @@ pub struct BackupInfo {
 pub async fn check_health(config: &N8nMonitorConfig) -> HealthCheckResult {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(config.timeout_secs))
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(crate::n8n::accept_invalid_certs())
         .build()
         .unwrap_or_default();
 
@@ -197,7 +197,10 @@ async fn send_telegram_alert_via(
     chat_id: &str,
     message: &str,
 ) -> Result<()> {
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("Failed to build the Telegram client")?;
     let url = format!("{}/bot{}/sendMessage", api_base, bot_token);
 
     let timestamp = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -210,6 +213,7 @@ async fn send_telegram_alert_via(
         .form(&params)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("Failed to send Telegram alert")?;
 
     info!("Telegram alert sent: {}", message);
@@ -355,7 +359,7 @@ pub async fn run_monitor(config: N8nMonitorConfig) -> Result<()> {
 /// Get all workflows from N8N API
 pub async fn get_workflows(config: &N8nBackupConfig) -> Result<Vec<Workflow>> {
     let client = Client::builder()
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(crate::n8n::accept_invalid_certs())
         .build()?;
 
     let url = format!("{}/api/v1/workflows", config.n8n_url);
@@ -383,7 +387,7 @@ pub async fn get_workflows(config: &N8nBackupConfig) -> Result<Vec<Workflow>> {
 /// Get credentials metadata from N8N API
 pub async fn get_credentials(config: &N8nBackupConfig) -> Result<Vec<serde_json::Value>> {
     let client = Client::builder()
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(crate::n8n::accept_invalid_certs())
         .build()?;
 
     let url = format!("{}/api/v1/credentials", config.n8n_url);

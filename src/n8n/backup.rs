@@ -96,7 +96,7 @@ impl N8NBackup {
     pub fn new(config: BackupConfig) -> Result<Self> {
         let http = Client::builder()
             .user_agent("n8n_backup/0.1.0")
-            .danger_accept_invalid_certs(true) // For self-signed certs
+            .danger_accept_invalid_certs(super::accept_invalid_certs())
             .build()
             .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
 
