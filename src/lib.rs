@@ -22,10 +22,14 @@ pub mod lightrag;
 pub mod linear;
 pub mod metrics;
 pub mod n8n;
+pub mod operator_access;
 pub mod prompts;
 pub mod python;
 pub mod reactions;
+pub mod restart_registry;
 pub mod session;
+pub mod subprocess;
+pub mod text_limits;
 
 // Re-export common types
 pub use config::{ChatEntity, Config, KNOWN_SENDERS};

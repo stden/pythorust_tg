@@ -23,6 +23,9 @@ grammers-mtsender = "0.12.0"
 # Async runtime
 tokio = { version = "1.54.2", features = ["full", "signal"] }
 
+# Process-group signalling for bounded subprocesses (unix)
+libc = "0.2.191"
+
 # CLI argument parsing
 clap = { version = "4.6.10", features = ["derive", "env"] }
 
