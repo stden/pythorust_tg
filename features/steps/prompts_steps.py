@@ -31,7 +31,7 @@ def step_load_prompt(context, prompt_name):
         else:
             context.prompt_content = load_prompt(prompt_name)
         context.load_error = None
-    except Exception as e:
+    except FileNotFoundError as e:
         context.prompt_content = None
         context.load_error = e
 

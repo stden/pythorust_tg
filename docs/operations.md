@@ -41,9 +41,8 @@ cargo run --bin task_assistant_bot
 ```
 
 Env:
-- `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`
 - `TASK_ASSISTANT_BOT_TOKEN`
-- Optional allowlist: `ALLOWED_USERS` (comma-separated user ids)
+- Required `ALLOWED_USERS` with comma-separated positive Telegram user IDs
 - AI answers: `OPENAI_API_KEY`, `OPENAI_MODEL`
 
 ## DevOps AI bot (Rust)
@@ -56,6 +55,8 @@ Config:
 - `DEVOPS_BOT_CONFIG` to override config path
 
 Env:
-- `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`
 - `DEVOPS_BOT_TOKEN` (or `TASK_ASSISTANT_BOT_TOKEN` / `TELEGRAM_BOT_TOKEN` fallback)
-- Optional allowlist: `DEVOPS_ALLOWED_USERS`
+- Require at least one authorized user in `bot.allowed_users` or `DEVOPS_ALLOWED_USERS`.
+
+See [privileged bot configuration and session ownership](ownership.md) for
+command templates, timeouts, shutdown and the coordinated session migration.

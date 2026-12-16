@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::{stream::FuturesUnordered, StreamExt};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -24,7 +25,8 @@ use prometheus::{
     default_registry, register_histogram_vec, register_int_counter_vec, register_int_gauge_vec,
     Encoder, HistogramVec, IntCounterVec, IntGaugeVec, TextEncoder,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 #[cfg(target_os = "linux")]
@@ -126,37 +128,42 @@ async fn handle_request(req: Request<Incoming>) -> Result<Response<Full<Bytes>>,
     }
 }
 
-async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
+/// Run the optional metrics endpoint until its owner finishes. Binding or
+/// accepting a connection can fail, and the owner decides how to respond.
+pub async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
+    init_collectors();
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, "Prometheus metrics endpoint started");
+    info!(addr = %listener.local_addr()?, "Prometheus metrics endpoint started");
     serve_listener(listener).await
 }
 
-/// Accept connections and answer each with `handle_request`.
-///
-/// Returns the error of the first failed `accept`.
-async fn serve_listener(listener: TcpListener) -> anyhow::Result<()> {
-    loop {
-        let (stream, peer) = listener.accept().await?;
-        let service = service_fn(handle_request);
-        let io = TokioIo::new(stream);
+const MAX_CONNECTIONS: usize = 32;
+const SCRAPE_TIMEOUT: Duration = Duration::from_secs(10);
 
-        tokio::spawn(async move {
-            if let Err(err) = http1::Builder::new().serve_connection(io, service).await {
-                warn!(?peer, "Metrics connection error: {}", err);
+/// Keep all read-only HTTP requests inside this future. At capacity, leave
+/// clients in the OS accept queue until a slot opens. A slow or idle peer
+/// cannot keep a slot indefinitely.
+async fn serve_listener(listener: TcpListener) -> anyhow::Result<()> {
+    let mut connections = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            _ = connections.next(), if !connections.is_empty() => {}
+            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let (stream, peer) = accepted?;
+                connections.push(serve_connection(stream, peer));
             }
-        });
+        }
     }
 }
 
-/// Spawn the metrics HTTP endpoint on the given address.
-pub fn spawn_metrics_server(addr: SocketAddr) {
-    init_collectors();
-    tokio::spawn(async move {
-        if let Err(err) = serve(addr).await {
-            error!(%addr, "Metrics server failed: {}", err);
-        }
-    });
+async fn serve_connection(stream: TcpStream, peer: SocketAddr) {
+    let connection =
+        http1::Builder::new().serve_connection(TokioIo::new(stream), service_fn(handle_request));
+    match timeout(SCRAPE_TIMEOUT, connection).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(%peer, %err, "Metrics connection error"),
+        Err(_) => warn!(%peer, "Metrics connection timed out"),
+    }
 }
 
 #[cfg(test)]
@@ -347,11 +354,10 @@ mod tests {
         record_command_start("test_serve_listener_command");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
-        let server = tokio::spawn(serve_listener(listener));
-
-        let metrics = http_get(addr, "/metrics").await;
-        let missing = http_get(addr, "/nope").await;
-        server.abort();
+        let (metrics, missing) = tokio::select! {
+            result = serve_listener(listener) => panic!("unexpected server exit: {result:?}"),
+            responses = async { (http_get(addr, "/metrics").await, http_get(addr, "/nope").await) } => responses,
+        };
 
         assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
         assert!(metrics.contains("text/plain"), "{metrics}");
@@ -370,28 +376,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_spawn_metrics_server_serves_metrics() {
-        // Reserve a free port, then release it for the server to bind.
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|probe| probe.local_addr())
-            .expect("free port");
+    async fn server_lifetime_includes_active_scrapes_and_closes_idle_connections() {
+        use tokio::io::AsyncReadExt;
 
-        spawn_metrics_server(addr);
-        // Let the spawned server task bind before connecting (current-thread runtime).
-        let mut attempts = 0;
-        while tokio::net::TcpStream::connect(addr).await.is_err() {
-            attempts += 1;
-            assert!(attempts < 100, "metrics server never started on {addr}");
-            tokio::task::yield_now().await;
-        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
 
-        record_command_result(
-            "test_spawned_server_command",
-            Duration::from_millis(5),
-            true,
-        );
-        let response = http_get(addr, "/metrics").await;
-        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        assert!(response.contains("test_spawned_server_command"));
+        let cmd = "test_owned_server_command";
+        record_command_start(cmd);
+        record_command_result(cmd, Duration::from_millis(5), true);
+
+        let mut idle = tokio::select! {
+            biased;
+            result = serve_listener(listener) => panic!("unexpected server exit: {result:?}"),
+            stream = async {
+                let idle = TcpStream::connect(addr).await.expect("idle peer");
+                let response = http_get(addr, "/metrics").await;
+                assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+                assert!(response.contains(cmd));
+                idle
+            } => stream,
+        };
+        let count = timeout(Duration::from_secs(1), idle.read(&mut [0u8]))
+            .await
+            .expect("server left an idle connection running")
+            .expect("read EOF");
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_peer_releases_a_slot_after_the_scrape_timeout() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut idle = TcpStream::connect(listener.local_addr()?).await?;
+        let (stream, peer) = listener.accept().await?;
+        let started = tokio::time::Instant::now();
+        serve_connection(stream, peer).await;
+        assert_eq!(started.elapsed(), SCRAPE_TIMEOUT);
+        assert_eq!(idle.read(&mut [0u8]).await?, 0);
+        Ok(())
     }
 }

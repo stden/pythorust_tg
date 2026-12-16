@@ -6,10 +6,10 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use std::env;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
+use crate::operations::{monitor_until_shutdown, MonitorOperations};
 use crate::{Error, Result};
 
 const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
@@ -68,6 +68,7 @@ pub struct N8NMonitor {
     telegram_api: String,
     /// Wait after a successful restart command (tests use zero).
     restart_settle: Duration,
+    operations: MonitorOperations,
 }
 
 impl N8NMonitor {
@@ -87,6 +88,7 @@ impl N8NMonitor {
             last_restart: None,
             telegram_api: TELEGRAM_API_BASE.to_string(),
             restart_settle: RESTART_SETTLE,
+            operations: MonitorOperations::Configured,
         })
     }
 
@@ -174,14 +176,13 @@ impl N8NMonitor {
         ))
         .await;
 
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(&self.config.restart_command)
-            .output()
+        let output = self
+            .operations
+            .restart_n8n(&self.config.restart_command)
             .await;
 
         match output {
-            Ok(out) if out.status.success() => {
+            Ok(out) if out.code == 0 => {
                 info!("✅ N8N restart command executed successfully");
                 self.last_restart = Some(Utc::now());
                 self.send_telegram_alert("✅ N8N restarted successfully")
@@ -203,7 +204,7 @@ impl N8NMonitor {
                 }
             }
             Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr = crate::text::suffix_bytes(&out.stderr, 3000);
                 error!(stderr = %stderr, "❌ Failed to restart N8N");
                 self.send_telegram_alert(&format!("❌ Failed to restart N8N: {}", stderr))
                     .await;
@@ -223,16 +224,21 @@ impl N8NMonitor {
         info!(
             url = %self.config.n8n_url,
             interval = self.config.check_interval_secs,
-            command = %self.config.restart_command,
             "🚀 Starting N8N monitor"
         );
 
         self.send_telegram_alert("🚀 N8N Monitor started").await;
 
-        loop {
-            self.tick().await;
-            sleep(Duration::from_secs(self.config.check_interval_secs)).await;
-        }
+        monitor_until_shutdown(
+            Duration::from_secs(self.config.check_interval_secs),
+            crate::runtime::shutdown(),
+            async || {
+                self.tick().await;
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|error| Error::Unknown(format!("N8N monitor: {error}")))
     }
 
     /// One monitoring iteration: check health, alert on recovery, restart after repeated failures.
@@ -355,7 +361,10 @@ pub(super) mod tests {
             max_retries: 3,
             timeout_secs: 2,
         };
-        N8NMonitor::new(cfg).expect("monitor")
+        let mut monitor = N8NMonitor::new(cfg).expect("monitor");
+        monitor.operations =
+            MonitorOperations::Temporary(tempfile::tempdir().expect("monitor state"));
+        monitor
     }
 
     #[tokio::test]

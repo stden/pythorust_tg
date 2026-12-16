@@ -321,9 +321,23 @@ fn format_age(time: k8s_openapi::jiff::Timestamp) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() > max {
-        format!("{}...", &s[..max - 3])
-    } else {
+    if s.chars().count() <= max {
         s.to_string()
+    } else {
+        let keep = max.saturating_sub(3);
+        format!("{}...", telegram_reader::text::prefix_chars(s, keep))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn test_truncate_keeps_cyrillic_boundaries() {
+        let s = format!("a{}", "я".repeat(30));
+        let out = truncate(&s, 10);
+        assert_eq!(out, format!("a{}...", "я".repeat(6)));
+        assert_eq!(out.chars().count(), 10);
     }
 }

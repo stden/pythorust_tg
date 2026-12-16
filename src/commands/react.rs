@@ -14,7 +14,7 @@ use tracing::warn;
 use crate::chat::find_chat;
 use crate::chat::sender_raw_id;
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 
 /// Arguments for bulk reactions.
 pub struct ReactArgs {
@@ -185,7 +185,6 @@ async fn send_reaction(
 
 /// Execute bulk reactions.
 pub async fn run(args: ReactArgs) -> Result<()> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let chat = find_chat(&client, &args.chat).await?;

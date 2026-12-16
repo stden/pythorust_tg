@@ -10,14 +10,13 @@ use crate::config::ChatEntity;
 use crate::config::{Config, MEDIA_REACTION_THRESHOLD};
 use crate::error::{Error, Result};
 use crate::export::ExportWriter;
-use crate::session::{get_client, SessionLock, TelegramClient};
+use crate::session::{get_client, TelegramClient};
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_client::Client;
 use grammers_mtsender::UpdatesConfiguration;
 use grammers_session::types::PeerId;
-use tokio::signal;
 use tracing::info;
 
 pub async fn run(
@@ -33,9 +32,6 @@ pub async fn run(
     println!("LIMIT={}", limit);
 
     let (primary_entity, fallback_entity) = parse_chat_entity(chat_name, &config);
-
-    // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let mut client = get_client().await?;
@@ -85,7 +81,7 @@ pub async fn run(
 
     println!("Экспорт завершён: {}.md", chat_name);
 
-    Ok(())
+    client.shutdown().await
 }
 
 /// Resolve `primary`, trying `fallback` (when given) if that fails.
@@ -250,9 +246,13 @@ async fn watch_chat(
         chat_name
     );
 
+    let shutdown = crate::runtime::shutdown();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = signal::ctrl_c() => {
+            biased;
+            result = &mut shutdown => {
+                result.map_err(|error| Error::Unknown(format!("Shutdown signal: {error}")))?;
                 println!("\nОстанавливаю watch режим...");
                 break;
             }

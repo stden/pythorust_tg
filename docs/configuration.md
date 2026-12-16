@@ -17,7 +17,7 @@ cp .env.example .env
 `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE`
 3) Create a session once (writes `telegram_session.session` in the project dir):
 ```bash
-cargo run -- init-session
+cargo run --bin telegram_reader -- init-session
 ```
 4) Add your chats to `config.yml` (aliases → ids/usernames).
 
@@ -87,10 +87,9 @@ MYSQL_PASSWORD=...
 ### Rust CLI (core)
 - Required: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE`
 - Recommended: `USER_ID` (your Telegram user id; used by some commands/filters)
-- The Rust CLI uses a fixed session filename: `telegram_session.session`.
-- `TELEGRAM_SESSION_NAME` / `TELEGRAM_SESSION_FILE` name the Telegram session;
-  leave as `telegram_session` unless you need a different one (also used by the
-  remaining Python tools, e.g. `mcp_telegram_server.py`).
+- `TELEGRAM_SESSION_FILE` takes precedence over `TELEGRAM_SESSION_NAME`
+  and defaults to `telegram_session.session`. The suffix is optional.
+  Review the [lock migration](ownership.md) before upgrading.
 
 ### AI features (auto-answer, digest, analyze, crm, hunt)
 Set one or more provider credentials:
@@ -113,15 +112,25 @@ See [operations.md](operations.md) for runbooks and the `scripts/ops/` templates
 ### Task Assistant / DevOps bots (Rust)
 - `TASK_ASSISTANT_BOT_TOKEN` (Task Assistant bot)
 - `DEVOPS_BOT_TOKEN` or `TELEGRAM_BOT_TOKEN` (DevOps AI bot token fallback)
-- `ALLOWED_USERS` / `DEVOPS_ALLOWED_USERS` (optional allowlist; comma-separated ids)
+- Both [privileged bots](ownership.md) require positive Telegram user IDs.
+  Task Assistant uses `ALLOWED_USERS`. DevOps combines `bot.allowed_users`
+  with `DEVOPS_ALLOWED_USERS`. Separate environment entries with commas.
 - `OPENAI_API_KEY`, `OPENAI_MODEL` (for AI answers)
 
 ### MySQL-backed bots / analytics
 - `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`
 - `SALES_BOT_TOKEN` / `CREDIT_EXPERT_BOT_TOKEN` (depending on bot)
-- Schema source of truth: `migrations/002_create_bot_tables.sql`. Apply it
-  before running `community_game_bot` or `credit_expert_bot`; `sales_bot`
-  creates the same tables on startup via `ensure_tables()`.
+- Apply migration 002 for Community Game. Sales and Credit bootstrap
+  migrations 002 and 003 at startup. See [deployment and rollback](recovery.md).
+
+### Local state
+- Set `TELEGRAM_QUEUE_FILE` to an absolute, private, persistent local SQLite
+  path for Autoanswer, Linear, Sales and Credit. The default is
+  `telegram-jobs.sqlite3`. `TELEGRAM_DRAIN_SECONDS` defaults to 20.
+- Configure a shared private `OPS_STATE_DIR` for [privileged operations](ownership.md).
+- `LIGHTRAG_INDEX_PATH` defaults to `lightrag.sqlite3`. Use a separate file for
+  each embedding space. `QDRANT_URL` uses gRPC, normally port 6334.
+  See [indexing](indexing.md) for database and provider selection.
 
 ## Security notes
 - `*.session` files contain Telegram auth tokens — keep them private and back them up securely.

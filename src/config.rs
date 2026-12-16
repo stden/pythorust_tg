@@ -24,7 +24,7 @@ fn env_or_default(key: &str, default: &str) -> String {
 }
 
 /// Chat entity types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEntity {
     /// Channel by ID
     Channel(i64),
@@ -110,7 +110,6 @@ struct LimitsConfig {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct ChatConfig {
     #[serde(rename = "type")]
     chat_type: ChatKind,
@@ -178,6 +177,7 @@ pub struct Config {
     pub default_limit: usize,
     pub ci_limit: usize,
     pub chats: HashMap<String, ChatEntity>,
+    pub chat_titles: HashMap<String, String>,
     pub openai_model: String,
     pub openai_max_tokens: u32,
     pub openai_temperature: f32,
@@ -315,9 +315,14 @@ impl Config {
 
         // Parse chats
         let mut chats = HashMap::new();
+        let mut chat_titles = HashMap::new();
         if let Some(yaml_chats) = yaml.chats {
-            for (name, chat_config) in yaml_chats {
+            for (name, mut chat_config) in yaml_chats {
+                let title = chat_config.title.take();
                 if let Some(entity) = chat_config.into_entity() {
+                    if let Some(title) = title {
+                        chat_titles.insert(name.clone(), title);
+                    }
                     chats.insert(name, entity);
                 }
             }
@@ -347,6 +352,7 @@ impl Config {
             default_limit: limits.default.unwrap_or(DEFAULT_LIMIT),
             ci_limit: limits.ci.unwrap_or(CI_LIMIT),
             chats,
+            chat_titles,
             openai_model: openai.model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
             openai_max_tokens: openai.max_tokens.unwrap_or(150),
             openai_temperature: openai.temperature.unwrap_or(0.7),
@@ -355,7 +361,7 @@ impl Config {
 
     /// Create config with empty defaults (fallback)
     /// User MUST provide config.yml with actual credentials
-    fn defaults() -> Self {
+    pub(crate) fn defaults() -> Self {
         Self {
             phone: String::new(),
             api_id: 0,
@@ -366,6 +372,7 @@ impl Config {
             default_limit: DEFAULT_LIMIT,
             ci_limit: CI_LIMIT,
             chats: HashMap::new(),
+            chat_titles: HashMap::new(),
             openai_model: "gpt-4o-mini".to_string(),
             openai_max_tokens: 150,
             openai_temperature: 0.7,
@@ -491,6 +498,7 @@ chats:
   test_channel:
     type: channel
     id: 123456
+    title: Новости
 
   test_user:
     type: username
@@ -504,6 +512,7 @@ chats:
 
         // Chats should always be parsed from YAML
         assert!(config.chats.contains_key("test_channel"));
+        assert_eq!(config.chat_titles["test_channel"], "Новости");
         assert!(config.chats.contains_key("test_user"));
 
         // Verify chat entity types
@@ -694,6 +703,7 @@ chats:
 
     #[test]
     fn config_defaults_has_correct_values() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let config = Config::defaults();
 
         assert_eq!(config.session_name, SESSION_NAME);

@@ -8,6 +8,7 @@
 //! - Workflow backup to JSON
 //! - Backup rotation by age and count
 
+use crate::operations::{monitor_until_shutdown, MonitorOperations};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
@@ -29,11 +30,13 @@ const RESTART_COOLDOWN_SECS: i64 = 300;
 struct MonitorRuntime<'a> {
     telegram_api: &'a str,
     restart_settle: std::time::Duration,
+    operations: MonitorOperations,
 }
 
 const LIVE_RUNTIME: MonitorRuntime<'static> = MonitorRuntime {
     telegram_api: TELEGRAM_API_BASE,
     restart_settle: RESTART_SETTLE,
+    operations: MonitorOperations::Configured,
 };
 
 /// Parse an optional (environment) value, falling back to `default` when absent or invalid.
@@ -234,15 +237,12 @@ async fn restart_n8n_with(config: &N8nMonitorConfig, runtime: &MonitorRuntime<'_
     // Send alert before restart
     notify(config, runtime, "Restarting N8N...").await;
 
-    // Execute restart command
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(&config.restart_command)
-        .output()
-        .context("Failed to execute restart command")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let output = runtime
+        .operations
+        .restart_n8n(&config.restart_command)
+        .await?;
+    if output.code != 0 {
+        let stderr = crate::text::suffix_bytes(&output.stderr, 3000);
         error!("Failed to restart N8N: {}", stderr);
         notify(
             config,
@@ -336,16 +336,17 @@ async fn monitor_tick(
 pub async fn run_monitor(config: N8nMonitorConfig) -> Result<()> {
     info!("Starting N8N monitor for {}", config.n8n_url);
     info!("Check interval: {}s", config.check_interval_secs);
-    info!("Restart command: {}", config.restart_command);
 
     // Send startup alert
     notify(&config, &LIVE_RUNTIME, "N8N Monitor started").await;
 
     let mut state = MonitorState::default();
-    loop {
-        monitor_tick(&config, &mut state, &LIVE_RUNTIME).await?;
-        sleep(std::time::Duration::from_secs(config.check_interval_secs)).await;
-    }
+    monitor_until_shutdown(
+        std::time::Duration::from_secs(config.check_interval_secs),
+        crate::runtime::shutdown(),
+        async || monitor_tick(&config, &mut state, &LIVE_RUNTIME).await,
+    )
+    .await
 }
 
 // ============================================================================
@@ -865,6 +866,7 @@ mod tests {
         MonitorRuntime {
             telegram_api,
             restart_settle: std::time::Duration::ZERO,
+            operations: MonitorOperations::Temporary(tempfile::tempdir().expect("monitor state")),
         }
     }
 
@@ -1057,11 +1059,23 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[tokio::test]
+    async fn test_restart_n8n_rejects_empty_command() {
+        let mut config = monitor_config(&unreachable_url());
+        config.restart_command.clear();
+        let error = restart_n8n(&config)
+            .await
+            .expect_err("invalid restart command");
+        assert!(error.to_string().contains("Empty command"));
+    }
+
+    #[tokio::test]
     async fn test_restart_n8n_returns_false_when_command_fails() {
         let mut config = monitor_config(&unreachable_url());
         config.restart_command = "exit 7".to_string();
 
-        assert!(!restart_n8n(&config).await.expect("restart result"));
+        assert!(!restart_n8n_with(&config, &fast_runtime("http://unused"))
+            .await
+            .expect("restart result"));
     }
 
     #[tokio::test]

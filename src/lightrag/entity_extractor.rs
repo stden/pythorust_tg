@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use super::chunker::Chunk;
 
 /// Named entity found in text.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Entity {
     /// Original surface form
     pub name: String,
@@ -16,7 +16,7 @@ pub struct Entity {
 }
 
 /// Relation between entities (co-occurrence for now).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Relation {
     pub from: String,
     pub to: String,

@@ -35,7 +35,7 @@ impl LinearClient {
             return Err(Error::InvalidArgument("LINEAR_API_KEY пустой".to_string()));
         }
 
-        let http = Client::builder()
+        let http = crate::integrations::http::builder()
             .user_agent(format!("telegram_reader/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| Error::LinearError(format!("Не удалось построить HTTP-клиент: {}", e)))?;
@@ -176,7 +176,7 @@ impl LinearClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateIssueInput {
     pub team_key: String,
     pub title: String,
@@ -187,7 +187,7 @@ pub struct CreateIssueInput {
     pub label_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CreatedIssue {
     pub id: String,
     pub identifier: Option<String>,

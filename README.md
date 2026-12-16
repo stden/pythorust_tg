@@ -13,25 +13,30 @@ Rust-first toolkit for Telegram automation. High-speed chat exports, AI auto-res
 ## ⚡ Why Rust
 - grammers-based MTProto client: faster and leaner than Python clients.
 - Type-safe async pipeline with clear error handling.
-- Session lock prevents concurrent runs against the same account.
+- A persistent advisory lock protects each session file across cooperating clients.
 - Tracing + Prometheus metrics for observability.
 
 ## 🛠️ Install
 
 ### Rust (recommended)
 ```bash
-cargo build --release
+cargo build --locked --release
 # binaries land in target/release
 ```
 
-Build-health note: `Cargo.lock` is committed. The yanked `core2` transitive
-dependency is handled by the temporary `vendor/core2-0.4.0` patch documented in
-[AGENTS.md](AGENTS.md#6-build-health--known-issues).
+Rust 1.100.1 is pinned. For the main CLI alone, use
+`cargo build --locked --no-default-features --bin telegram_reader`.
+See [AGENTS.md](AGENTS.md) for optional features.
+
+**Before upgrading**, stop older session clients, back up data and review
+[session and operation ownership](docs/ownership.md), [durable job recovery](docs/recovery.md)
+and [index migration](docs/indexing.md). Privileged bots require explicit
+allowlists. Keep session, queue and operation files in private persistent directories.
 
 ### Python (legacy analysis/MCP/helpers)
 ```bash
 brew install uv   # or pip install uv
-uv sync           # creates .venv with deps from pyproject.toml
+uv sync --frozen  # install the locked environment and extension
 ```
 
 ## ⚙️ Configure
@@ -63,9 +68,9 @@ MYSQL_DATABASE=pythorust_tg
 MYSQL_USER=pythorust_tg
 MYSQL_PASSWORD=...
 ```
-3) Initialize the session once (uses `.env` values and creates `telegram_session.session` (currently a fixed filename)):
+3) Initialize the configured session once. The default file is `telegram_session.session`.
 ```bash
-cargo run -- init-session
+cargo run --bin telegram_reader -- init-session
 ```
 4) Map your chats in `config.yml` (aliases → channel/user id or username):
 ```yaml
@@ -82,33 +87,33 @@ chats:
 
 ### Chat export and listing
 ```bash
-cargo run -- list-chats --limit 20 --filter channels
-cargo run -- active-chats --limit 20
-cargo run -- dialogs --limit 50 --format table --output dialogs.yaml
-cargo run -- read chat_alpha --limit 3000 --delete-unengaged
-cargo run -- tg chat_alpha --limit 200
-cargo run -- export username --limit 300 --output chat.md
-cargo run -- delete-zoom username --limit 3000
+cargo run --bin telegram_reader -- list-chats --limit 20 --filter channels
+cargo run --bin telegram_reader -- active-chats --limit 20
+cargo run --bin telegram_reader -- dialogs --limit 50 --format table --output dialogs.yaml
+cargo run --bin telegram_reader -- read chat_alpha --limit 3000 --delete-unengaged
+cargo run --bin telegram_reader -- tg chat_alpha --limit 200
+cargo run --bin telegram_reader -- export username --limit 300 --output chat.md
+cargo run --bin telegram_reader -- delete-zoom username --limit 3000
 ```
 
 ### AI automation and analysis
 ```bash
-OPENAI_API_KEY=sk-... cargo run -- auto-answer --model gpt-4o-mini
-cargo run -- digest chat_alpha --hours 24 --limit 500 --model gpt-4o-mini
-cargo run -- analyze @channel --provider openai --limit 800 --days 30 --output-format both --prompt prompts/chat_categorizer.md
-cargo run -- crm chat_alpha --limit 100 --export-csv contacts.csv --model gpt-4o-mini
-cargo run -- hunt --chats chat1,chat2 --keywords "jobs,vacancy" --required "python" --exclude "spam" --days 30 --export-csv results.csv --top 50
+OPENAI_API_KEY=sk-... cargo run --bin telegram_reader -- auto-answer --model gpt-4o-mini
+cargo run --bin telegram_reader -- digest chat_alpha --hours 24 --limit 500 --model gpt-4o-mini
+cargo run --bin telegram_reader -- analyze @channel --provider openai --limit 800 --days 30 --output-format both --prompt prompts/chat_categorizer.md
+cargo run --bin telegram_reader -- crm chat_alpha --limit 100 --export-csv contacts.csv --model gpt-4o-mini
+cargo run --bin telegram_reader -- hunt --chats chat1,chat2 --keywords "jobs,vacancy" --required "python" --exclude "spam" --days 30 --export-csv results.csv --top 50
 ```
 
 ### Reactions and moderation
 ```bash
-cargo run -- react --chat chat_alias --ids 123,124,125 --emoji "🔥" --delay-ms 600 --dry-run
-cargo run -- react --chat chat_alias --file ids.txt --recent 20 --user-id 123456 --emoji "🔥"
-cargo run -- like --chat chat_alias --user target_user --emoji "❤️" --limit 200
-cargo run -- moderate chat_alpha --delete --warn
-cargo run -- profanity-stats chat_alpha --limit 1000
-cargo run -- n8n-monitor
-cargo run -- n8n-backup backup
+cargo run --bin telegram_reader -- react --chat chat_alias --ids 123,124,125 --emoji "🔥" --delay-ms 600 --dry-run
+cargo run --bin telegram_reader -- react --chat chat_alias --file ids.txt --recent 20 --user-id 123456 --emoji "🔥"
+cargo run --bin telegram_reader -- like --chat chat_alias --user target_user --emoji "❤️" --limit 200
+cargo run --bin telegram_reader -- moderate chat_alpha --delete --warn
+cargo run --bin telegram_reader -- profanity-stats chat_alpha --limit 1000
+cargo run --bin telegram_reader -- n8n-monitor
+cargo run --bin telegram_reader -- n8n-backup backup
 ```
 
 ### Additional binaries
@@ -121,8 +126,8 @@ cargo run --bin lightrag -- --index --limit 3000
 cargo run --bin lightrag -- --query "who is looking for designers?" --mode hybrid --results 5
 
 # Message indexing and search helpers
-cargo run --bin index_messages -- --chat chat_alpha --limit 2000
-cargo run --bin search_messages -- --chat chat_alpha --query "linear bug" --limit 200
+cargo run --bin index_messages -- index --limit 2000
+cargo run --bin search_messages -- chat_alpha "linear bug" --limit 200
 
 # HTTP bench / site monitor / k8s dash
 cargo run --bin http_bench -- https://api.example.com -c 100 -d 10
@@ -139,18 +144,21 @@ cargo run --bin sales_bot
 cargo run --bin credit_expert_bot
 cargo run --bin ai_project_consultant -- --mode interactive
 cargo run --bin task_assistant_bot
-cargo run -- n8n-monitor
-cargo run -- n8n-backup backup
+cargo run --bin telegram_reader -- n8n-monitor
+cargo run --bin telegram_reader -- n8n-backup backup
 ```
-MySQL tables expected for bots: `bot_users`, `bot_sessions`, `bot_messages`, and `bot_experiments`. The single source of truth for this schema is `migrations/002_create_bot_tables.sql` — apply it before running `community_game_bot`/`credit_expert_bot` (`sales_bot` self-bootstraps the same tables via `ensure_tables()` on startup).
+Apply MySQL migration 002 for Community Game. Sales and Credit apply
+002 and 003 at startup. See [schema and deployment steps](docs/recovery.md).
+Use [the installed wheel](docs/python-contract.md) for MCP.
 
 ## 🗂️ Project layout
 ```
+crates/                 # Shared identities, text limits and durable queue
 src/                    # Rust library + CLI commands
 src/bin/                # 52 specialized binaries grouped by category
 prompts/                # System prompts used by analyzers/bots
 chat_analysis/          # Legacy Python analyzer
-migrations/             # SQL schema migrations (viral questions + bot tables)
+migrations/             # MySQL and SQLite schema migrations
 scripts/ops/            # systemd/cron helper templates
 docs/                   # Operator and engineering documentation
 codev/                  # Specs, plans, protocols, reviews
@@ -175,18 +183,20 @@ codev/                  # Specs, plans, protocols, reviews
 ## 🔒 Security
 - Session files contain Telegram auth tokens — keep them private.
 - Secrets live in `.env`; never commit them.
-- Session lock prevents concurrent runs against the same account.
+- A persistent advisory lock protects each session file across cooperating clients.
 
 ## 🧪 Development and testing
 ```bash
-# Rust
-cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test --all
-
-# Python
-uv run pytest -v
+cargo fmt --all -- --check
+cargo test --locked -p telegram-core -p telegram-queue
+cargo nextest run --locked --workspace --all-features
+cargo test --locked --workspace --doc --all-features
 ```
+
+Follow [the CI commands](docs/github-actions-performance.md) for Clippy and
+database checks. [Python, MCP and Behave](docs/python-contract.md) require
+an installed wheel and seven CLI fixtures. See the [verification report](docs/reliability-checklist.md)
+for coverage scope and measured timings.
 
 ## 📚 Documentation
 - `AGENTS.md` — living architecture map, reorganization plan, and codev structure.
@@ -198,9 +208,3 @@ uv run pytest -v
 - `docs/github-actions-performance.md` — CI/CD speed playbook: what works in GitHub Actions and why.
 - `codev/plans/0006-development-roadmap.md` — current priorities and roadmap.
 - `codev/` — protocols, specs, plans, and reviews (SPIDER-SOLO).
-
-## ✅ Testing
-
-- Bot and data-flow testing playbook: `docs/testing.md`
-- Rust/Python command checklist: run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all`, and `uv run pytest -v`
-- CI performance notes: `docs/github-actions-performance.md`

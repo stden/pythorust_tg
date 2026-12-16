@@ -116,27 +116,12 @@ impl ABTestManager {
     /// Create experiments table if it does not exist.
     async fn ensure_table(&self) -> Result<()> {
         let mut conn = self.pool.get_conn().await?;
-        conn.query_drop(
-            r#"
-            CREATE TABLE IF NOT EXISTS bot_experiments (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                bot_name VARCHAR(64) NOT NULL,
-                experiment_name VARCHAR(128) NOT NULL,
-                session_id BIGINT NULL,
-                user_id BIGINT NOT NULL,
-                variant VARCHAR(64) NOT NULL,
-                conversion TINYINT(1) DEFAULT 0,
-                conversion_reason VARCHAR(255) NULL,
-                conversion_value INT NULL,
-                assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                closed_at TIMESTAMP NULL,
-                KEY idx_experiment (bot_name, experiment_name, variant),
-                KEY idx_session (session_id),
-                KEY idx_user (user_id)
-            )
-            "#,
-        )
-        .await?;
+        let ddl = include_str!("../../migrations/002_create_bot_tables.sql")
+            .split_inclusive(';')
+            .map(str::trim)
+            .find(|stmt| stmt.starts_with("CREATE TABLE IF NOT EXISTS bot_experiments"))
+            .ok_or_else(|| Error::MySqlError("missing bot_experiments migration".into()))?;
+        conn.query_drop(ddl).await?;
         Ok(())
     }
 

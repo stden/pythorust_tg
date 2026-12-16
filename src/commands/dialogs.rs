@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -53,7 +53,6 @@ impl OutputFormat {
 pub async fn run(limit: usize, format: &str, output: Option<PathBuf>) -> Result<()> {
     let fmt = OutputFormat::parse(format)?;
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let chats = fetch_dialogs(&client, limit, DEFAULT_PARALLEL_FETCH).await?;

@@ -7,7 +7,6 @@ use telegram_reader::chat::find_chat;
 use telegram_reader::get_client;
 use telegram_reader::grammers_client::message::Message;
 use telegram_reader::grammers_client::peer::Peer;
-use telegram_reader::session::SessionLock;
 
 #[derive(Parser)]
 #[command(name = "delete_my_messages")]
@@ -31,7 +30,6 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let cli = Cli::parse();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     // Find chat by name, ID, or username

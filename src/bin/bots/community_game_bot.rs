@@ -5,17 +5,20 @@
 
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use futures::{FutureExt, StreamExt};
 use rand::seq::IndexedRandom;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::future::{pending, Future};
 use std::time::Duration;
 use telegram_reader::mysql_async::{prelude::*, Pool};
-use teloxide::dispatching::UpdateFilterExt;
+use telegram_reader::runtime;
 use teloxide::prelude::*;
 use teloxide::types::{
-    CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Message, User,
+    AllowedUpdate, CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+    UpdateKind, User,
 };
-use tokio::sync::RwLock;
+use teloxide::update_listeners::{AsUpdateStream, Polling, UpdateListener};
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 const DEFAULT_BOT_NAME: &str = "CommunityGameBot";
 
@@ -36,40 +39,33 @@ const PROMPTS: &[&str] = &[
     "Набросай эмодзи-протокол стендапа: статус, блокер, хайлайт.",
 ];
 
-#[derive(Clone)]
 struct AppState {
-    db: Arc<MySqlLogger>,
-    games: Arc<RwLock<HashMap<i64, GameState>>>,
+    db: MySqlLogger,
+    games: HashMap<i64, GameState>,
     round_duration: Duration,
     vote_duration: Duration,
     allowed_users: HashSet<i64>,
 }
 
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct GameState {
     host_id: i64,
-    host_name: String,
     players: HashMap<i64, String>,
     scores: HashMap<i64, i32>,
     round: Option<VibeRound>,
 }
 
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
 enum RoundStatus {
     Collecting,
     Voting,
-    Closed,
 }
 
-#[derive(Clone, Debug)]
 struct VibeRound {
     round_id: String,
     prompt: String,
     submissions: HashMap<i64, String>,
     voter_choice: HashMap<i64, i64>,
-    vote_message_id: Option<i32>,
+    // Armed after the announcement, removed with the round on restart/stop.
+    deadline: Option<Instant>,
     status: RoundStatus,
 }
 
@@ -90,10 +86,10 @@ async fn main() -> Result<()> {
     let vote_duration = env_or_default("VIBE_VOTE_DURATION", 45);
     let allowed_users = parse_allowed_users();
 
-    let db = Arc::new(MySqlLogger::new().await?);
-    let state = AppState {
-        db,
-        games: Arc::new(RwLock::new(HashMap::new())),
+    let drain = runtime::drain_timeout()?;
+    let mut state = AppState {
+        db: MySqlLogger::new().await?,
+        games: HashMap::new(),
         round_duration: Duration::from_secs(round_duration),
         vote_duration: Duration::from_secs(vote_duration),
         allowed_users,
@@ -106,26 +102,99 @@ async fn main() -> Result<()> {
     // with the rest of the project tooling.
     let _ = (api_id, api_hash); // silence unused if only token is used by teloxide
 
-    let handler = dptree::entry()
-        .branch(Update::filter_message().endpoint({
-            let state = state.clone();
-            move |bot, msg| handle_message(bot, state.clone(), msg)
-        }))
-        .branch(Update::filter_callback_query().endpoint({
-            let state = state.clone();
-            move |bot, query| handle_callback(bot, state.clone(), query)
-        }));
+    runtime::with_metrics(run(&bot, &mut state, drain)).await
+}
 
-    Dispatcher::builder(bot, handler)
-        .enable_ctrlc_handler()
-        .build()
-        .dispatch()
-        .await;
+/// A single owner handles messages, callbacks and round transitions. Fetching
+/// just one update keeps the acknowledgement offset behind the current handler
+/// and applies backpressure even if MySQL or Telegram is slow.
+async fn run(bot: &Bot, state: &mut AppState, drain: Duration) -> Result<()> {
+    let shutdown = runtime::shutdown();
+    tokio::pin!(shutdown);
+    let mut polling = tokio::select! {
+        biased;
+        signal = &mut shutdown => return signal,
+        setup = async {
+            bot.get_me().await?;
+            let listener = Polling::builder(bot.clone())
+                .timeout(Duration::from_secs(10))
+                .limit(1)
+                .allowed_updates(vec![AllowedUpdate::Message, AllowedUpdate::CallbackQuery])
+                .delete_webhook()
+                .await
+                .build();
+            Ok::<_, teloxide::RequestError>(listener)
+        } => setup.context("Community bot startup failed")?,
+    };
+    let stop = polling.stop_token();
+    let updates = polling.as_stream();
+    tokio::pin!(updates);
+    let deadline = loop {
+        let work = tokio::select! {
+            biased;
+            signal = &mut shutdown => {
+                signal?;
+                break Instant::now() + drain;
+            }
+            chat = next_round(&state.games) => handle_timer(bot, state, chat).left_future(),
+            update = updates.next() => match update.context("Community bot polling stopped")? {
+                Ok(update) => handle_update(bot, state, update).right_future(),
+                Err(error) => {
+                    tracing::warn!(%error, "Community bot polling failed, backing off");
+                    continue;
+                }
+            },
+        };
+        if let Some(deadline) = complete_work(work, &mut shutdown, drain).await? {
+            break deadline;
+        }
+    };
 
+    // Teloxide performs one last zero-timeout request with the completed
+    // update's offset. No new work is accepted during shutdown.
+    stop.stop();
+    match timeout_at(deadline, updates.next())
+        .await
+        .context("Timed out acknowledging the last community update")?
+    {
+        None => Ok(()),
+        Some(Err(error)) => Err(error).context("Failed to acknowledge the last community update"),
+        Some(Ok(_)) => Err(anyhow!("Unexpected buffered community update on shutdown")),
+    }
+}
+
+/// A signal stops polling immediately. Let the accepted event and the final
+/// acknowledgement share a single deadline. On timeout, surface the uncertain
+/// outcome and leave the update unacknowledged.
+async fn complete_work(
+    work: impl Future<Output = Result<()>>,
+    shutdown: &mut (impl Future<Output = Result<()>> + Unpin),
+    drain: Duration,
+) -> Result<Option<Instant>> {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        signal = shutdown => {
+            let deadline = Instant::now() + drain;
+            timeout_at(deadline, work).await
+                .context("Community bot drain expired. Check external write outcomes before retrying")??;
+            signal?;
+            Ok(Some(deadline))
+        }
+        result = &mut work => result.map(|()| None),
+    }
+}
+
+async fn handle_update(bot: &Bot, state: &mut AppState, update: Update) -> Result<()> {
+    match update.kind {
+        UpdateKind::Message(msg) => handle_message(bot, state, msg).await?,
+        UpdateKind::CallbackQuery(query) => handle_callback(bot, state, query).await?,
+        _ => {}
+    }
     Ok(())
 }
 
-async fn handle_message(bot: Bot, state: AppState, msg: Message) -> ResponseResult<()> {
+async fn handle_message(bot: &Bot, state: &mut AppState, msg: Message) -> Result<()> {
     let chat_id = msg.chat.id;
     let text = match msg.text() {
         Some(t) => t.trim(),
@@ -151,171 +220,61 @@ async fn handle_message(bot: Bot, state: AppState, msg: Message) -> ResponseResu
         )
         .await;
 
-    if is_command(text, "start") || is_command(text, "help") {
-        let reply = "👋 Я Community Game Bot. Запускаю вайбкодинг-пати, собираю ответы и считаю голоса.\n\
+    let reply = if is_command(text, "start") || is_command(text, "help") {
+        "👋 Я Community Game Bot. Запускаю вайбкодинг-пати, собираю ответы и считаю голоса.\n\
                      \nЧто умею:\n\
                      • Запускать лобби и собирать игроков (/vibe_game, /vibe_join)\n\
                      • Давать промпты и собирать ответы (/vibe_round, /vibe <текст> или >vibe <текст>)\n\
                      • Запускать голосование кнопками и выбирать победителя\n\
                      • Вести счёт и показывать таблицу (/vibe_score)\n\
                      • Останавливать игру (/vibe_stop)\n\
-                     \nКак начать: введите /vibe_game, затем приглашайте игроков командой /vibe_join и стартуйте раунд /vibe_round.";
-        if let Err(err) = send_and_log(
-            &bot,
-            &state,
-            chat_id,
-            user_id,
-            reply,
-            Some(msg.id.0 as i64),
-            None,
-        )
-        .await
-        {
-            tracing::error!("Failed to send /start reply: {err}");
-        }
-        return Ok(());
-    }
-
-    if is_command(text, "vibe_game") {
+                     \nКак начать: введите /vibe_game, затем приглашайте игроков командой /vibe_join и стартуйте раунд /vibe_round.".to_owned()
+    } else if is_command(text, "vibe_game") {
         if !state.allowed_users.is_empty() && !state.allowed_users.contains(&user_id) {
-            let reply = "⛔ Доступ запрещен для этой команды.";
-            if let Err(err) = send_and_log(
-                &bot,
-                &state,
-                chat_id,
-                user_id,
-                reply,
-                Some(msg.id.0 as i64),
-                None,
-            )
-            .await
-            {
-                tracing::error!("Failed to send access denied: {err}");
-            }
-            return Ok(());
+            "⛔ Доступ запрещен для этой команды.".to_owned()
+        } else {
+            start_game(state, chat_id, user_id, &user_name)
         }
-
-        let reply = start_game(&state, chat_id, user_id, &user_name).await;
-        if let Err(err) = send_and_log(
-            &bot,
-            &state,
-            chat_id,
-            user_id,
-            &reply,
-            Some(msg.id.0 as i64),
-            None,
-        )
-        .await
-        {
-            tracing::error!("Failed to send start_game: {err}");
-        }
-        return Ok(());
-    }
-
-    if is_command(text, "vibe_join") {
-        let reply = join_game(&state, chat_id, user_id, &user_name).await;
-        if let Err(err) = send_and_log(
-            &bot,
-            &state,
-            chat_id,
-            user_id,
-            &reply,
-            Some(msg.id.0 as i64),
-            None,
-        )
-        .await
-        {
-            tracing::error!("Failed to send join: {err}");
-        }
-        return Ok(());
-    }
-
-    if is_command(text, "vibe_stop") {
-        let reply = stop_game(&state, chat_id, user_id).await;
-        if let Err(err) = send_and_log(
-            &bot,
-            &state,
-            chat_id,
-            user_id,
-            &reply,
-            Some(msg.id.0 as i64),
-            None,
-        )
-        .await
-        {
-            tracing::error!("Failed to send stop: {err}");
-        }
-        return Ok(());
-    }
-
-    if is_command(text, "vibe_score") {
-        let reply = show_scores(&state, chat_id).await;
-        if let Err(err) = send_and_log(
-            &bot,
-            &state,
-            chat_id,
-            user_id,
-            &reply,
-            Some(msg.id.0 as i64),
-            None,
-        )
-        .await
-        {
-            tracing::error!("Failed to send score: {err}");
-        }
-        return Ok(());
-    }
-
-    if is_command(text, "vibe_round") {
-        let prompt = random_prompt();
+    } else if is_command(text, "vibe_join") {
+        join_game(state, chat_id, user_id, &user_name)
+    } else if is_command(text, "vibe_stop") {
+        stop_game(state, chat_id, user_id)
+    } else if is_command(text, "vibe_score") {
+        show_scores(state, chat_id)
+    } else if is_command(text, "vibe_round") {
         let round_id = format!(
             "{}-{}",
             chat_id.0,
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         );
-        let reply = start_round(&state, chat_id, user_id, prompt.clone(), round_id.clone()).await;
-        if let Err(err) = send_and_log(
-            &bot,
-            &state,
-            chat_id,
-            user_id,
-            &reply,
-            Some(msg.id.0 as i64),
-            None,
-        )
-        .await
-        {
-            tracing::error!("Failed to send round start: {err}");
-        }
-
-        if reply.starts_with("🎯 Новый раунд") {
-            schedule_round_close(bot, state.clone(), chat_id, round_id).await;
-        }
+        start_round(state, chat_id, user_id, random_prompt(), round_id)
+    } else if let Some(submission) = extract_submission(text) {
+        submit_vibe(state, chat_id, user_id, &user_name, submission)
+    } else {
         return Ok(());
-    }
+    };
 
-    if let Some(submission) = extract_submission(text) {
-        let reply = submit_vibe(&state, chat_id, user_id, &user_name, submission).await;
-        if let Err(err) = send_and_log(
-            &bot,
-            &state,
-            chat_id,
-            user_id,
-            &reply,
-            Some(msg.id.0 as i64),
-            None,
-        )
-        .await
-        {
-            tracing::error!("Failed to send submission ack: {err}");
-        }
-        return Ok(());
+    if let Err(error) = send_and_log(
+        bot,
+        state,
+        chat_id,
+        user_id,
+        &reply,
+        Some(msg.id.0 as i64),
+        None,
+    )
+    .await
+    {
+        tracing::error!(%chat_id, %error, "Failed to send community reply");
     }
-
-    Ok(())
+    arm_round(state, chat_id)
 }
 
-async fn handle_callback(bot: Bot, state: AppState, query: CallbackQuery) -> ResponseResult<()> {
+async fn handle_callback(
+    bot: &Bot,
+    state: &mut AppState,
+    query: CallbackQuery,
+) -> ResponseResult<()> {
     let data = match &query.data {
         Some(d) => d,
         None => return Ok(()),
@@ -347,16 +306,13 @@ async fn handle_callback(bot: Bot, state: AppState, query: CallbackQuery) -> Res
     let mut answer_text = "Голос принят ✅".to_string();
 
     {
-        let mut games = state.games.write().await;
-        if let Some(game) = games.get_mut(&chat_id.0) {
+        if let Some(game) = state.games.get_mut(&chat_id.0) {
             if let Some(round) = &mut game.round {
                 if round.round_id == round_id {
                     if matches!(round.status, RoundStatus::Voting) {
                         round.voter_choice.insert(voter_id, target_id);
-                        let round_snapshot = round.clone();
-                        let players = game.players.clone();
-                        new_text = Some(vote_message_text(&players, &round_snapshot));
-                        new_markup = Some(vote_markup(&players, &round_snapshot));
+                        new_text = Some(vote_message_text(&game.players, round));
+                        new_markup = Some(vote_markup(&game.players, round));
                     } else {
                         answer_text = "Раунд закрыт.".to_string();
                     }
@@ -392,117 +348,68 @@ async fn handle_callback(bot: Bot, state: AppState, query: CallbackQuery) -> Res
     Ok(())
 }
 
-async fn schedule_round_close(bot: Bot, state: AppState, chat_id: ChatId, round_id: String) {
-    let round_delay = state.round_duration;
-    let vote_delay = state.vote_duration;
-    let db = state.db.clone();
-
-    tokio::spawn(async move {
-        tokio::time::sleep(round_delay).await;
-
-        // Move to voting if still collecting
-        let (maybe_text, maybe_markup) = {
-            let mut games = state.games.write().await;
-            if let Some(game) = games.get_mut(&chat_id.0) {
-                if let Some(round) = &mut game.round {
-                    if round.round_id == round_id && matches!(round.status, RoundStatus::Collecting)
-                    {
-                        round.status = RoundStatus::Voting;
-                        let round_snapshot = round.clone();
-                        let players = game.players.clone();
-                        let text = vote_message_text(&players, &round_snapshot);
-                        let markup = vote_markup(&players, &round_snapshot);
-                        (Some(text), Some(markup))
-                    } else {
-                        (None, None)
-                    }
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            }
-        };
-
-        if let (Some(vote_text), Some(markup)) = (maybe_text, maybe_markup) {
-            match bot
-                .send_message(chat_id, vote_text.clone())
-                .reply_markup(markup)
-                .await
-            {
-                Ok(sent) => {
-                    let message_id = sent.id.0;
-                    let _ = db
-                        .log_message(sent.id.0 as i64, chat_id.0, "outgoing", &vote_text, None)
-                        .await;
-
-                    let mut games = state.games.write().await;
-                    if let Some(game) = games.get_mut(&chat_id.0) {
-                        if let Some(round) = &mut game.round {
-                            if round.round_id == round_id
-                                && matches!(round.status, RoundStatus::Voting)
-                            {
-                                round.vote_message_id = Some(message_id);
-                            }
-                        }
-                    }
-
-                    schedule_vote_close(
-                        bot.clone(),
-                        state.clone(),
-                        chat_id,
-                        round_id.clone(),
-                        vote_delay,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    tracing::error!("Failed to send vote message: {err}");
-                }
-            }
+fn arm_round(state: &mut AppState, chat_id: ChatId) -> Result<()> {
+    if let Some(round) = state
+        .games
+        .get_mut(&chat_id.0)
+        .and_then(|game| game.round.as_mut())
+    {
+        if round.deadline.is_none() {
+            let delay = match round.status {
+                RoundStatus::Collecting => state.round_duration,
+                RoundStatus::Voting => state.vote_duration,
+            };
+            round.deadline = Some(
+                Instant::now()
+                    .checked_add(delay)
+                    .context("Invalid game duration")?,
+            );
         }
-    });
+    }
+    Ok(())
 }
 
-async fn schedule_vote_close(
-    bot: Bot,
-    state: AppState,
-    chat_id: ChatId,
-    round_id: String,
-    delay: Duration,
-) {
-    tokio::spawn(async move {
-        tokio::time::sleep(delay).await;
-
-        let (summary, scoreboard) = {
-            let mut games = state.games.write().await;
-            if let Some(game) = games.get_mut(&chat_id.0) {
-                if let Some(round) = game.round.take() {
-                    if round.round_id == round_id && matches!(round.status, RoundStatus::Voting) {
-                        let summary = finalize_round(&mut game.scores, &game.players, &round);
-                        (Some(summary), format_scores(&game.scores, &game.players))
-                    } else {
-                        game.round = Some(round);
-                        (None, String::new())
-                    }
-                } else {
-                    (None, String::new())
-                }
-            } else {
-                (None, String::new())
-            }
-        };
-
-        if let Some(summary_text) = summary {
-            let full = format!("{summary_text}\n\nНовый счёт:\n{scoreboard}");
-            if let Ok(sent) = bot.send_message(chat_id, full.clone()).await {
-                let _ = state
-                    .db
-                    .log_message(sent.id.0 as i64, chat_id.0, "outgoing", &full, None)
-                    .await;
-            }
+async fn next_round(games: &HashMap<i64, GameState>) -> ChatId {
+    let next = games
+        .iter()
+        .filter_map(|(&chat, game)| Some((game.round.as_ref()?.deadline?, chat)))
+        .min();
+    match next {
+        Some((deadline, chat)) => {
+            sleep_until(deadline).await;
+            ChatId(chat)
         }
-    });
+        None => pending().await,
+    }
+}
+
+async fn handle_timer(bot: &Bot, state: &mut AppState, chat_id: ChatId) -> Result<()> {
+    let Some((text, markup)) = state.games.get_mut(&chat_id.0).and_then(advance_round) else {
+        return Ok(());
+    };
+    if let Err(error) = send_and_log(bot, state, chat_id, chat_id.0, &text, None, markup).await {
+        // Telegram may already have accepted the send. Keep the voting window
+        // open and close it normally, without blindly resending the message.
+        tracing::error!(%chat_id, %error, "Failed to send round announcement");
+    }
+    arm_round(state, chat_id)
+}
+
+fn advance_round(game: &mut GameState) -> Option<(String, Option<InlineKeyboardMarkup>)> {
+    let round = game.round.as_mut()?;
+    if matches!(round.status, RoundStatus::Collecting) {
+        round.status = RoundStatus::Voting;
+        round.deadline = None;
+        return Some((
+            vote_message_text(&game.players, round),
+            Some(vote_markup(&game.players, round)),
+        ));
+    }
+
+    let round = game.round.take()?;
+    let summary = finalize_round(&mut game.scores, &game.players, &round);
+    let scoreboard = format_scores(&game.scores, &game.players);
+    Some((format!("{summary}\n\nНовый счёт:\n{scoreboard}"), None))
 }
 
 fn finalize_round(
@@ -544,11 +451,10 @@ fn finalize_round(
     format!("🏅 Побеждает: {winner_names} ({max_votes} голосов).")
 }
 
-async fn start_game(state: &AppState, chat_id: ChatId, host_id: i64, host_name: &str) -> String {
-    let mut games = state.games.write().await;
+fn start_game(state: &mut AppState, chat_id: ChatId, host_id: i64, host_name: &str) -> String {
+    let games = &mut state.games;
     let mut game = GameState {
         host_id,
-        host_name: host_name.to_string(),
         players: HashMap::new(),
         scores: HashMap::new(),
         round: None,
@@ -562,8 +468,8 @@ async fn start_game(state: &AppState, chat_id: ChatId, host_id: i64, host_name: 
     )
 }
 
-async fn join_game(state: &AppState, chat_id: ChatId, user_id: i64, user_name: &str) -> String {
-    let mut games = state.games.write().await;
+fn join_game(state: &mut AppState, chat_id: ChatId, user_id: i64, user_name: &str) -> String {
+    let games = &mut state.games;
     if let Some(game) = games.get_mut(&chat_id.0) {
         game.players.insert(user_id, user_name.to_string());
         format!("🤝 {} в лобби. Готовим вайбы!", user_name)
@@ -572,8 +478,8 @@ async fn join_game(state: &AppState, chat_id: ChatId, user_id: i64, user_name: &
     }
 }
 
-async fn stop_game(state: &AppState, chat_id: ChatId, user_id: i64) -> String {
-    let mut games = state.games.write().await;
+fn stop_game(state: &mut AppState, chat_id: ChatId, user_id: i64) -> String {
+    let games = &mut state.games;
     if let Some(game) = games.get(&chat_id.0) {
         if game.host_id != user_id {
             return "Только хост может завершить игру.".to_string();
@@ -586,8 +492,8 @@ async fn stop_game(state: &AppState, chat_id: ChatId, user_id: i64) -> String {
     "🛑 Игра остановлена.".to_string()
 }
 
-async fn show_scores(state: &AppState, chat_id: ChatId) -> String {
-    let games = state.games.read().await;
+fn show_scores(state: &AppState, chat_id: ChatId) -> String {
+    let games = &state.games;
     if let Some(game) = games.get(&chat_id.0) {
         let scoreboard = format_scores(&game.scores, &game.players);
         format!("🏆 Таблица очков:\n{}", scoreboard)
@@ -596,14 +502,14 @@ async fn show_scores(state: &AppState, chat_id: ChatId) -> String {
     }
 }
 
-async fn start_round(
-    state: &AppState,
+fn start_round(
+    state: &mut AppState,
     chat_id: ChatId,
     user_id: i64,
     prompt: String,
     round_id: String,
 ) -> String {
-    let mut games = state.games.write().await;
+    let games = &mut state.games;
 
     let Some(game) = games.get_mut(&chat_id.0) else {
         return "Сначала запусти игру: /vibe_game.".to_string();
@@ -614,11 +520,11 @@ async fn start_round(
     }
 
     game.round = Some(VibeRound {
-        round_id: round_id.clone(),
+        round_id,
         prompt: prompt.clone(),
         submissions: HashMap::new(),
         voter_choice: HashMap::new(),
-        vote_message_id: None,
+        deadline: None,
         status: RoundStatus::Collecting,
     });
 
@@ -628,14 +534,14 @@ async fn start_round(
     )
 }
 
-async fn submit_vibe(
-    state: &AppState,
+fn submit_vibe(
+    state: &mut AppState,
     chat_id: ChatId,
     user_id: i64,
     user_name: &str,
     text: &str,
 ) -> String {
-    let mut games = state.games.write().await;
+    let games = &mut state.games;
     let Some(game) = games.get_mut(&chat_id.0) else {
         return "Сначала запусти игру командой /vibe_game.".to_string();
     };
@@ -929,6 +835,127 @@ impl MySqlLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
+    use tokio::time::{advance, sleep};
+
+    fn game_state() -> AppState {
+        // A pool is lazy. These state transitions never request a connection.
+        AppState {
+            db: MySqlLogger {
+                pool: Pool::new(mysql_async::Opts::default()),
+                bot_name: DEFAULT_BOT_NAME.into(),
+            },
+            games: HashMap::new(),
+            round_duration: Duration::from_secs(90),
+            vote_duration: Duration::from_secs(45),
+            allowed_users: HashSet::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announcements_start_two_distinct_deadlines_and_score_once() -> Result<()> {
+        let mut state = game_state();
+        let chat = ChatId(12);
+        start_game(&mut state, chat, 1, "Alice");
+        start_round(&mut state, chat, 1, "Question".into(), "first".into());
+        assert!(next_round(&state.games).now_or_never().is_none());
+        arm_round(&mut state, chat)?;
+        advance(Duration::from_secs(80)).await;
+        submit_vibe(&mut state, chat, 2, "Bob", "Answer");
+        arm_round(&mut state, chat)?;
+        // A submission must not reset the clock.
+        advance(Duration::from_secs(10)).await;
+        assert_eq!(next_round(&state.games).now_or_never(), Some(chat));
+        let (vote, markup) = advance_round(state.games.get_mut(&chat.0).unwrap()).unwrap();
+        assert!(vote.contains("Bob: Answer"));
+        assert_eq!(markup.unwrap().inline_keyboard.len(), 1);
+        assert!(next_round(&state.games).now_or_never().is_none());
+        arm_round(&mut state, chat)?;
+        advance(Duration::from_secs(44)).await;
+        assert!(next_round(&state.games).now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(next_round(&state.games).now_or_never(), Some(chat));
+        let game = state.games.get_mut(&chat.0).unwrap();
+        game.round.as_mut().unwrap().voter_choice.insert(1, 2);
+        let (summary, buttons) = advance_round(game).unwrap();
+        assert!(summary.contains("Bob — 1"));
+        assert!(buttons.is_none());
+        assert!(advance_round(game).is_none());
+        assert_eq!(game.scores[&2], 1);
+        assert!(next_round(&state.games).now_or_never().is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_or_replacing_a_game_cancels_the_previous_deadline() -> Result<()> {
+        let mut state = game_state();
+        for chat in [ChatId(4), ChatId(5)] {
+            start_game(&mut state, chat, 1, "Alice");
+            start_round(&mut state, chat, 1, "Old".into(), "old".into());
+            arm_round(&mut state, chat)?;
+        }
+        advance(Duration::from_secs(60)).await;
+        stop_game(&mut state, ChatId(4), 1);
+        start_round(&mut state, ChatId(5), 1, "New".into(), "new".into());
+        arm_round(&mut state, ChatId(5))?;
+        advance(Duration::from_secs(30)).await;
+        assert!(next_round(&state.games).now_or_never().is_none());
+        advance(Duration::from_secs(60)).await;
+        assert_eq!(next_round(&state.games).now_or_never(), Some(ChatId(5)));
+        start_game(&mut state, ChatId(5), 2, "Bob");
+        assert!(next_round(&state.games).now_or_never().is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_finishes_the_current_write_and_shares_the_remaining_deadline() -> Result<()> {
+        let mut writes = 0;
+        let work = async {
+            sleep(Duration::from_secs(6)).await;
+            writes += 1;
+            Ok(())
+        };
+        let shutdown = async {
+            sleep(Duration::from_secs(2)).await;
+            Ok(())
+        };
+        tokio::pin!(shutdown);
+        let deadline = complete_work(work, &mut shutdown, Duration::from_secs(10))
+            .await?
+            .unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(deadline - Instant::now(), Duration::from_secs(6));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_reports_an_ambiguous_write_and_leaves_no_running_work() {
+        let (done, receiver) = tokio::sync::oneshot::channel();
+        let work = async move {
+            sleep(Duration::from_secs(60)).await;
+            let _ = done.send(());
+            Ok(())
+        };
+        let err = complete_work(work, &mut ready(Ok(())), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("external write outcomes"));
+        advance(Duration::from_secs(60)).await;
+        assert!(receiver.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn event_failure_is_visible_during_polling_and_drain() {
+        let drain = Duration::from_secs(5);
+        let work = || ready(Err(anyhow!("event failed")));
+        let polling = complete_work(work(), &mut pending(), drain).await;
+        let stopping = complete_work(work(), &mut ready(Ok(())), drain).await;
+        for result in [polling, stopping] {
+            assert_eq!(result.unwrap_err().to_string(), "event failed");
+        }
+        let result = complete_work(ready(Ok(())), &mut pending(), drain).await;
+        assert!(result.unwrap().is_none());
+    }
 
     struct EnvGuard {
         key: &'static str,

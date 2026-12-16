@@ -1,26 +1,33 @@
 //! Rust port of `analyze_with_lightrag.py`.
 //!
-//! Loads Telegram messages from MySQL, builds a LightRAG index, and optionally
-//! answers semantic queries using the in-crate retriever.
+//! Update the persistent LightRAG index from MySQL or query a saved snapshot.
 
 use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use telegram_reader::commands::lightrag::{
-    build_retriever, load_messages, mode_from_str, DEFAULT_BATCH_SIZE, DEFAULT_LIMIT,
+    index_messages, load_messages, mode_from_str, DEFAULT_BATCH_SIZE, DEFAULT_LIMIT,
 };
-use telegram_reader::lightrag::RetrievalResult;
+use telegram_reader::lightrag::{LightRAGConfig, LightRAGRetriever, RetrievalResult};
 
 #[derive(Parser)]
 #[command(name = "lightrag")]
 #[command(about = "Graph RAG over Telegram messages stored in MySQL")]
 struct Cli {
-    /// Index messages from MySQL (always required today because index is in-memory)
+    /// Update the persistent index from MySQL
     #[arg(long)]
     index: bool,
 
-    /// Query to run after indexing
+    /// Choose a separate file for each embedding space.
+    #[arg(long, env = "LIGHTRAG_INDEX_PATH", default_value = "lightrag.sqlite3")]
+    index_path: std::path::PathBuf,
+
+    /// Force the offline embedding backend even when an OpenAI key is available.
+    #[arg(long)]
+    local: bool,
+
+    /// Search an existing index, optionally after updating it
     #[arg(long)]
     query: Option<String>,
 
@@ -61,26 +68,26 @@ async fn main() -> anyhow::Result<()> {
 
     let retrieval_mode = mode_from_str(&cli.mode);
 
-    info!(
-        "Loading up to {} messages from MySQL (batch size: {})",
-        cli.limit, cli.batch_size
-    );
-    let messages = load_messages(cli.limit).await?;
-    if messages.is_empty() {
-        warn!("No messages loaded from MySQL. Check filters or DB contents.");
-        return Ok(());
+    let config = LightRAGConfig::default();
+    let mut rag = if cli.local {
+        LightRAGRetriever::with_local(config)
+    } else {
+        LightRAGRetriever::new(config)
     }
-
-    let rag = build_retriever(&messages, cli.batch_size).await?;
-
-    if cli.index && cli.query.is_none() {
+    .open(&cli.index_path, cli.index)
+    .await?;
+    if cli.index {
+        let messages = load_messages(cli.limit).await?;
+        if messages.is_empty() {
+            warn!("No matching messages. Existing documents were retained.");
+        }
+        let embedded = index_messages(&mut rag, &messages, cli.batch_size).await?;
         println!(
-            "Indexed {} messages into {} chunks (mode: {:?})",
+            "Processed {} messages, {} new embeddings, {} total chunks",
             messages.len(),
-            rag.len(),
-            retrieval_mode
+            embedded,
+            rag.len()
         );
-        return Ok(());
     }
 
     if let Some(query) = cli.query {
@@ -129,6 +136,6 @@ fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len])
+        format!("{}...", telegram_reader::text::prefix_bytes(s, max_len))
     }
 }

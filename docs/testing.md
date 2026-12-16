@@ -1,5 +1,10 @@
 # Codex Instructions - Telegram Bots Testing
 
+Start with [offline Rust checks](github-actions-performance.md) and
+[installed Python and MCP contracts](python-contract.md). The examples below
+include live commands. Use them only with explicit authorization and isolated
+test credentials. See [verification results](reliability-checklist.md).
+
 ## Project locations
 | Project | Path | Description |
 |--------|------|-------------|
@@ -17,7 +22,7 @@ chats/
 ```
 Export a new chat via Rust CLI:
 ```bash
-cargo run -- tg "Chat Name" --limit 500
+cargo run --bin telegram_reader -- tg "Chat Name" --limit 500
 # or by alias from config.yml
 ./target/release/telegram_reader read chat_alpha --limit 300
 ```

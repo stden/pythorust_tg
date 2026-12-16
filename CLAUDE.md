@@ -26,25 +26,16 @@ cargo run --bin sales_bot
 cargo run --bin test_bot_dialogue -- --bot @example_bot --file dialogue.md
 
 # Tests
-cargo test                              # all tests
-cargo test test_name                    # single test by name
-cargo test --lib                        # library tests only
-cargo test --bin sales_bot          # tests for a specific binary
-
-# Pre-commit checks
-cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test
-
-# CI/CD pipeline runs
-cargo fmt --check && cargo clippy -- -D warnings && cargo test && cargo build --release
-
-# Benchmarks
-cargo bench
-
-# Python legacy tests
-uv run pytest tests/ -v
+cargo test --locked -p telegram-core -p telegram-queue
+cargo test --locked --bin sales_bot
+cargo fmt --all -- --check
+cargo nextest run --locked --workspace --all-features
+cargo test --locked --workspace --doc --all-features
 ```
+
+Follow [the workflow](docs/github-actions-performance.md) for strict Clippy and
+coverage. See [wheel and MCP contracts](docs/python-contract.md) for the frozen
+Python install, CLI fixtures and behavior tests.
 
 ## Development rules
 
@@ -63,7 +54,10 @@ uv run pytest tests/ -v
 
 ### Session management
 
-`src/session.rs` provides file-based exclusive locking (`SessionLock`) via `fs2` to prevent parallel Telegram connections. `get_client()` creates a `grammers_client::Client` using `SqliteSession` storage. The session file is `telegram_session.session`; lock file is `telegram_reader.lock`. **Only one process can use the Telegram session at a time.**
+`get_client()` returns an owner that keeps the canonical session sidecar locked
+through runner shutdown. Drop streams and clones, then await `client.shutdown()`.
+Never unlink the lock. See [ownership](docs/ownership.md) for migration and
+[recovery](docs/recovery.md) for consumer state and delivery guarantees.
 
 ### Library modules (`src/lib.rs`)
 
@@ -98,11 +92,11 @@ Bots (`sales_bot`, `credit_expert_bot`) use `teloxide` for the Telegram Bot API 
 
 ## Environment
 
-Required env vars: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE`. AI features need `OPENAI_API_KEY`. Bots need their `*_BOT_TOKEN` and MySQL creds. N8N features need `N8N_URL` and `N8N_API_KEY`. Session init: `cargo run -- init-session`.
+Required env vars: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE`. AI features need `OPENAI_API_KEY`. Bots need their `*_BOT_TOKEN` and MySQL creds. N8N features need `N8N_URL` and `N8N_API_KEY`. Session init: `cargo run --bin telegram_reader -- init-session`.
 
 ## Python (legacy) — do not use for new code
 
-Remaining Python surfaces: `chat_analysis`, `mcp_telegram_server.py` (currently broken due missing legacy helper modules), `ab_testing.py`, and `voice_utils.py`. Install deps: `uv sync`. Already migrated to Rust (`src/bin/<category>/`): `n8n_monitor`, `n8n_backup`, `sales_bot`, `credit_expert_bot`, `task_assistant_bot`, `devops_ai_bot`, `community_game_bot`, `ai_project_consultant`, `check_all_chats_tasks`, `collect_chat_ideas`, `load_messages_to_db`, and `sync_linear_tasks`.
+Remaining Python surfaces: `chat_analysis`, `mcp_telegram_server.py` (launcher for the packaged Rust-backed adapter), `ab_testing.py`, and `voice_utils.py`. Install deps: `uv sync`. Already migrated to Rust (`src/bin/<category>/`): `n8n_monitor`, `n8n_backup`, `sales_bot`, `credit_expert_bot`, `task_assistant_bot`, `devops_ai_bot`, `community_game_bot`, `ai_project_consultant`, `check_all_chats_tasks`, `collect_chat_ideas`, `load_messages_to_db`, and `sync_linear_tasks`.
 
 ## Codev methodology
 

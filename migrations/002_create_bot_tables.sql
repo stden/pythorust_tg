@@ -2,9 +2,9 @@
 -- Used by: sales_bot, community_game_bot, credit_expert_bot, and the A/B testing
 -- analytics (bot_experiments).
 --
--- sales_bot self-bootstraps these via MySqlLogger::ensure_tables() at startup.
--- community_game_bot and credit_expert_bot do NOT create tables themselves, so
--- apply this migration before running them:
+-- sales_bot and credit_expert_bot apply 002 and 003 at startup.
+-- Apply 002 before using community_game_bot. The standalone experiment
+-- managers use the bot_experiments statement below.
 --   mysql <db> < migrations/002_create_bot_tables.sql
 
 -- Telegram users seen by any bot (id = Telegram user id, set explicitly on insert).

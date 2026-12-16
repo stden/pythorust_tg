@@ -504,7 +504,7 @@ fn test_metrics_module_accessible() {
     use telegram_reader::metrics;
 
     // The metrics module should be accessible
-    let _ = metrics::spawn_metrics_server;
+    let _ = metrics::serve;
     let _ = metrics::record_command_start;
 }
 
@@ -532,4 +532,72 @@ fn test_prompt_load_returns_result() {
     let result = Prompt::Calculator.load();
     // We don't assert success since prompts/ dir might not exist in test env
     assert!(result.is_ok() || result.is_err());
+}
+
+#[tokio::test]
+async fn test_resolution_cli_requires_evidence_and_scopes_the_receipt() -> anyhow::Result<()> {
+    use std::{future::pending, process::Command, time::Duration};
+    use telegram_reader::queue::{DeliveryError, Queue};
+    use tokio::{sync::Notify, time::timeout};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("jobs.sqlite3");
+    let queue = Queue::open(&path, "sales_bot:23").await?;
+    queue.ingest(-1, 10, "new", "", None, None).await?;
+    let done = Notify::new();
+    let run = queue.run(
+        pending(),
+        |job| {
+            let signal = &done;
+            async move {
+                let result = job
+                    .effect("reply:0", async { Ok("text".into()) }, |_| async {
+                        Err(DeliveryError::Unknown("no confirmation".into()))
+                    })
+                    .await;
+                signal.notify_one();
+                result.map(drop)
+            }
+        },
+        async {
+            done.notified().await;
+            Ok(())
+        },
+    );
+    timeout(Duration::from_secs(3), run).await??;
+    let resolve = |account: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_telegram_reader"))
+            .current_dir(dir.path())
+            .env_clear()
+            .env("TELEGRAM_QUEUE_FILE", &path)
+            .args([
+                "resolve-delivery",
+                "--service",
+                "sales_bot",
+                "--account",
+                account,
+                "--job",
+                "1",
+                "--kind",
+                "reply:0",
+            ])
+            .args(args)
+            .output()
+    };
+    for args in [
+        vec![],
+        vec!["--confirmed", "0"],
+        vec!["--confirmed", "22", "--not-sent"],
+    ] {
+        assert!(!resolve("23", &args)?.status.success());
+    }
+    assert!(!resolve("24", &["--not-sent"])?.status.success());
+    let saved = resolve("23", &["--confirmed", "22"])?;
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert!(!resolve("23", &["--not-sent"])?.status.success());
+    Ok(())
 }

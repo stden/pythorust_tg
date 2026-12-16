@@ -21,9 +21,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use regex::Regex;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use crate::config::{ChatEntity, Config};
+
+mod transport;
 
 // ============================================================================
 // Text Processing Module (Phase 1)
@@ -351,7 +354,7 @@ pub struct Message {
 impl Message {
     fn __repr__(&self) -> String {
         let text_preview = if self.text.len() > 50 {
-            format!("{}...", &self.text[..50])
+            format!("{}...", crate::text::prefix_bytes(&self.text, 50))
         } else {
             self.text.clone()
         };
@@ -644,14 +647,23 @@ pub fn get_chat_metadata(messages: &[MessageData]) -> ChatMetadata {
     }
 }
 
-/// List configured chats from config.yml
-#[pyfunction]
-pub fn list_configured_chats(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let config = Config::new();
+fn chat_config(path: Option<PathBuf>) -> PyResult<Config> {
+    match path {
+        None => Ok(Config::new()),
+        Some(path) if !path.try_exists()? => Ok(Config::defaults()),
+        Some(path) => Config::load_from_file(path).map_err(PyRuntimeError::new_err),
+    }
+}
+
+/// List configured chats from config.yml, optionally at a specific path.
+#[pyfunction(signature = (config_path=None))]
+pub fn list_configured_chats(py: Python<'_>, config_path: Option<PathBuf>) -> PyResult<Py<PyAny>> {
+    let config = chat_config(config_path)?;
     let list = PyList::empty(py);
 
     for (name, entity) in &config.chats {
-        let target = ChatTarget::from((name.as_str(), entity));
+        let mut target = ChatTarget::from((name.as_str(), entity));
+        target.title = config.chat_titles.get(name).cloned();
         list.append(target.into_pyobject(py)?)?;
     }
 
@@ -659,9 +671,18 @@ pub fn list_configured_chats(py: Python<'_>) -> PyResult<Py<PyAny>> {
 }
 
 /// Resolve a chat name to ChatTarget.
+#[pyfunction(signature = (chat, config_path=None))]
+pub fn resolve_chat(chat: &str, config_path: Option<PathBuf>) -> PyResult<ChatTarget> {
+    let mut config = chat_config(config_path)?;
+    let mut target = resolve_chat_target(chat, || config.chats).map_err(PyRuntimeError::new_err)?;
+    target.title = config.chat_titles.remove(&target.name);
+    Ok(target)
+}
+
+/// The effective CLI message limit, including GitHub Actions overrides.
 #[pyfunction]
-pub fn resolve_chat(chat: &str) -> PyResult<ChatTarget> {
-    resolve_chat_target(chat, || Config::new().chats).map_err(PyRuntimeError::new_err)
+fn message_limit() -> usize {
+    Config::new().get_limit()
 }
 
 /// Resolve a chat name, `@username` or numeric ID; configured chats come from `load_chats`,
@@ -729,8 +750,10 @@ pub fn check_session() -> PyResult<bool> {
 
 /// Get session lock file path.
 #[pyfunction]
-pub fn get_lock_file_path() -> String {
-    crate::config::LOCK_FILE.to_string()
+pub fn get_lock_file_path() -> PyResult<String> {
+    crate::session::lock_file_path()
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
 /// Python module definition.
@@ -750,6 +773,9 @@ pub fn telegram_reader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_chat, m)?)?;
     m.add_function(wrap_pyfunction!(check_session, m)?)?;
     m.add_function(wrap_pyfunction!(get_lock_file_path, m)?)?;
+    m.add_function(wrap_pyfunction!(message_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::fetch_messages, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::send_message, m)?)?;
 
     // Text processing functions (Phase 1)
     m.add_function(wrap_pyfunction!(sanitize_filename, m)?)?;
@@ -843,12 +869,19 @@ mod tests {
 
         let repr = msg.__repr__();
         assert!(repr.contains("..."));
+        let unicode = Message {
+            text: format!("{}🙂", "я".repeat(24)),
+            ..msg
+        };
+        assert!(unicode
+            .__repr__()
+            .contains(&format!("{}...", "я".repeat(24))));
     }
 
     #[test]
     fn test_get_lock_file_path() {
-        let path = get_lock_file_path();
-        assert!(path.contains("lock"));
+        let path = get_lock_file_path().expect("lock path");
+        assert!(path.ends_with(".lock"));
     }
 
     // Text processing tests (Phase 1)

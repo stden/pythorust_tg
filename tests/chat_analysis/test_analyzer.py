@@ -92,7 +92,6 @@ async def test_analyze_chat_success(analyzer):
         assert len(md_files) == 1
 
 
-@pytest.mark.skip(reason="Consistently failing to catch ValueError for unknown reason")
 @pytest.mark.asyncio
 async def test_analyze_chat_no_messages(analyzer):
     chat_id = "empty_chat"
@@ -100,12 +99,14 @@ async def test_analyze_chat_no_messages(analyzer):
     mock_fetcher = MagicMock()
     mock_fetcher.get_messages = AsyncMock(return_value=[])
     mock_fetcher.__aenter__ = AsyncMock(return_value=mock_fetcher)
-    mock_fetcher.__aexit__ = AsyncMock()
+    # A truthy __aexit__ would suppress the analyzer's ValueError.
+    mock_fetcher.__aexit__ = AsyncMock(return_value=False)
 
     with patch("chat_analysis.analyzer.MessageFetcher", return_value=mock_fetcher):
-        with pytest.raises(ValueError) as excinfo:
+        with pytest.raises(ValueError, match="No messages found in chat 'empty_chat'"):
             await analyzer.analyze_chat(chat_id)
-        assert "No messages found" in str(excinfo.value)
+    mock_fetcher.format_messages_for_llm.assert_not_called()
+    assert not list(analyzer.config.output_dir.iterdir())
 
 
 def test_save_results_sanitization(analyzer):

@@ -28,6 +28,15 @@ pub enum Error {
     #[error("OpenAI API error: {0}")]
     OpenAiError(String),
 
+    #[error("Provider response error: {0}")]
+    ProviderError(String),
+
+    #[error("Provider rejected request: {0}")]
+    ProviderRejected(String),
+
+    #[error("Provider requested retry after {0:?}")]
+    RateLimited(std::time::Duration),
+
     #[error("Linear API error: {0}")]
     LinearError(String),
 

@@ -3,13 +3,11 @@
 //! This is the unified CLI interface for all Telegram operations.
 
 use clap::{Parser, Subcommand};
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Instant;
 use tracing_subscriber::EnvFilter;
 
-use telegram_reader::{commands, metrics};
-use tracing::warn;
+use telegram_reader::{commands, metrics, runtime::with_metrics_addr};
 
 #[derive(Parser)]
 #[command(name = "telegram_reader")]
@@ -26,6 +24,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Reconcile an unknown action only after inspecting the remote outcome
+    ResolveDelivery {
+        #[arg(long,value_parser=["autoanswer","linear","sales_bot","credit_expert_bot"])]
+        service: String,
+        #[arg(long)]
+        account: i64,
+        #[arg(long)]
+        job: i64,
+        /// Action key shown in the queue, e.g. reply:0 or issue
+        #[arg(long)]
+        kind: String,
+        /// Telegram message id or JSON receipt for a confirmed Linear issue
+        #[arg(
+            long,
+            required_unless_present = "not_sent",
+            conflicts_with = "not_sent"
+        )]
+        confirmed: Option<String>,
+        /// Assert that the action definitely never took effect, allowing retry
+        #[arg(long)]
+        not_sent: bool,
+    },
     /// Read chat messages and export to markdown
     Read {
         /// Chat name from config (e.g., chat_alpha, chat_beta, chat_gamma)
@@ -389,6 +409,7 @@ enum Commands {
 impl Commands {
     fn name(&self) -> &'static str {
         match self {
+            Commands::ResolveDelivery { .. } => "resolve-delivery",
             Commands::Read { .. } => "read",
             Commands::Tg { .. } => "tg",
             Commands::ListChats { .. } => "list_chats",
@@ -428,18 +449,11 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    if let Some(addr) = cli.metrics_addr.as_deref() {
-        match addr.parse::<SocketAddr>() {
-            Ok(socket) => metrics::spawn_metrics_server(socket),
-            Err(err) => warn!(%addr, "Invalid metrics address: {}", err),
-        }
-    }
-
     let command_name = cli.command.name();
     metrics::record_command_start(command_name);
     let start = Instant::now();
 
-    let result = execute_command(cli.command).await;
+    let result = with_metrics_addr(cli.metrics_addr.as_deref(), execute_command(cli.command)).await;
 
     metrics::record_command_result(command_name, start.elapsed(), result.is_ok());
 
@@ -448,6 +462,27 @@ async fn main() -> anyhow::Result<()> {
 
 async fn execute_command(command: Commands) -> anyhow::Result<()> {
     match command {
+        Commands::ResolveDelivery {
+            service,
+            account,
+            job,
+            kind,
+            confirmed,
+            ..
+        } => {
+            if let Some(value) = confirmed.as_deref() {
+                if kind == "issue" {
+                    let issue: telegram_reader::linear::CreatedIssue = serde_json::from_str(value)?;
+                    anyhow::ensure!(!issue.id.trim().is_empty(), "missing Linear issue id");
+                } else {
+                    anyhow::ensure!(value.parse::<i32>()? > 0, "invalid Telegram message id");
+                }
+            }
+            telegram_reader::runtime::open_queue(&service, account)
+                .await?
+                .resolve(job, &kind, confirmed.as_deref())
+                .await?;
+        }
         Commands::Read {
             chat,
             limit,
@@ -693,4 +728,34 @@ async fn execute_command(command: Commands) -> anyhow::Result<()> {
     Ok(())
 }
 
-// Commands are in src/commands/ directory
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn optional_metrics_failures_preserve_the_command_outcome() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied = taken.local_addr().unwrap().to_string();
+        for addr in [None, Some("bad address"), Some(&occupied)] {
+            let err = with_metrics_addr(addr, async {
+                tokio::task::yield_now().await;
+                Err::<(), _>(anyhow::anyhow!("command failed"))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), "command failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_command_completes_while_metrics_are_serving() {
+        let command = with_metrics_addr(Some("127.0.0.1:0"), async {
+            tokio::task::yield_now().await;
+            42
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), command)
+            .await
+            .expect("metrics blocked command completion");
+        assert_eq!(result, 42);
+    }
+}

@@ -45,10 +45,10 @@ impl ClaudeClient {
             ));
         }
 
-        let http = Client::builder()
+        let http = super::http::builder()
             .user_agent("telegram_reader/0.1.0")
             .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+            .map_err(|e| Error::ConnectionError(format!("HTTP client error: {}", e)))?;
 
         Ok(Self {
             http,
@@ -86,32 +86,32 @@ impl ClaudeClient {
             payload.system = Some(sys.to_string());
         }
 
-        let response = self
-            .http
-            .post(format!("{}/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("content-type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Claude request failed: {}", e)))?;
+        let response = super::http::CLAUDE
+            .request(
+                self.http
+                    .post(format!("{}/messages", self.base_url))
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header("content-type", "application/json")
+                    .json(&payload),
+            )
+            .await?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read response: {}", e)))?;
 
         if !status.is_success() {
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Claude error {}: {}",
                 status, text
             )));
         }
 
         let claude_response: ClaudeResponse = serde_json::from_str(&text).map_err(|e| {
-            Error::InvalidArgument(format!("Invalid Claude response: {} - {}", e, text))
+            Error::ProviderError(format!("Invalid Claude response: {} - {}", e, text))
         })?;
 
         claude_response
@@ -121,7 +121,7 @@ impl ClaudeClient {
                 ContentBlock::Text { text } => Some(text.clone()),
                 ContentBlock::Image { .. } => None,
             })
-            .ok_or_else(|| Error::InvalidArgument("Empty response from Claude".to_string()))
+            .ok_or_else(|| Error::ProviderError("Empty response from Claude".to_string()))
     }
 
     /// Image analysis.
@@ -171,32 +171,32 @@ impl ClaudeClient {
             system: None,
         };
 
-        let response = self
-            .http
-            .post(format!("{}/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("content-type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Claude request failed: {}", e)))?;
+        let response = super::http::CLAUDE
+            .request(
+                self.http
+                    .post(format!("{}/messages", self.base_url))
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header("content-type", "application/json")
+                    .json(&payload),
+            )
+            .await?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read response: {}", e)))?;
 
         if !status.is_success() {
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Claude Vision error {}: {}",
                 status, text
             )));
         }
 
         let claude_response: ClaudeResponse = serde_json::from_str(&text)
-            .map_err(|e| Error::InvalidArgument(format!("Invalid response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Invalid response: {}", e)))?;
 
         claude_response
             .content
@@ -205,7 +205,7 @@ impl ClaudeClient {
                 ContentBlock::Text { text } => Some(text.clone()),
                 ContentBlock::Image { .. } => None,
             })
-            .ok_or_else(|| Error::InvalidArgument("Empty response from Claude".to_string()))
+            .ok_or_else(|| Error::ProviderError("Empty response from Claude".to_string()))
     }
 
     /// Sales agent (uses a prompt from file).

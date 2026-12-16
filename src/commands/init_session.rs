@@ -95,7 +95,7 @@ async fn run_with_input(input: &mut (impl BufRead + Send)) -> Result<()> {
         user.username().unwrap_or("не указан"),
     );
 
-    Ok(())
+    client.shutdown().await
 }
 
 #[cfg(test)]

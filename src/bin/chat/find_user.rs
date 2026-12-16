@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use telegram_reader::chat::resolve_chat;
 use telegram_reader::config::{ChatEntity, Config};
 use telegram_reader::get_client;
-use telegram_reader::session::SessionLock;
 
 #[derive(Parser)]
 #[command(name = "find_user")]
@@ -36,7 +35,6 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let cli = Cli::parse();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let config = Config::new();

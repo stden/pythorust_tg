@@ -3,13 +3,12 @@
 //! Monitors chat for profanity, spam, and inappropriate content
 
 use crate::error::Result;
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::Client;
 use regex::Regex;
 use std::collections::HashSet;
-use tokio::signal;
 
 /// Russian profanity patterns (censored for safety)
 const PROFANITY_PATTERNS: &[&str] = &[
@@ -277,7 +276,6 @@ impl ProfanityFilter {
 
 /// Run moderation bot
 pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let filter = ProfanityFilter::new(&config.replacement);
@@ -288,9 +286,13 @@ pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
     let chat = crate::chat::find_chat(&client, chat_name).await?;
     let mut last_seen_id: Option<i32> = None;
 
+    let shutdown = crate::runtime::shutdown();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = signal::ctrl_c() => {
+            biased;
+            result = &mut shutdown => {
+                result.map_err(|error| crate::Error::Unknown(format!("Shutdown signal: {error}")))?;
                 println!("\n🛑 Останавливаю модератора...");
                 break;
             }
@@ -304,7 +306,7 @@ pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
         }
     }
 
-    Ok(())
+    client.shutdown().await
 }
 
 /// Warn about profanity in `msg` if it is new and incoming; remember the newest message seen.
@@ -372,7 +374,6 @@ fn sender_label(sender: Option<&Peer>) -> String {
 
 /// Analyze chat for profanity statistics
 pub async fn analyze(chat_name: &str, limit: usize) -> Result<ProfanityStats> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let chat = crate::chat::find_chat(&client, chat_name).await?;

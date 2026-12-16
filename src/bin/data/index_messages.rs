@@ -33,12 +33,12 @@ enum Commands {
         #[arg(long)]
         no_graph: bool,
 
-        /// Skip embedding generation
+        /// Require cached embeddings for all vectors (or use --no-vector)
         #[arg(long)]
         no_embeddings: bool,
 
         /// Qdrant URL
-        #[arg(long, env = "QDRANT_URL", default_value = "http://localhost:6333")]
+        #[arg(long, env = "QDRANT_URL", default_value = "http://localhost:6334")]
         qdrant_url: String,
     },
 
@@ -52,11 +52,11 @@ enum Commands {
         limit: u64,
 
         /// Filter by chat ID
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         chat_id: Option<i64>,
 
         /// Filter by sender ID
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         sender_id: Option<i64>,
 
         /// Only show outgoing messages
@@ -105,7 +105,7 @@ async fn main() -> Result<()> {
                 use_vector_db: !no_vector,
                 use_graph_db: !no_graph,
                 limit,
-                generate_embeddings: !no_embeddings,
+                generate_embeddings: !no_embeddings && !no_vector,
             };
 
             info!("Starting indexing with config:");
@@ -119,11 +119,12 @@ async fn main() -> Result<()> {
             println!("\n=== Indexing Results ===");
             for result in &results {
                 println!(
-                    "{}: {} messages, {} embeddings, {} vector, {} graph",
+                    "{}: {} messages, {} embeddings, {} vector writes, {} cached, {} graph",
                     result.chat_name,
                     result.messages_processed,
                     result.embeddings_generated,
                     result.vector_db_indexed,
+                    result.vector_db_reused,
                     result.graph_db_indexed
                 );
             }
@@ -215,6 +216,6 @@ fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len])
+        format!("{}...", telegram_reader::text::prefix_bytes(s, max_len))
     }
 }

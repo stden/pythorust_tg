@@ -50,10 +50,10 @@ impl GeminiClient {
             return Err(Error::InvalidArgument("GOOGLE_API_KEY пустой".to_string()));
         }
 
-        let http = Client::builder()
+        let http = super::http::builder()
             .user_agent("telegram_reader/0.1.0")
             .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+            .map_err(|e| Error::ConnectionError(format!("HTTP client error: {}", e)))?;
 
         Ok(Self {
             http,
@@ -103,36 +103,32 @@ impl GeminiClient {
             self.base_url, self.model, self.api_key
         );
 
-        let response = self
-            .http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Gemini request failed: {}", e)))?;
+        let response = super::http::GEMINI
+            .request(self.http.post(&url).json(&payload))
+            .await?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read response: {}", e)))?;
 
         if !status.is_success() {
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Gemini error {}: {}",
                 status, text
             )));
         }
 
         let gemini_response: GeminiResponse = serde_json::from_str(&text).map_err(|e| {
-            Error::InvalidArgument(format!("Invalid Gemini response: {} - {}", e, text))
+            Error::ProviderError(format!("Invalid Gemini response: {} - {}", e, text))
         })?;
 
         gemini_response
             .candidates
             .first()
             .and_then(first_text)
-            .ok_or_else(|| Error::InvalidArgument("Empty response from Gemini".to_string()))
+            .ok_or_else(|| Error::ProviderError("Empty response from Gemini".to_string()))
     }
 
     /// Image analysis.
@@ -172,35 +168,31 @@ impl GeminiClient {
             self.base_url, self.model, self.api_key
         );
 
-        let response = self
-            .http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Gemini request failed: {}", e)))?;
+        let response = super::http::GEMINI
+            .request(self.http.post(&url).json(&payload))
+            .await?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read response: {}", e)))?;
 
         if !status.is_success() {
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Gemini Vision error {}: {}",
                 status, text
             )));
         }
 
         let gemini_response: GeminiResponse = serde_json::from_str(&text)
-            .map_err(|e| Error::InvalidArgument(format!("Invalid response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Invalid response: {}", e)))?;
 
         gemini_response
             .candidates
             .first()
             .and_then(first_text)
-            .ok_or_else(|| Error::InvalidArgument("Empty response from Gemini".to_string()))
+            .ok_or_else(|| Error::ProviderError("Empty response from Gemini".to_string()))
     }
 
     /// Sales agent (uses a prompt from file).

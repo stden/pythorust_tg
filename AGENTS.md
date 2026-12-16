@@ -8,14 +8,40 @@ Automation Toolkit. It is intentionally *not* a copy of the README.
 - **This file** → the current architecture map, the reorganization plan, and
   the status log of structural changes.
 
-> Audit date: 2026-06-20. The plan below was produced from a 4-dimension
-> repository audit (Rust/Cargo, Python legacy, docs/root clutter,
-> build/CI/test/data) with an adversarial verification pass on every
-> non-trivial move.
+## 1. Architecture and checks (2026-12-14)
 
----
+- `crates/telegram-core` has no runtime dependencies. Keep canonical Telegram
+  identity, Unicode limits and pure rules here. Use signed dialog IDs.
+- `crates/telegram-queue` owns SQLite ingestion, claims, leases, retries,
+  saved responses and action receipts. Its tests require no Telegram client,
+  MySQL, Python or Kubernetes. Keep network calls outside transactions.
+- The root package composes transport, storage and provider adapters with
+  the CLI and 52 specialized binaries. The default features retain all 53.
+  `kubernetes` enables `k8s_dash`, `remote-index` enables `index_messages`
+  and remote stores, and `python` enables PyO3. Maturin selects Python alone.
+  The shared application still links the Telegram, HTTP and SQL stacks.
+- See [recovery](docs/recovery.md) for MTProto history reconciliation,
+  Bot API acknowledgement, bot history and operator resolution. Preserve
+  per-chat order and the fence on uncertain writes. Review [ownership](docs/ownership.md)
+  before changing session locks, privileged commands or shutdown.
+- [Indexing](docs/indexing.md) covers the v2 archive and remote indexes,
+  incremental writes and local snapshots. Keep schema changes in versioned
+  migrations. Avoid assigning ambiguous old rows to an account.
 
-## 1. Architecture snapshot (current)
+```sh
+cargo test --locked -p telegram-core -p telegram-queue
+cargo build --locked --no-default-features --bin telegram_reader
+cargo tree --locked -p telegram_reader --no-default-features -e normal --depth 1
+cargo fmt --all -- --check
+cargo nextest run --locked --workspace --all-features
+cargo test --locked --workspace --doc --all-features
+```
+
+[CI commands](docs/github-actions-performance.md) cover Clippy, opt-in
+database contracts and coverage. [Wheel checks](docs/python-contract.md)
+use the installed extension, real MCP stdio and offline executable fixtures.
+[Verification record](docs/reliability-checklist.md) lists measured results and
+limitations. Sections 2–4 below describe the historical June audit.
 
 ```
 telegram_reader (Rust crate: lib + cdylib)
@@ -36,7 +62,7 @@ Python (legacy-only, migrated to Rust over time)
 ├── integrations/         AI client wrappers — ACTIVELY TESTED (pytest/behave)
 ├── chat_analysis/        legacy analyzer (analyzer/fetcher/llm_*/models/...)
 ├── python/telegram_reader/   maturin/PyO3 package shim
-├── mcp_telegram_server.py    MCP server (⚠ currently broken — see §2)
+├── mcp_telegram_server.py    launcher for telegram_reader.mcp (Rust-backed)
 └── (root scripts, mostly already migrated)
 
 Meta
@@ -44,17 +70,15 @@ Meta
 ├── features/             behave BDD suites
 ├── tests/                Rust integration + Python pytest + Playwright (mixed)
 ├── benches/              Rust criterion (config, export, lightrag, moderation, serialization, text_processing) + a stray .py
-├── migrations/           SQL migrations: viral questions + bot tables
+├── migrations/           MySQL and SQLite schema migrations
 └── .github/, .githooks/, scripts/
 ```
 
-**Core pattern (keep it):** binaries in `src/bin/<category>/` are thin
-wrappers; logic lives in `src/commands/` and the library modules. This is a
-sound DRY layout — no change planned.
+Keep command-line parsing in entry points. Prefer shared services for
+stateful behavior. Several bots still contain substantial logic, so include
+binary tests and coverage when changing them.
 
----
-
-## 2. Audit findings (the "why")
+## 2. Historical audit findings (June 2026)
 
 ### Confirmed structural problems
 | # | Area | Problem | Severity |
@@ -77,7 +101,7 @@ sound DRY layout — no change planned.
 
 ## 3. Reorganization plan
 
-### Phase 1 — safe, reversible, zero behavior change *(execute now)*
+### Phase 1 — safe, reversible, zero behavior change *(historical)*
 - ~~**P1-a (F1)** Remove empty stub dirs.~~ Void — see F1.
 - **P1-b (F2)** Rewrite `Cargo.toml`: all 53 Cargo bin targets (main CLI +
   52 specialized `src/bin/<category>/` entries) grouped by category & sorted;
@@ -177,14 +201,11 @@ When a structural change here affects protocol docs, update them in the same pas
   `Community` variants (communities are skipped wherever a command filters
   chats), `UpdatesConfiguration` moved to grammers-mtsender, and the updates
   channel is bounded (100 by default; overflow is dropped with a warning).
-- rust-toolchain.toml selects stable Rust (1.99.0 during verification), since the
-  former local native-pgo 1.95 compiler cannot build the updated dependency graph.
-- CI uses Cargo --locked and uv --frozen. The old ignore rules for both lockfiles
-  were removed.
-- The legacy MCP server uses the MCP 2 SDK API, but still needs the previously
-  deleted telegram_session and chat_export_utils modules for live operation.
-- Behave still imports the deleted ai_project_consultant module. The Playwright
-  example fixtures also contain an invalid hostname and outdated page selectors.
+- `rust-toolchain.toml` and CI select Rust 1.100.1. Use Cargo with
+  `--locked` and uv with `--frozen`. Cargo currently reports a future
+  incompatibility warning from upstream `proc-macro-error2 2.0.1`.
+- MCP uses the native adapter. Behave runs the consultant executable.
+  Browser example fixtures are independent of these offline checks.
 
 ## 7. Dependency upgrade log (2026-06)
 - **Python (pyproject.toml):** all floors bumped to PyPI latest. The

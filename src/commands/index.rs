@@ -2,21 +2,21 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::Client;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info};
 
 use crate::analysis::{
     embeddings::EmbeddingService,
     graph_db::GraphStore,
-    models::{AnalyzedMessage, ChatNode, UserNode},
+    metrics::{Pending, LATENCY, ROWS},
+    models::AnalyzedMessage,
     vector_db::VectorStore,
 };
 use crate::chat::resolve_chat;
 use crate::config::{ChatEntity, Config};
-use crate::session::SessionLock;
 use crate::{get_client, KNOWN_SENDERS};
 
 /// Index configuration
@@ -37,7 +37,7 @@ impl Default for IndexConfig {
     fn default() -> Self {
         Self {
             qdrant_url: std::env::var("QDRANT_URL")
-                .unwrap_or_else(|_| "http://localhost:6333".to_string()),
+                .unwrap_or_else(|_| "http://localhost:6334".to_string()),
             use_vector_db: true,
             use_graph_db: true,
             limit: 1000,
@@ -46,96 +46,109 @@ impl Default for IndexConfig {
     }
 }
 
-/// Index messages from a chat to databases
-pub async fn index_chat(
-    client: &Client,
-    chat_entity: &ChatEntity,
-    chat_name: &str,
-    config: &IndexConfig,
-) -> Result<IndexResult> {
-    info!("Indexing chat: {}", chat_name);
-
-    let peer = resolve_chat(client, chat_entity).await?;
-    let chat_id: i64 = peer.id().to_string().parse().unwrap_or(0);
-    let mut messages_iter = client.iter_messages(crate::chat::peer_ref(&peer).await?);
-
-    // Collect messages
-    let mut analyzed_messages = Vec::new();
-
-    while let Some(message) = messages_iter.next().await? {
-        if analyzed_messages.len() >= config.limit {
-            break;
-        }
-
-        if let Some(analyzed) = analyze_message(&message, chat_name, chat_id).await {
-            analyzed_messages.push(analyzed);
-        }
-    }
-
-    info!(
-        "Collected {} messages from {}",
-        analyzed_messages.len(),
-        chat_name
-    );
-
-    Ok(index_collected(analyzed_messages, chat_name, config).await)
+/// Initialize each selected pool and schema once, independently of other stores.
+struct Targets {
+    vector: Option<Result<VectorStore>>,
+    graph: Option<Result<GraphStore>>,
+    embeddings: Option<Result<EmbeddingService>>,
 }
 
-/// Embed and store collected messages as `config` asks; failures are logged, not returned.
-async fn index_collected(
-    mut analyzed_messages: Vec<AnalyzedMessage>,
-    chat_name: &str,
+async fn connect_vector(url: &str) -> Result<VectorStore> {
+    let store = VectorStore::new(url).await?;
+    store.init_collection().await?;
+    Ok(store)
+}
+
+impl Targets {
+    async fn connect(config: &IndexConfig) -> Self {
+        let vector = if config.use_vector_db {
+            Some(connect_vector(&config.qdrant_url).await)
+        } else {
+            None
+        };
+        let graph = if config.use_graph_db {
+            Some(
+                async {
+                    let store = GraphStore::from_env().await?;
+                    store.init_schema().await?;
+                    Ok(store)
+                }
+                .await,
+            )
+        } else {
+            None
+        };
+        let embeddings =
+            (config.generate_embeddings && config.use_vector_db).then(EmbeddingService::new);
+        Self {
+            vector,
+            graph,
+            embeddings,
+        }
+    }
+}
+
+pub async fn index_chat(
+    client: &Client,
+    entity: &ChatEntity,
+    name: &str,
     config: &IndexConfig,
+) -> Result<IndexResult> {
+    let peer = resolve_chat(client, entity).await?;
+    let account = client.get_me().await?.raw.id();
+    let messages = collect_chat(client, &peer, name, account, config.limit).await?;
+    let targets = Targets::connect(config).await;
+    let result = index_collected(messages, name, &targets).await;
+    if !result.failures.is_empty() {
+        return Err(IndexFailure(vec![result]).into());
+    }
+    Ok(result)
+}
+
+async fn collect_chat(
+    client: &Client,
+    peer: &Peer,
+    name: &str,
+    account: i64,
+    limit: usize,
+) -> Result<Vec<AnalyzedMessage>> {
+    let chat_id = peer
+        .id()
+        .bot_api_dialog_id()
+        .context("missing Telegram dialog id")?;
+    let mut iter = client.iter_messages(crate::chat::peer_ref(peer).await?);
+    let mut messages = Vec::new();
+    while messages.len() < limit {
+        let Some(message) = iter.next().await? else {
+            break;
+        };
+        if let Some(analyzed) = analyze_message(&message, name, chat_id).await {
+            messages.push(analyzed.for_account(account));
+        }
+    }
+    Ok(messages)
+}
+
+async fn index_collected(
+    messages: Vec<AnalyzedMessage>,
+    name: &str,
+    targets: &Targets,
 ) -> IndexResult {
-    let user_stats = user_stats_for(&analyzed_messages);
-
-    let mut result = IndexResult {
-        chat_name: chat_name.to_string(),
-        messages_processed: analyzed_messages.len(),
-        embeddings_generated: 0,
-        vector_db_indexed: 0,
-        graph_db_indexed: 0,
-    };
-
-    // Generate embeddings if enabled
-    if config.generate_embeddings && !analyzed_messages.is_empty() {
-        match generate_embeddings(&mut analyzed_messages).await {
-            Ok(count) => {
-                result.embeddings_generated = count;
-                info!("Generated {} embeddings", count);
+    let mut result = IndexResult::new(name, &messages);
+    if let Some(vector) = &targets.vector {
+        match vector {
+            Ok(store) => {
+                index_vectors(&messages, store, targets.embeddings.as_ref(), &mut result).await
             }
-            Err(e) => {
-                warn!("Failed to generate embeddings: {}", e);
-            }
+            Err(e) => result.failed("qdrant", e),
         }
     }
-
-    // Index to vector database
-    if config.use_vector_db {
-        match index_to_vector_db(&config.qdrant_url, &analyzed_messages).await {
-            Ok(count) => {
-                result.vector_db_indexed = count;
-                info!("Indexed {} messages to Qdrant", count);
-            }
-            Err(e) => {
-                error!("Failed to index to vector DB: {}", e);
-            }
+    if let Some(graph) = &targets.graph {
+        match graph {
+            Ok(store) => index_graph(&messages, store, &mut result).await,
+            Err(e) => result.failed("neo4j", e),
         }
     }
-
-    // Index to graph database
-    if config.use_graph_db {
-        match index_to_graph_db(&analyzed_messages, &user_stats, chat_name).await {
-            Ok(count) => {
-                result.graph_db_indexed = count;
-                info!("Indexed {} messages to Neo4j", count);
-            }
-            Err(e) => {
-                error!("Failed to index to graph DB: {}", e);
-            }
-        }
-    }
-
     result
 }
 
@@ -162,7 +175,7 @@ async fn analyze_message(
     chat_name: &str,
     chat_id: i64,
 ) -> Option<AnalyzedMessage> {
-    if message.text().is_empty() {
+    if message.text().trim().is_empty() {
         return None; // Skip media-only messages for now
     }
 
@@ -178,7 +191,7 @@ fn analyzed_from(
     chat_id: i64,
 ) -> AnalyzedMessage {
     let text = message.text();
-    let sender_id: i64 = sender.id().to_string().parse().unwrap_or(0);
+    let sender_id = sender.id().bot_api_dialog_id_unchecked();
     let sender_name: String = match KNOWN_SENDERS.get(&sender_id) {
         Some(name) => name.to_string(),
         None => sender.name().unwrap_or("Unknown").to_string(),
@@ -195,6 +208,22 @@ fn analyzed_from(
     );
 
     analyzed.is_outgoing = message.outgoing();
+    analyzed.source_version = message
+        .edit_date()
+        .unwrap_or_else(|| message.date())
+        .as_second();
+    if let Some(reactions) = crate::analysis::archive::reactions(message) {
+        analyzed.reactions_observed = true;
+        analyzed.reaction_count = reactions.iter().map(|(_, n)| (*n).max(0) as u32).sum();
+        analyzed.reactions = reactions.into_iter().map(|(name, _)| name).collect();
+    }
+    if let Some(grammers_tl_types::enums::MessageReplyHeader::Header(header)) =
+        message.reply_header()
+    {
+        analyzed.reply_chat_id = header
+            .reply_to_peer_id
+            .and_then(|id| grammers_session::types::PeerId::from(id).bot_api_dialog_id());
+    }
 
     // Extract reply info
     if let Some(reply) = message.reply_to_message_id() {
@@ -290,81 +319,149 @@ fn estimate_sentiment(text: &str) -> f32 {
     score.clamp(-1.0, 1.0)
 }
 
-/// Generate embeddings for messages
-async fn generate_embeddings(messages: &mut [AnalyzedMessage]) -> Result<usize> {
-    let embedding_service = EmbeddingService::new()?;
-    embed_messages(&embedding_service, messages).await
+trait VectorIndex {
+    async fn changes(&self, batch: &[AnalyzedMessage]) -> Result<Vec<AnalyzedMessage>>;
+    async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize>;
 }
 
-/// Attach embeddings from `embedding_service` to `messages`; returns how many got one.
+impl VectorIndex for VectorStore {
+    async fn changes(&self, batch: &[AnalyzedMessage]) -> Result<Vec<AnalyzedMessage>> {
+        self.changes(batch).await
+    }
+    async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize> {
+        self.upsert_messages(batch).await
+    }
+}
+
+trait GraphIndex {
+    async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize>;
+}
+
+impl GraphIndex for GraphStore {
+    async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize> {
+        self.upsert_messages(batch).await
+    }
+}
+
 async fn embed_messages(
-    embedding_service: &EmbeddingService,
+    service: &EmbeddingService,
     messages: &mut [AnalyzedMessage],
 ) -> Result<usize> {
-    // Batch texts for embedding
-    let texts: Vec<String> = messages.iter().map(|m| m.text.clone()).collect();
+    let missing: Vec<_> = messages
+        .iter_mut()
+        .filter(|m| m.embedding.is_none() && !m.text.trim().is_empty())
+        .collect();
+    let texts: Vec<_> = missing.iter().map(|m| m.text.clone()).collect();
+    let vectors = service.embed_batch(&texts).await?;
+    ensure!(
+        vectors.len() == missing.len(),
+        "incomplete embedding response"
+    );
+    for (msg, vector) in missing.into_iter().zip(vectors) {
+        msg.embedding = Some(vector);
+    }
+    Ok(texts.len())
+}
 
-    // Process in batches of 100
-    let mut count = 0;
-    for (chunk_idx, chunk) in texts.chunks(100).enumerate() {
-        debug!("Processing embedding batch {}", chunk_idx + 1);
-
-        let embeddings = embedding_service.embed_batch(chunk).await?;
-
-        for (i, embedding) in embeddings.into_iter().enumerate() {
-            let msg_idx = chunk_idx * 100 + i;
-            if msg_idx < messages.len() && !embedding.is_empty() {
-                messages[msg_idx].embedding = Some(embedding);
-                count += 1;
+async fn index_vectors(
+    messages: &[AnalyzedMessage],
+    store: &impl VectorIndex,
+    service: Option<&Result<EmbeddingService>>,
+    result: &mut IndexResult,
+) {
+    let _timer = LATENCY.with_label_values(&["qdrant"]).start_timer();
+    let mut pending = Pending::new("qdrant", messages.len());
+    for batch in messages.chunks(100) {
+        let mut changed = match store.changes(batch).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                result.failed("qdrant", &e);
+                break;
+            }
+        };
+        let current = batch.len() - changed.len();
+        let misses = changed.iter().filter(|m| m.embedding.is_none()).count();
+        let hits = batch.len() - misses;
+        result.vector_db_reused += current;
+        result.embedding_cache_hits += hits;
+        pending.done(current);
+        ROWS.with_label_values(&["embedding_cache", "hit"])
+            .inc_by(hits as u64);
+        ROWS.with_label_values(&["embedding_cache", "miss"])
+            .inc_by(misses as u64);
+        if changed.is_empty() {
+            continue;
+        }
+        if misses > 0 {
+            let embedder = match service {
+                Some(Ok(s)) => s,
+                Some(Err(e)) => {
+                    result.failed("embedding", e);
+                    break;
+                }
+                None => {
+                    result.failed("embedding",&anyhow::anyhow!("uncached vectors require embeddings, remove --no-embeddings or use --no-vector"));
+                    break;
+                }
+            };
+            match embed_messages(embedder, &mut changed).await {
+                Ok(count) => result.embeddings_generated += count,
+                Err(e) => {
+                    result.failed("embedding", &e);
+                    break;
+                }
+            }
+        }
+        match store.write(&changed).await {
+            Ok(n) => {
+                result.vector_db_indexed += n;
+                pending.done(n);
+                ROWS.with_label_values(&["qdrant", "confirmed"])
+                    .inc_by(n as u64);
+                if n != changed.len() {
+                    result.failed(
+                        "qdrant",
+                        &anyhow::anyhow!("incomplete batch acknowledgement"),
+                    );
+                    break;
+                }
+            }
+            Err(e) => {
+                result.failed("qdrant", &e);
+                break;
             }
         }
     }
-
-    Ok(count)
 }
 
-/// Index messages to Qdrant
-async fn index_to_vector_db(url: &str, messages: &[AnalyzedMessage]) -> Result<usize> {
-    let store = VectorStore::new(url).await?;
-    store.init_collection().await?;
-    store.upsert_messages(messages).await
-}
-
-/// Index messages to Neo4j
-async fn index_to_graph_db(
+async fn index_graph(
     messages: &[AnalyzedMessage],
-    user_stats: &HashMap<i64, UserStats>,
-    chat_name: &str,
-) -> Result<usize> {
-    let store = GraphStore::from_env().await?;
-    store.init_schema().await?;
-
-    // Upsert chat
-    let chat = ChatNode {
-        chat_id: messages.first().map(|m| m.chat_id).unwrap_or(0),
-        name: chat_name.to_string(),
-        chat_type: "group".to_string(),
-        message_count: messages.len() as u32,
-        participant_count: user_stats.len() as u32,
-    };
-    store.upsert_chat(&chat).await?;
-
-    // Upsert users
-    for (user_id, stats) in user_stats {
-        let user = UserNode {
-            user_id: *user_id,
-            name: stats.name.clone(),
-            username: None,
-            message_count: stats.message_count,
-            reactions_received: stats.reactions_received,
-            avg_sentiment: None,
-            active_chats: vec![chat.chat_id],
-        };
-        store.upsert_user(&user).await?;
+    store: &impl GraphIndex,
+    result: &mut IndexResult,
+) {
+    let _timer = LATENCY.with_label_values(&["neo4j"]).start_timer();
+    let mut pending = Pending::new("neo4j", messages.len());
+    for batch in messages.chunks(100) {
+        match store.write(batch).await {
+            Ok(n) => {
+                result.graph_db_indexed += n;
+                pending.done(n);
+                ROWS.with_label_values(&["neo4j", "confirmed"])
+                    .inc_by(n as u64);
+                if n != batch.len() {
+                    result.failed(
+                        "neo4j",
+                        &anyhow::anyhow!("incomplete batch acknowledgement"),
+                    );
+                    break;
+                }
+            }
+            Err(e) => {
+                result.failed("neo4j", &e);
+                break;
+            }
+        }
     }
-
-    // Upsert messages
-    store.upsert_messages(messages).await
 }
 
 struct UserStats {
@@ -373,37 +470,84 @@ struct UserStats {
     reactions_received: u32,
 }
 
-/// Result of indexing operation
 #[derive(Debug)]
+pub struct StageFailure {
+    pub stage: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
 pub struct IndexResult {
     pub chat_name: String,
     pub messages_processed: usize,
     pub embeddings_generated: usize,
+    pub embedding_cache_hits: usize,
     pub vector_db_indexed: usize,
+    pub vector_db_reused: usize,
     pub graph_db_indexed: usize,
+    pub failures: Vec<StageFailure>,
 }
 
-/// Index all configured chats
-pub async fn index_all_chats(config: &IndexConfig) -> Result<Vec<IndexResult>> {
-    let app_config = Config::new();
-    let _lock = SessionLock::acquire()?;
-    let client = get_client().await?;
-
-    let mut results = Vec::new();
-
-    for (name, entity) in &app_config.chats {
-        match index_chat(&client, entity, name, config).await {
-            Ok(result) => {
-                info!("Successfully indexed {}: {:?}", name, result);
-                results.push(result);
-            }
-            Err(e) => {
-                error!("Failed to index {}: {}", name, e);
-            }
+impl IndexResult {
+    fn new(name: &str, messages: &[AnalyzedMessage]) -> Self {
+        let stats = user_stats_for(messages);
+        debug!(
+            senders = stats.len(),
+            unnamed = stats.values().filter(|s| s.name.is_empty()).count(),
+            "indexing collected messages"
+        );
+        Self {
+            chat_name: name.to_owned(),
+            messages_processed: messages.len(),
+            ..Default::default()
         }
     }
 
+    fn failed(&mut self, stage: &'static str, error: &anyhow::Error) {
+        ROWS.with_label_values(&[stage, "failed"]).inc();
+        self.failures.push(StageFailure {
+            stage,
+            message: format!("{error:#}"),
+        });
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Required indexing stage failed. Confirmed progress: {0:?}")]
+pub struct IndexFailure(pub Vec<IndexResult>);
+
+fn checked(results: Vec<IndexResult>) -> Result<Vec<IndexResult>> {
+    if results.iter().any(|r| !r.failures.is_empty()) {
+        return Err(IndexFailure(results).into());
+    }
     Ok(results)
+}
+
+/// Finish independent destinations and chats, then fail with the full progress report.
+pub async fn index_all_chats(config: &IndexConfig) -> Result<Vec<IndexResult>> {
+    let app_config = Config::new();
+    let client = get_client().await?;
+    let account = client.get_me().await?.raw.id();
+    let targets = Targets::connect(config).await;
+    let mut results = Vec::new();
+    for (name, entity) in &app_config.chats {
+        let collected = async {
+            let peer = resolve_chat(&client, entity).await?;
+            collect_chat(&client, &peer, name, account, config.limit).await
+        }
+        .await;
+        let result = match collected {
+            Ok(messages) => index_collected(messages, name, &targets).await,
+            Err(e) => {
+                let mut failed = IndexResult::new(name, &[]);
+                failed.failed("telegram", &e);
+                failed
+            }
+        };
+        info!(?result, "index progress");
+        results.push(result);
+    }
+    checked(results)
 }
 
 /// Search similar messages using vector DB
@@ -412,7 +556,7 @@ pub async fn search_similar(query: &str, limit: u64) -> Result<Vec<AnalyzedMessa
     let query_embedding = embedding_service.embed(query).await?;
 
     let qdrant_url =
-        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6333".to_string());
+        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6334".to_string());
 
     let store = VectorStore::new(&qdrant_url).await?;
     let results = store.search(query_embedding, limit, None).await?;
@@ -494,6 +638,7 @@ mod tests {
             embeddings_generated: 50,
             vector_db_indexed: 100,
             graph_db_indexed: 100,
+            ..Default::default()
         };
         let debug = format!("{:?}", result);
         assert!(debug.contains("Test"));
@@ -645,7 +790,7 @@ mod tests {
         let result = index_collected(
             vec![analyzed(1, "Ann", "a"), analyzed(2, "Bob", "b")],
             "Chat",
-            &offline_config(),
+            &Targets::connect(&offline_config()).await,
         )
         .await;
 
@@ -657,7 +802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_index_collected_logs_embedding_and_qdrant_failures() {
+    async fn test_index_collected_reports_required_qdrant_failure() {
         let _no_key = WithoutOpenAiKey::new();
         let config = IndexConfig {
             use_vector_db: true,
@@ -665,7 +810,13 @@ mod tests {
             ..offline_config()
         };
 
-        let result = index_collected(vec![analyzed(1, "Ann", "a")], "Chat", &config).await;
+        let result = index_collected(
+            vec![analyzed(1, "Ann", "a")],
+            "Chat",
+            &Targets::connect(&config).await,
+        )
+        .await;
+        assert_eq!(result.failures[0].stage, "qdrant");
 
         assert_eq!(result.messages_processed, 1);
         assert_eq!(result.embeddings_generated, 0);
@@ -713,10 +864,66 @@ mod tests {
 
     #[tokio::test]
     async fn test_index_to_vector_db_reports_unreachable_qdrant() {
-        let messages = [analyzed(1, "Ann", "a")];
+        assert!(connect_vector(&unreachable_url()).await.is_err());
+    }
 
-        assert!(index_to_vector_db(&unreachable_url(), &messages)
-            .await
-            .is_err());
+    struct FaultyStore;
+
+    impl VectorIndex for FaultyStore {
+        async fn changes(&self, batch: &[AnalyzedMessage]) -> Result<Vec<AnalyzedMessage>> {
+            Ok(batch
+                .iter()
+                .filter(|m| m.telegram_id != 0)
+                .cloned()
+                .collect())
+        }
+        async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize> {
+            if batch[0].telegram_id >= 100 {
+                anyhow::bail!("second batch offline");
+            }
+            Ok(batch.len())
+        }
+    }
+
+    impl GraphIndex for FaultyStore {
+        async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize> {
+            Ok(batch.len())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_partial_failure_keeps_confirmed_batches_and_independent_destination() {
+        let messages: Vec<_> = (0..201)
+            .map(|id| {
+                let mut msg = analyzed(1, "Ann", "text");
+                msg.telegram_id = id;
+                msg.embedding = Some(vec![0.1]);
+                msg.for_account(9)
+            })
+            .collect();
+        let mut result = IndexResult::new("source", &messages);
+        index_vectors(&messages, &FaultyStore, None, &mut result).await;
+        index_graph(&messages, &FaultyStore, &mut result).await;
+        let err = checked(vec![result])
+            .unwrap_err()
+            .downcast::<IndexFailure>()
+            .unwrap();
+        let report = &err.0[0];
+        assert_eq!(report.failures[0].stage, "qdrant");
+        assert!(report.failures[0].message.contains("offline"));
+        assert_eq!(report.vector_db_indexed, 99);
+        assert_eq!(report.vector_db_reused, 1);
+        assert_eq!(report.graph_db_indexed, 201);
+        assert_eq!(report.embeddings_generated, 0);
+    }
+
+    #[tokio::test]
+    async fn test_uncached_embedding_required_but_disabled() {
+        let messages = [analyzed(8, "Ann", "note")];
+        let mut result = IndexResult::new("source", &messages);
+        index_vectors(&messages, &FaultyStore, None, &mut result).await;
+        assert_eq!(result.failures[0].stage, "embedding");
+        assert_eq!(result.vector_db_indexed, 0);
+        assert!(checked(vec![result]).is_err());
     }
 }

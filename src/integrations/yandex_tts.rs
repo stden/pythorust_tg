@@ -117,9 +117,9 @@ impl YandexTTSClient {
             ));
         }
 
-        let http = Client::builder()
+        let http = super::http::builder()
             .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+            .map_err(|e| Error::ConnectionError(format!("HTTP client error: {}", e)))?;
 
         Ok(Self {
             http,
@@ -143,9 +143,9 @@ impl YandexTTSClient {
             ));
         }
 
-        let http = Client::builder()
+        let http = super::http::builder()
             .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+            .map_err(|e| Error::ConnectionError(format!("HTTP client error: {}", e)))?;
 
         Ok(Self {
             http,
@@ -197,19 +197,20 @@ impl YandexTTSClient {
         params.insert("format", format.as_str().to_string());
         params.insert("folderId", self.folder_id.clone());
 
-        let response = self
-            .http
-            .post(&self.tts_url)
-            .header("Authorization", self.get_auth_header())
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Yandex TTS request failed: {}", e)))?;
+        let response = super::http::YANDEX
+            .send(
+                "Yandex TTS",
+                self.http
+                    .post(&self.tts_url)
+                    .header("Authorization", self.get_auth_header())
+                    .form(&params),
+            )
+            .await?;
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Yandex TTS error {}: {}",
                 status, text
             )));
@@ -218,15 +219,15 @@ impl YandexTTSClient {
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read audio: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read audio: {}", e)))?;
 
         let mut file = File::create(output_path)
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to create file: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to create file: {}", e)))?;
 
         file.write_all(&bytes)
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to write file: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to write file: {}", e)))?;
 
         Ok(())
     }
@@ -240,37 +241,38 @@ impl YandexTTSClient {
     ) -> Result<String> {
         let audio_data = tokio::fs::read(audio_path)
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read audio file: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read audio file: {}", e)))?;
 
-        let response = self
-            .http
-            .post(&self.stt_url)
-            .header("Authorization", self.get_auth_header())
-            .query(&[
-                ("lang", language),
-                ("topic", topic.as_str()),
-                ("folderId", &self.folder_id),
-            ])
-            .body(audio_data)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Yandex STT request failed: {}", e)))?;
+        let response = super::http::YANDEX
+            .send(
+                "Yandex STT",
+                self.http
+                    .post(&self.stt_url)
+                    .header("Authorization", self.get_auth_header())
+                    .query(&[
+                        ("lang", language),
+                        ("topic", topic.as_str()),
+                        ("folderId", &self.folder_id),
+                    ])
+                    .body(audio_data),
+            )
+            .await?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read response: {}", e)))?;
 
         if !status.is_success() {
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Yandex STT error {}: {}",
                 status, text
             )));
         }
 
         let result: STTResponse = serde_json::from_str(&text)
-            .map_err(|e| Error::InvalidArgument(format!("Invalid STT response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Invalid STT response: {}", e)))?;
 
         Ok(result.result.unwrap_or_default())
     }
@@ -289,19 +291,20 @@ impl YandexTTSClient {
         params.insert("format", "mp3".to_string());
         params.insert("folderId", self.folder_id.clone());
 
-        let response = self
-            .http
-            .post(&self.tts_url)
-            .header("Authorization", self.get_auth_header())
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Yandex TTS request failed: {}", e)))?;
+        let response = super::http::YANDEX
+            .send(
+                "Yandex TTS",
+                self.http
+                    .post(&self.tts_url)
+                    .header("Authorization", self.get_auth_header())
+                    .form(&params),
+            )
+            .await?;
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Yandex TTS error {}: {}",
                 status, text
             )));
@@ -310,15 +313,15 @@ impl YandexTTSClient {
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read audio: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read audio: {}", e)))?;
 
         let mut file = File::create(output_path)
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to create file: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to create file: {}", e)))?;
 
         file.write_all(&bytes)
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to write file: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to write file: {}", e)))?;
 
         Ok(())
     }

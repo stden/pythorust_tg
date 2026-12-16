@@ -15,7 +15,9 @@ pub mod download_user_chat;
 pub mod export;
 pub mod export_chats_mysql;
 pub mod hunt;
+#[cfg(feature = "remote-index")]
 pub mod index;
+mod ingestion;
 pub mod init_session;
 pub mod lightrag;
 pub mod like;
@@ -28,6 +30,7 @@ pub mod n8n;
 mod peer_info;
 pub mod react;
 pub mod read;
+#[cfg(feature = "remote-index")]
 pub mod search;
 pub mod send_message;
 pub mod send_viral;

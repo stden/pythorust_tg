@@ -24,7 +24,7 @@ pub struct Edge {
 #[derive(Debug, Default, Clone)]
 pub struct KnowledgeGraph {
     nodes: HashMap<String, Node>,
-    edges: HashMap<(String, String), Edge>,
+    adjacency: HashMap<String, HashMap<String, f32>>,
 }
 
 impl KnowledgeGraph {
@@ -49,34 +49,40 @@ impl KnowledgeGraph {
 
     pub fn add_relations(&mut self, relations: &[Relation]) {
         for rel in relations {
-            let key = ordered(rel.from.clone(), rel.to.clone());
-            let edge = self.edges.entry(key).or_insert_with(|| Edge {
-                from: rel.from.clone(),
-                to: rel.to.clone(),
-                relation: rel.relation_type.clone(),
-                weight: 0.0,
-            });
-            edge.weight += rel.weight;
+            let (a, b) = ordered(rel.from.clone(), rel.to.clone());
+            *self
+                .adjacency
+                .entry(a.clone())
+                .or_default()
+                .entry(b.clone())
+                .or_default() += rel.weight;
+            if a != b {
+                *self.adjacency.entry(b).or_default().entry(a).or_default() += rel.weight;
+            }
         }
     }
 
-    /// Get related entities by weight, sorted descending.
-    pub fn related_entities(&self, entity: &str, top_k: usize) -> Vec<(String, f32)> {
-        let mut related: Vec<(String, f32)> = self
-            .edges
-            .iter()
-            .filter_map(|((a, b), edge)| {
-                if a == entity {
-                    Some((b.clone(), edge.weight))
-                } else if b == entity {
-                    Some((a.clone(), edge.weight))
-                } else {
-                    None
-                }
-            })
-            .collect();
+    /// On a completed graph, rank each entity's neighbors once before scoring
+    /// chunks. A very frequent entity can appear in thousands of chunks.
+    pub(super) fn retain_top_neighbors(&mut self, k: usize) {
+        for neighbors in self.adjacency.values_mut().filter(|n| n.len() > k) {
+            let mut candidates: Vec<_> = neighbors.drain().collect();
+            candidates
+                .select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            neighbors.extend(candidates.into_iter().take(k));
+        }
+    }
 
-        related.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    /// Examine only directly adjacent entities. Equal weights use a stable name order.
+    pub fn related_entities(&self, entity: &str, top_k: usize) -> Vec<(String, f32)> {
+        let Some(neighbors) = self.adjacency.get(entity) else {
+            return Vec::new();
+        };
+        let mut related: Vec<_> = neighbors
+            .iter()
+            .map(|(name, weight)| (name.clone(), *weight))
+            .collect();
+        related.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         related.truncate(top_k);
         related
     }
@@ -92,7 +98,7 @@ impl KnowledgeGraph {
         }
 
         let mut scored: Vec<(String, f32)> = scores.into_iter().collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         scored.truncate(top_k);
 
         scored.into_iter().map(|(name, _)| name).collect()

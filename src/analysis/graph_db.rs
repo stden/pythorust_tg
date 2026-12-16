@@ -1,10 +1,81 @@
 //! Graph database integration with Neo4j
 
 use anyhow::Result;
-use neo4rs::{query, Graph, Node};
+use neo4rs::{query, BoltType, Graph, Node};
+use std::collections::HashMap;
 use tracing::{debug, info};
 
 use super::models::{AnalyzedMessage, ChatNode, MessageRelation, UserNode};
+
+// The v2 labels keep old random-UUID records available for inspection.
+const UPSERT_NODES: &str = r#"
+UNWIND $rows AS row
+MERGE (m:TgMessageV2 {uuid: row.uuid})
+WITH row, m WHERE m.source_version IS NULL OR
+    (row.source_version >= m.source_version AND (m.document_hash IS NULL OR row.document_hash <> m.document_hash))
+MERGE (u:TgUserV2 {account_id: row.account_id, user_id: row.sender_id})
+MERGE (c:TgChatV2 {account_id: row.account_id, chat_id: row.chat_id})
+SET u.name = row.sender_name, c.name = row.chat_name,
+    m.account_id = row.account_id, m.telegram_id = row.telegram_id,
+    m.text = row.text, m.timestamp = row.timestamp, m.content_hash = row.content_hash,
+    m.source_version = row.source_version, m.document_hash = row.document_hash, m.reply_uuid = row.reply_uuid,
+    m.reply_to_id = row.reply_to_id, m.reply_chat_id = row.reply_chat_id,
+    m.reactions = coalesce(row.reactions, m.reactions),
+    m.reaction_count = coalesce(row.reaction_count, m.reaction_count),
+    m.topics = row.topics, m.is_outgoing = row.is_outgoing, m.sentiment = row.sentiment
+MERGE (u)-[:SENT]->(m)
+MERGE (m)-[:IN_CHAT]->(c)
+WITH row, m
+OPTIONAL MATCH (m)-[old:REPLIES_TO]->(target:TgMessageV2)
+WHERE row.reply_uuid IS NULL OR row.reply_uuid <> target.uuid
+DELETE old
+"#;
+
+// The second MATCH targets the indexed pending reply key, so importing a parent
+// tomorrow repairs older children too. No artificial parent node is needed.
+const RESOLVE_REPLIES: &str = r#"
+UNWIND $ids AS id
+MATCH (m:TgMessageV2 {uuid:id})
+OPTIONAL MATCH (target:TgMessageV2 {uuid:m.reply_uuid})
+FOREACH (_ IN CASE WHEN target IS NULL THEN [] ELSE [1] END | MERGE (m)-[:REPLIES_TO]->(target))
+WITH m
+MATCH (child:TgMessageV2 {reply_uuid:m.uuid})
+MERGE (child)-[:REPLIES_TO]->(m)
+"#;
+
+fn graph_row(m: &AnalyzedMessage) -> Result<HashMap<&'static str, BoltType>> {
+    // Include metadata changes independently of the text fingerprint. The graph
+    // has no dependency on the vector destination or its embedding backend.
+    let mut document = m.clone();
+    document.embedding = None;
+    let fingerprint = super::models::content_hash(&serde_json::to_string(&document)?);
+    let observed = m.reactions_observed || m.reaction_count > 0;
+    Ok(HashMap::from([
+        ("document_hash", fingerprint.into()),
+        ("uuid", m.id.to_string().into()),
+        ("account_id", m.account_id.into()),
+        ("chat_id", m.chat_id.into()),
+        ("chat_name", m.chat_name.clone().into()),
+        ("sender_id", m.sender_id.into()),
+        ("sender_name", m.sender_name.clone().into()),
+        ("telegram_id", m.telegram_id.into()),
+        ("text", m.text.clone().into()),
+        ("timestamp", m.timestamp.to_rfc3339().into()),
+        ("content_hash", super::models::content_hash(&m.text).into()),
+        ("source_version", m.source_version.into()),
+        ("reply_uuid", m.reply_uuid().map(|id| id.to_string()).into()),
+        ("reply_to_id", m.reply_to_id.into()),
+        ("reply_chat_id", m.reply_chat_id.into()),
+        (
+            "reaction_count",
+            observed.then_some(i64::from(m.reaction_count)).into(),
+        ),
+        ("reactions", observed.then(|| m.reactions.clone()).into()),
+        ("topics", m.topics.clone().into()),
+        ("is_outgoing", m.is_outgoing.into()),
+        ("sentiment", m.sentiment.into()),
+    ]))
+}
 
 /// Graph store backed by Neo4j
 pub struct GraphStore {
@@ -40,9 +111,9 @@ impl GraphStore {
 
         // Create constraints for unique IDs
         let constraints = [
-            "CREATE CONSTRAINT user_id IF NOT EXISTS FOR (u:User) REQUIRE u.user_id IS UNIQUE",
-            "CREATE CONSTRAINT chat_id IF NOT EXISTS FOR (c:Chat) REQUIRE c.chat_id IS UNIQUE",
-            "CREATE CONSTRAINT message_id IF NOT EXISTS FOR (m:Message) REQUIRE m.uuid IS UNIQUE",
+            "CREATE CONSTRAINT tg_v2_user_id IF NOT EXISTS FOR (u:TgUserV2) REQUIRE (u.account_id, u.user_id) IS UNIQUE",
+            "CREATE CONSTRAINT tg_v2_chat_id IF NOT EXISTS FOR (c:TgChatV2) REQUIRE (c.account_id, c.chat_id) IS UNIQUE",
+            "CREATE CONSTRAINT tg_v2_message_id IF NOT EXISTS FOR (m:TgMessageV2) REQUIRE m.uuid IS UNIQUE",
         ];
 
         for constraint in constraints {
@@ -51,10 +122,11 @@ impl GraphStore {
 
         // Create indexes for common queries
         let indexes = [
-            "CREATE INDEX user_name IF NOT EXISTS FOR (u:User) ON (u.name)",
-            "CREATE INDEX chat_name IF NOT EXISTS FOR (c:Chat) ON (c.name)",
-            "CREATE INDEX message_timestamp IF NOT EXISTS FOR (m:Message) ON (m.timestamp)",
-            "CREATE INDEX message_telegram_id IF NOT EXISTS FOR (m:Message) ON (m.telegram_id)",
+            "CREATE INDEX tg_v2_user_name IF NOT EXISTS FOR (u:TgUserV2) ON (u.name)",
+            "CREATE INDEX tg_v2_chat_name IF NOT EXISTS FOR (c:TgChatV2) ON (c.name)",
+            "CREATE INDEX tg_v2_message_timestamp IF NOT EXISTS FOR (m:TgMessageV2) ON (m.timestamp)",
+            "CREATE INDEX tg_v2_pending_reply IF NOT EXISTS FOR (m:TgMessageV2) ON (m.reply_uuid)",
+            "CREATE INDEX tg_v2_message_telegram_id IF NOT EXISTS FOR (m:TgMessageV2) ON (m.telegram_id)",
         ];
 
         for index in indexes {
@@ -68,7 +140,7 @@ impl GraphStore {
     /// Create or update a user node
     pub async fn upsert_user(&self, user: &UserNode) -> Result<()> {
         let q = query(
-            "MERGE (u:User {user_id: $user_id})
+            "MERGE (u:TgUserV2 {account_id: 0, user_id: $user_id})
              SET u.name = $name,
                  u.username = $username,
                  u.message_count = $message_count,
@@ -91,7 +163,7 @@ impl GraphStore {
     /// Create or update a chat node
     pub async fn upsert_chat(&self, chat: &ChatNode) -> Result<()> {
         let q = query(
-            "MERGE (c:Chat {chat_id: $chat_id})
+            "MERGE (c:TgChatV2 {account_id: 0, chat_id: $chat_id})
              SET c.name = $name,
                  c.chat_type = $chat_type,
                  c.message_count = $message_count,
@@ -109,86 +181,23 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Create or update a message node with all relationships
     pub async fn upsert_message(&self, msg: &AnalyzedMessage) -> Result<()> {
-        // Create message node
-        let q = query(
-            "MERGE (m:Message {uuid: $uuid})
-             SET m.telegram_id = $telegram_id,
-                 m.text = $text,
-                 m.timestamp = datetime($timestamp),
-                 m.reaction_count = $reaction_count,
-                 m.reactions = $reactions,
-                 m.is_outgoing = $is_outgoing,
-                 m.topics = $topics,
-                 m.sentiment = $sentiment",
-        )
-        .param("uuid", msg.id.to_string())
-        .param("telegram_id", msg.telegram_id)
-        .param("text", msg.text.clone())
-        .param("timestamp", msg.timestamp.to_rfc3339())
-        .param("reaction_count", msg.reaction_count as i64)
-        .param("reactions", msg.reactions.clone())
-        .param("is_outgoing", msg.is_outgoing)
-        .param("topics", msg.topics.clone())
-        .param("sentiment", msg.sentiment);
-
-        self.graph.run(q).await?;
-
-        // Create SENT_BY relationship
-        let sent_by = query(
-            "MATCH (m:Message {uuid: $uuid})
-             MERGE (u:User {user_id: $sender_id})
-             ON CREATE SET u.name = $sender_name
-             MERGE (u)-[:SENT]->(m)",
-        )
-        .param("uuid", msg.id.to_string())
-        .param("sender_id", msg.sender_id)
-        .param("sender_name", msg.sender_name.clone());
-
-        self.graph.run(sent_by).await?;
-
-        // Create IN_CHAT relationship
-        let in_chat = query(
-            "MATCH (m:Message {uuid: $uuid})
-             MERGE (c:Chat {chat_id: $chat_id})
-             ON CREATE SET c.name = $chat_name
-             MERGE (m)-[:IN_CHAT]->(c)",
-        )
-        .param("uuid", msg.id.to_string())
-        .param("chat_id", msg.chat_id)
-        .param("chat_name", msg.chat_name.clone());
-
-        self.graph.run(in_chat).await?;
-
-        // Create REPLIES_TO relationship if applicable
-        if let Some(reply_to_id) = msg.reply_to_id {
-            let replies_to = query(
-                "MATCH (m:Message {uuid: $uuid})
-                 MATCH (target:Message {telegram_id: $reply_to_id})
-                 WHERE (target)-[:IN_CHAT]->(:Chat {chat_id: $chat_id})
-                 MERGE (m)-[:REPLIES_TO]->(target)",
-            )
-            .param("uuid", msg.id.to_string())
-            .param("reply_to_id", reply_to_id)
-            .param("chat_id", msg.chat_id);
-
-            self.graph.run(replies_to).await?;
-        }
-
-        debug!("Upserted message: {}", msg.id);
+        self.upsert_messages(std::slice::from_ref(msg)).await?;
         Ok(())
     }
 
-    /// Bulk upsert messages
+    /// The caller checkpoints complete batches only. Never publish a partial set of
+    /// nodes without updating both existing and previously unresolved reply links.
     pub async fn upsert_messages(&self, messages: &[AnalyzedMessage]) -> Result<usize> {
-        let mut count = 0;
-        for msg in messages {
-            self.upsert_message(msg).await?;
-            count += 1;
+        for batch in messages.chunks(100) {
+            let rows: Vec<_> = batch.iter().map(graph_row).collect::<Result<_>>()?;
+            let ids: Vec<_> = batch.iter().map(|m| m.id.to_string()).collect();
+            let mut tx = self.graph.start_txn().await?;
+            tx.run(query(UPSERT_NODES).param("rows", rows)).await?;
+            tx.run(query(RESOLVE_REPLIES).param("ids", ids)).await?;
+            tx.commit().await?;
         }
-        info!("Upserted {} messages to Neo4j", count);
-        Ok(count)
+        Ok(messages.len())
     }
 
     /// Create a relationship between nodes
@@ -227,13 +236,13 @@ impl GraphStore {
         limit: usize,
     ) -> Result<Vec<UserNode>> {
         let q = query(
-            "MATCH (u:User {user_id: $user_id})-[:SENT]->(m:Message)-[:IN_CHAT]->(c:Chat)
-             MATCH (other:User)-[:SENT]->(om:Message)-[:IN_CHAT]->(c)
+            "MATCH (u:TgUserV2 {user_id: $user_id})-[:SENT]->(m:TgMessageV2)-[:IN_CHAT]->(c:TgChatV2)
+             MATCH (other:TgUserV2)-[:SENT]->(om:TgMessageV2)-[:IN_CHAT]->(c)
              WHERE other.user_id <> $user_id
-             WITH other, count(om) as interactions
+             WITH other, count(DISTINCT om) as interactions
              ORDER BY interactions DESC
              LIMIT $limit
-             RETURN other",
+             RETURN other, interactions",
         )
         .param("user_id", user_id)
         .param("limit", limit as i64);
@@ -247,7 +256,10 @@ impl GraphStore {
                     user_id: node.get("user_id").unwrap_or(0),
                     name: node.get("name").unwrap_or_default(),
                     username: node.get("username").ok(),
-                    message_count: node.get::<i64>("message_count").unwrap_or(0) as u32,
+                    message_count: row
+                        .get::<i64>("interactions")
+                        .or_else(|_| node.get("message_count"))
+                        .unwrap_or(0) as u32,
                     reactions_received: node.get::<i64>("reactions_received").unwrap_or(0) as u32,
                     avg_sentiment: node.get("avg_sentiment").ok(),
                     active_chats: Vec::new(),
@@ -265,17 +277,18 @@ impl GraphStore {
         message_uuid: &str,
         depth: usize,
     ) -> Result<Vec<AnalyzedMessage>> {
-        let q = query(
-            "MATCH path = (start:Message {uuid: $uuid})-[:REPLIES_TO*0..$depth]-(related)
+        // Cypher only accepts a literal bound here. `depth` is a usize.
+        anyhow::ensure!(depth <= 32, "reply traversal depth exceeds 32");
+        let q = query(&format!(
+            "MATCH path = (start:TgMessageV2 {{uuid: $uuid}})-[:REPLIES_TO*0..{depth}]-(related)
              UNWIND nodes(path) as m
              WITH DISTINCT m
-             MATCH (sender:User)-[:SENT]->(m)
-             MATCH (m)-[:IN_CHAT]->(chat:Chat)
+             MATCH (sender:TgUserV2)-[:SENT]->(m)
+             MATCH (m)-[:IN_CHAT]->(chat:TgChatV2)
              RETURN m, sender, chat
-             ORDER BY m.timestamp",
-        )
-        .param("uuid", message_uuid)
-        .param("depth", depth as i64);
+             ORDER BY m.timestamp, m.uuid"
+        ))
+        .param("uuid", message_uuid);
 
         let mut result = self.graph.execute(q).await?;
         let mut messages = Vec::new();
@@ -286,12 +299,19 @@ impl GraphStore {
                 row.get::<Node>("sender"),
                 row.get::<Node>("chat"),
             ) {
+                let Some(id) = m
+                    .get::<String>("uuid")
+                    .ok()
+                    .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+                else {
+                    continue;
+                };
                 let msg = AnalyzedMessage {
-                    id: m
-                        .get::<String>("uuid")
-                        .ok()
-                        .and_then(|s| uuid::Uuid::parse_str(&s).ok())
-                        .unwrap_or_else(uuid::Uuid::new_v4),
+                    id,
+                    account_id: m.get("account_id").unwrap_or_default(),
+                    source_version: m.get("source_version").unwrap_or_default(),
+                    reply_chat_id: m.get("reply_chat_id").ok(),
+                    reactions_observed: m.get::<i64>("reaction_count").is_ok(),
                     telegram_id: m.get("telegram_id").unwrap_or(0),
                     chat_id: chat.get("chat_id").unwrap_or(0),
                     chat_name: chat.get("name").unwrap_or_default(),
@@ -299,10 +319,9 @@ impl GraphStore {
                     sender_name: sender.get("name").unwrap_or_default(),
                     text: m.get("text").unwrap_or_default(),
                     timestamp: chrono::DateTime::parse_from_rfc3339(
-                        &m.get::<String>("timestamp").unwrap_or_default(),
-                    )
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
+                        &m.get::<String>("timestamp")?,
+                    )?
+                    .with_timezone(&chrono::Utc),
                     reply_to_id: m.get("reply_to_id").ok(),
                     reaction_count: m.get::<i64>("reaction_count").unwrap_or(0) as u32,
                     reactions: m.get("reactions").unwrap_or_default(),
@@ -321,10 +340,10 @@ impl GraphStore {
     /// Get graph statistics
     pub async fn stats(&self) -> Result<GraphStats> {
         let counts = query(
-            "MATCH (u:User) WITH count(u) as users
-             MATCH (c:Chat) WITH users, count(c) as chats
-             MATCH (m:Message) WITH users, chats, count(m) as messages
-             MATCH ()-[r]->() WITH users, chats, messages, count(r) as relations
+            "MATCH (u:TgUserV2) WITH count(u) as users
+             MATCH (c:TgChatV2) WITH users, count(c) as chats
+             MATCH (m:TgMessageV2) WITH users, chats, count(m) as messages
+             MATCH ()-[r]->(v) WHERE v:TgMessageV2 OR v:TgChatV2 WITH users, chats, messages, count(r) as relations
              RETURN users, chats, messages, relations",
         );
 
@@ -574,7 +593,7 @@ mod tests {
             .expect("schema");
 
         let queries = server.queries();
-        assert_eq!(queries.len(), 7);
+        assert_eq!(queries.len(), 8);
         assert!(queries[..3]
             .iter()
             .all(|q| q.starts_with("CREATE CONSTRAINT")));
@@ -594,7 +613,9 @@ mod tests {
 
         let runs = server.runs();
         assert_eq!(runs.len(), 1);
-        assert!(runs[0].query.contains("MERGE (u:User {user_id: $user_id})"));
+        assert!(runs[0]
+            .query
+            .contains("MERGE (u:TgUserV2 {account_id: 0, user_id: $user_id})"));
         assert_eq!(runs[0].param("user_id"), &Pack::Int(7));
         assert_eq!(runs[0].param("name"), &Pack::Str("Alice".to_string()));
         assert_eq!(runs[0].param("username"), &Pack::Str("alice".to_string()));
@@ -641,7 +662,9 @@ mod tests {
             .expect("upsert");
 
         let runs = server.runs();
-        assert!(runs[0].query.contains("MERGE (c:Chat {chat_id: $chat_id})"));
+        assert!(runs[0]
+            .query
+            .contains("MERGE (c:TgChatV2 {account_id: 0, chat_id: $chat_id})"));
         assert_eq!(runs[0].param("chat_id"), &Pack::Int(-1001));
         assert_eq!(runs[0].param("chat_type"), &Pack::Str("group".to_string()));
         assert_eq!(runs[0].param("message_count"), &Pack::Int(500));
@@ -649,55 +672,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upsert_message_links_sender_chat_and_reply_target() {
-        let server = FakeNeo4j::start(|_| Reply::empty()).await;
-        let msg = message(Some(100));
-
-        store_for(&server)
-            .await
-            .upsert_message(&msg)
-            .await
-            .expect("upsert");
-
-        let runs = server.runs();
-        assert_eq!(runs.len(), 4);
-        let uuid = Pack::Str(msg.id.to_string());
-        assert!(runs[0].query.contains("MERGE (m:Message {uuid: $uuid})"));
-        assert_eq!(runs[0].param("uuid"), &uuid);
-        assert_eq!(runs[0].param("telegram_id"), &Pack::Int(101));
-        assert_eq!(
-            runs[0].param("timestamp"),
-            &Pack::Str("2025-01-02T03:04:05+00:00".to_string())
-        );
-        assert_eq!(
-            runs[0].param("topics"),
-            &Pack::List(vec![Pack::Str("rust".to_string())])
-        );
-        assert_eq!(runs[0].param("sentiment"), &Pack::Float(0.25));
-        assert_eq!(runs[0].param("is_outgoing"), &Pack::Bool(true));
-        assert!(runs[1].query.contains("MERGE (u)-[:SENT]->(m)"));
-        assert_eq!(runs[1].param("sender_id"), &Pack::Int(7));
-        assert!(runs[2].query.contains("MERGE (m)-[:IN_CHAT]->(c)"));
-        assert_eq!(runs[2].param("chat_id"), &Pack::Int(-1001));
-        assert!(runs[3].query.contains("MERGE (m)-[:REPLIES_TO]->(target)"));
-        assert_eq!(runs[3].param("reply_to_id"), &Pack::Int(100));
-        assert_eq!(runs[3].param("uuid"), &uuid);
+    #[ignore = "requires a disposable TEST_INDEX_NEO4J_URI"]
+    async fn test_neo4j_reverse_import_and_idempotent_edits() -> Result<()> {
+        let uri = std::env::var("TEST_INDEX_NEO4J_URI")?;
+        let password =
+            std::env::var("TEST_INDEX_NEO4J_PASSWORD").unwrap_or_else(|_| "disposable".to_owned());
+        let store = GraphStore::new(&uri, "neo4j", &password).await?;
+        store.init_schema().await?;
+        store.init_schema().await?;
+        let base = store.stats().await?;
+        let account = chrono::Utc::now().timestamp_micros();
+        let mut child = message(Some(100)).for_account(account);
+        store.upsert_message(&child).await?;
+        let id = child.id.to_string();
+        assert_eq!(store.find_conversation_thread(&id, 2).await?.len(), 1);
+        let mut parent = message(None);
+        parent.telegram_id = 100;
+        let parent = parent.for_account(account);
+        let rows = [parent.clone(), child.clone()];
+        for _ in 0..2 {
+            store.upsert_messages(&rows).await?;
+            let stats = store.stats().await?;
+            assert_eq!(stats.message_count, base.message_count + 2);
+            assert_eq!(stats.relation_count, base.relation_count + 5);
+            let thread = store.find_conversation_thread(&id, 2).await?;
+            assert_eq!(thread.len(), 2);
+            assert!(thread
+                .iter()
+                .any(|m| m.id == parent.id && m.account_id == account));
+        }
+        child.text = "Modified once".into();
+        child.source_version += 1;
+        child.reply_to_id = None;
+        store.upsert_message(&child).await?;
+        store.upsert_messages(&rows).await?; // older source cannot restore a stale edge
+        let single = store.find_conversation_thread(&id, 2).await?;
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].text, child.text);
+        assert_eq!(store.stats().await?.message_count, base.message_count + 2);
+        store.graph.run(query("MATCH (n {account_id:$id}) WHERE n:TgMessageV2 OR n:TgUserV2 OR n:TgChatV2 DETACH DELETE n").param("id",account)).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_upsert_messages_counts_messages_without_reply_links() {
+    async fn test_upsert_message_links_sender_chat_and_reply_target() {
         let server = FakeNeo4j::start(|_| Reply::empty()).await;
+        let msg = message(Some(100)).for_account(9);
+        let store = store_for(&server).await;
+        store.upsert_message(&msg).await.expect("child first");
+        let mut parent = message(None);
+        parent.telegram_id = 100;
+        let parent = parent.for_account(9);
+        store.upsert_message(&parent).await.expect("parent later");
+        let runs = server.runs();
+        assert_eq!(runs.len(), 4);
+        let Pack::List(rows) = runs[0].param("rows") else {
+            panic!("expected rows")
+        };
+        let Pack::Map(fields) = &rows[0] else {
+            panic!("expected map")
+        };
+        let field = |key: &str| &fields.iter().find(|(k, _)| k == key).unwrap().1;
+        assert_eq!(field("uuid"), &Pack::Str(msg.id.to_string()));
+        assert_eq!(field("account_id"), &Pack::Int(9));
+        assert_eq!(field("reply_uuid"), &Pack::Str(parent.id.to_string()));
+        assert_eq!(field("telegram_id"), &Pack::Int(101));
+        assert_eq!(field("sender_id"), &Pack::Int(7));
+        assert_eq!(field("chat_id"), &Pack::Int(-1001));
+        assert_eq!(
+            field("timestamp"),
+            &Pack::Str("2025-01-02T03:04:05+00:00".into())
+        );
+        assert_eq!(field("topics"), &Pack::List(vec![Pack::Str("rust".into())]));
+        assert_eq!(field("is_outgoing"), &Pack::Bool(true));
+        assert_eq!(field("sentiment"), &Pack::Float(0.25));
+        assert!(runs[0].query.contains("MERGE (u)-[:SENT]->(m)"));
+        assert!(runs[0].query.contains("MERGE (m)-[:IN_CHAT]->(c)"));
+        assert!(runs[1].query.contains("MERGE (m)-[:REPLIES_TO]->(target)"));
+        assert_eq!(
+            runs[3].param("ids"),
+            &Pack::List(vec![Pack::Str(parent.id.to_string())])
+        );
+        assert!(runs[3].query.contains("MERGE (child)-[:REPLIES_TO]->(m)"));
+    }
 
-        let count = store_for(&server)
+    #[tokio::test]
+    async fn test_upsert_messages_bounds_transactions_and_propagates_link_failure() {
+        let server = FakeNeo4j::start(|_| Reply::empty()).await;
+        let store = store_for(&server).await;
+        let messages = vec![message(None); 101];
+        assert_eq!(store.upsert_messages(&messages).await.unwrap(), 101);
+        let runs = server.runs();
+        assert_eq!(runs.len(), 4);
+        assert!(matches!(runs[0].param("rows"),Pack::List(rows) if rows.len()==100));
+        assert!(matches!(runs[2].param("rows"),Pack::List(rows) if rows.len()==1));
+        let broken = FakeNeo4j::start(|q| {
+            if q.contains("UNWIND $ids") {
+                Reply::failure("reply graph unavailable")
+            } else {
+                Reply::empty()
+            }
+        })
+        .await;
+        let err = store_for(&broken)
             .await
-            .upsert_messages(&[message(None), message(None)])
+            .upsert_message(&message(Some(8)))
             .await
-            .expect("upsert");
-
-        assert_eq!(count, 2);
-        let queries = server.queries();
-        assert_eq!(queries.len(), 6);
-        assert!(queries.iter().all(|q| !q.contains("REPLIES_TO")));
+            .unwrap_err();
+        assert!(err.to_string().contains("reply graph unavailable"));
     }
 
     #[tokio::test]
@@ -829,9 +911,12 @@ mod tests {
             .expect("thread");
 
         let runs = server.runs();
-        assert!(runs[0].query.contains("[:REPLIES_TO*0..$depth]"));
-        assert_eq!(runs[0].param("depth"), &Pack::Int(3));
-        assert_eq!(messages.len(), 2, "rows without a message node are skipped");
+        assert!(runs[0].query.contains("[:REPLIES_TO*0..3]"));
+        assert_eq!(
+            messages.len(),
+            1,
+            "rows without a message identity are skipped"
+        );
         let first = &messages[0];
         assert_eq!(first.id, uuid);
         assert_eq!(first.telegram_id, 101);
@@ -850,13 +935,6 @@ mod tests {
         assert!(first.is_outgoing);
         assert_eq!(first.topics, vec!["rust".to_string()]);
         assert_eq!(first.sentiment, Some(0.25));
-        let sparse = &messages[1];
-        assert_ne!(sparse.id, uuid, "missing uuid gets a fresh one");
-        assert_eq!(sparse.telegram_id, 0);
-        assert!(sparse.text.is_empty());
-        assert!(chrono::Utc::now() - sparse.timestamp < chrono::Duration::minutes(1));
-        assert!(!sparse.is_outgoing);
-        assert_eq!(sparse.sentiment, None);
     }
 
     #[tokio::test]

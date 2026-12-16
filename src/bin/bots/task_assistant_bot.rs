@@ -9,43 +9,25 @@
 //! Usage:
 //!   TASK_ASSISTANT_BOT_TOKEN=... cargo run --bin task_assistant_bot
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Local};
 use dotenvy::dotenv;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use teloxide::dispatching::UpdateFilterExt;
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
-use tokio::process::Command;
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
+
 use tracing::{error, info};
 
 use telegram_reader::integrations::openai::OpenAIClient;
-
-/// Allowed user IDs from environment.
-fn get_allowed_users() -> Vec<i64> {
-    env::var("ALLOWED_USERS")
-        .ok()
-        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-        .unwrap_or_default()
-}
-
-/// Check if user is allowed.
-fn check_access(user_id: i64) -> bool {
-    let allowed = get_allowed_users();
-    allowed.is_empty() || allowed.contains(&user_id)
-}
+use telegram_reader::operations::{dispatch, Action, AllowedUsers, CommandSpec};
+use telegram_reader::text::suffix_bytes;
 
 /// Check N8N health.
-async fn check_n8n_health() -> (String, Option<u16>, Option<String>) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-
+async fn check_n8n_health(client: &reqwest::Client) -> (String, Option<u16>, Option<String>) {
     let n8n_url = std::env::var("N8N_URL").unwrap_or_else(|_| "http://localhost:5678".to_string());
     match client
         .get(format!("{}/healthz", n8n_url.trim_end_matches('/')))
@@ -61,74 +43,72 @@ async fn check_n8n_health() -> (String, Option<u16>, Option<String>) {
             };
             (status_text, Some(status), None)
         }
-        Err(e) => ("❌ Недоступен".to_string(), None, Some(e.to_string())),
+        Err(e) => (
+            "❌ Недоступен".to_string(),
+            None,
+            Some(e.without_url().to_string()),
+        ),
     }
 }
 
-fn restart_command() -> Vec<String> {
-    env::var("N8N_RESTART_COMMAND")
-        .unwrap_or_else(|_| "systemctl restart n8n".to_string())
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
+fn restart_command() -> Result<CommandSpec> {
+    let command = match env::var("N8N_RESTART_COMMAND") {
+        Ok(script) => CommandSpec::Shell(script),
+        Err(env::VarError::NotPresent) => CommandSpec::Exec {
+            program: "/usr/bin/systemctl".into(),
+            args: vec!["restart".into(), "n8n".into()],
+        },
+        Err(e) => return Err(e).context("Invalid N8N_RESTART_COMMAND"),
+    };
+    command.validate().context("N8N_RESTART_COMMAND")?;
+    Ok(command)
 }
 
 fn backup_dir() -> PathBuf {
     PathBuf::from(env::var("BACKUP_DIR").unwrap_or_else(|_| "/srv/backups/n8n".to_string()))
 }
 
-/// Restart N8N service.
-async fn restart_n8n_service() -> (bool, Option<String>) {
-    let parts = restart_command();
-    let Some((program, args)) = parts.split_first() else {
-        return (false, Some("N8N_RESTART_COMMAND is empty".to_string()));
-    };
-
-    match Command::new(program).args(args).output().await {
-        Ok(output) => {
-            if output.status.success() {
-                // Wait and check health
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let (status, _, _) = check_n8n_health().await;
-                (true, Some(status))
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                (false, Some(stderr))
-            }
-        }
-        Err(e) => (false, Some(e.to_string())),
+/// Only report a confirmed restart when the subsequent health check succeeds.
+async fn restart_n8n_service(state: &AppState, callback: &str) -> Result<String> {
+    let output = Action::Restart {
+        service: "n8n",
+        callback,
     }
+    .run(&state.restart, Duration::from_secs(30))
+    .await?;
+    ensure!(output.code == 0, "{}", output.detail());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (status, code, error) = check_n8n_health(&state.http).await;
+    ensure!(
+        code == Some(200),
+        "Restart command succeeded but health check failed. Verify n8n before retrying. {}",
+        error.unwrap_or(status.clone())
+    );
+    Ok(status)
 }
 
-/// Create N8N backup using Rust binary.
-async fn create_n8n_backup() -> (bool, Option<String>) {
-    let project_root = env::var("PROJECT_ROOT").unwrap_or_else(|_| ".".to_string());
-    let backup_bin = format!("{}/target/release/n8n_backup", project_root);
-
-    // Try release binary first, then debug
-    let bin_path = if Path::new(&backup_bin).exists() {
-        backup_bin
+async fn create_n8n_backup(callback: &str) -> Result<()> {
+    let project =
+        PathBuf::from(env::var("PROJECT_ROOT").unwrap_or_else(|_| ".".into())).canonicalize()?;
+    let release = project.join("target/release/n8n_backup");
+    let program = if release.is_file() {
+        release
     } else {
-        format!("{}/target/debug/n8n_backup", project_root)
+        project.join("target/debug/n8n_backup")
     };
-
-    match Command::new(&bin_path)
-        .arg("backup")
-        .current_dir(&project_root)
-        .output()
-        .await
-    {
-        Ok(output) => {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                (true, Some(stdout))
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                (false, Some(stderr))
-            }
-        }
-        Err(e) => (false, Some(format!("Не удалось запустить бэкап: {}", e))),
+    let command = CommandSpec::Exec {
+        program,
+        args: vec!["backup".into()],
+    };
+    let output = Action::Backup {
+        service: "n8n",
+        callback,
+        cwd: &project,
     }
+    .run(&command, Duration::from_secs(300))
+    .await?;
+    ensure!(output.code == 0, "{}", output.detail());
+    Ok(())
 }
 
 /// Backup info.
@@ -192,32 +172,29 @@ struct ServerStatus {
     disk: f64,
 }
 
-/// Get server status.
+/// Run a fixed local pipeline. Parsing failures must not look like healthy zeros.
+async fn metric(template: &'static str) -> Result<f64> {
+    let output = Action::Status
+        .run(
+            &CommandSpec::Shell(template.into()),
+            Duration::from_secs(10),
+        )
+        .await?;
+    ensure!(output.code == 0, "{}", output.detail());
+    let value = output
+        .stdout
+        .trim()
+        .parse::<f64>()
+        .context("Invalid metric output")?;
+    ensure!((0.0..=100.0).contains(&value), "Invalid metric percentage");
+    Ok(value)
+}
+
 async fn get_server_status() -> Result<ServerStatus> {
-    // CPU usage
-    let cpu_cmd = r#"top -bn1 | grep 'Cpu(s)' | sed 's/.*, *\([0-9.]*\)%* id.*/\1/' | awk '{print 100 - $1}'"#;
-    let cpu_output = Command::new("sh").args(["-c", cpu_cmd]).output().await?;
-    let cpu: f64 = String::from_utf8_lossy(&cpu_output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0.0);
-
-    // Memory usage
-    let mem_cmd = "free | grep Mem | awk '{print ($3/$2) * 100.0}'";
-    let mem_output = Command::new("sh").args(["-c", mem_cmd]).output().await?;
-    let memory: f64 = String::from_utf8_lossy(&mem_output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0.0);
-
-    // Disk usage
-    let disk_cmd = "df -h / | tail -1 | awk '{print $5}' | sed 's/%//'";
-    let disk_output = Command::new("sh").args(["-c", disk_cmd]).output().await?;
-    let disk: f64 = String::from_utf8_lossy(&disk_output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0.0);
-
+    let cpu = metric(r#"LC_ALL=C top -bn1 | awk '/Cpu[(]s[)]/ {print 100 - $8; exit}'"#).await?;
+    let memory = metric("LC_ALL=C free | awk '/^Mem:/ { print ($3/$2) * 100 }'").await?;
+    let disk =
+        metric(r#"LC_ALL=C df -P / | awk 'NR == 2 { sub(/%$/, "", $5); print $5 }'"#).await?;
     Ok(ServerStatus { cpu, memory, disk })
 }
 
@@ -255,18 +232,21 @@ fn main_keyboard() -> InlineKeyboardMarkup {
 #[derive(Clone)]
 struct AppState {
     ai: Arc<OpenAIClient>,
+    http: reqwest::Client,
+    users: AllowedUsers,
+    restart: CommandSpec,
 }
 
 /// Handle /start command.
-async fn handle_start(bot: Bot, msg: Message) -> Result<()> {
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
+async fn handle_start(bot: Bot, msg: Message, state: AppState) -> Result<()> {
+    let user_id = msg.from.as_ref().map(|u| u.id.0);
 
-    if !check_access(user_id) {
+    if msg.sender_chat.is_some() || !state.users.allows(user_id) {
         bot.send_message(msg.chat.id, "❌ Доступ запрещён").await?;
         return Ok(());
     }
 
-    let text = "👋 *Привет! Я твой помощник по автоматизации.*\n\n\
+    let text = "👋 Привет! Я твой помощник по автоматизации.\n\n\
                 Могу помочь с:\n\
                 • Мониторинг и управление N8N\n\
                 • Бэкапы конфигураций\n\
@@ -275,7 +255,6 @@ async fn handle_start(bot: Bot, msg: Message) -> Result<()> {
                 Выбери действие:";
 
     bot.send_message(msg.chat.id, text)
-        .parse_mode(ParseMode::MarkdownV2)
         .reply_markup(main_keyboard())
         .await?;
 
@@ -283,11 +262,9 @@ async fn handle_start(bot: Bot, msg: Message) -> Result<()> {
 }
 
 /// Handle callback queries.
-async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result<()> {
+async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Result<()> {
     let data = q.data.as_deref().unwrap_or("");
-    let user_id = q.from.id.0 as i64;
-
-    if !check_access(user_id) {
+    if !state.users.allows(Some(q.from.id.0)) || q.message.is_none() {
         bot.answer_callback_query(q.id.clone())
             .text("❌ Доступ запрещён")
             .await?;
@@ -302,9 +279,9 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
                 .text("Проверяю N8N...")
                 .await?;
 
-            let (status, code, error) = check_n8n_health().await;
+            let (status, code, error) = check_n8n_health(&state.http).await;
             let text = format!(
-                "*N8N Health Check*\n\n\
+                "N8N Health Check\n\n\
                  Статус: {}\n\
                  HTTP Code: {}\n\
                  Ошибка: {}",
@@ -315,9 +292,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
             );
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text)
-                    .parse_mode(ParseMode::MarkdownV2)
-                    .await?;
+                bot.send_message(id, text).await?;
             }
         }
 
@@ -326,23 +301,16 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
                 .text("Перезапускаю N8N...")
                 .await?;
 
-            let (success, info) = restart_n8n_service().await;
-            let text = if success {
-                format!(
-                    "✅ *N8N перезапущен*\n\nСтатус: {}",
-                    info.unwrap_or_default()
-                )
-            } else {
-                format!(
-                    "❌ *Ошибка перезапуска*\n\nОшибка: {}",
-                    info.unwrap_or_default()
-                )
+            let text = match restart_n8n_service(&state, &q.id.0).await {
+                Ok(status) => format!("✅ N8N перезапущен. Статус: {status}"),
+                Err(error) => format!(
+                    "❌ Ошибка перезапуска: {}",
+                    suffix_bytes(&error.to_string(), 3000)
+                ),
             };
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text)
-                    .parse_mode(ParseMode::MarkdownV2)
-                    .await?;
+                bot.send_message(id, text).await?;
             }
         }
 
@@ -351,11 +319,9 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
                 .text("Создаю бэкап...")
                 .await?;
 
-            let (success, info) = create_n8n_backup().await;
-            let text = if success {
-                "✅ Бэкап создан успешно".to_string()
-            } else {
-                format!("❌ Ошибка: {}", info.unwrap_or_default())
+            let text = match create_n8n_backup(&q.id.0).await {
+                Ok(()) => "✅ Бэкап создан успешно".to_string(),
+                Err(error) => format!("❌ Ошибка: {}", suffix_bytes(&error.to_string(), 3000)),
             };
 
             if let Some(id) = chat_id {
@@ -372,7 +338,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
             let text = if backups.is_empty() {
                 "📋 Бэкапы не найдены".to_string()
             } else {
-                let mut text = "📋 *Последние бэкапы N8N:*\n\n".to_string();
+                let mut text = "📋 Последние бэкапы N8N:\n\n".to_string();
                 for backup in backups {
                     text.push_str(&format!(
                         "• {}\n  {} ({:.1} MB)\n\n",
@@ -383,16 +349,14 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
             };
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text)
-                    .parse_mode(ParseMode::MarkdownV2)
-                    .await?;
+                bot.send_message(id, text).await?;
             }
         }
 
         "ai_consultant" => {
             bot.answer_callback_query(q.id.clone()).await?;
 
-            let text = "🤖 *ИИ-консультант*\n\n\
+            let text = "🤖 ИИ-консультант\n\n\
                         Просто напиши свой вопрос, и я помогу!\n\n\
                         Примеры:\n\
                         • Как настроить Caddy для N8N?\n\
@@ -400,9 +364,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
                         • Напиши скрипт для мониторинга";
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text)
-                    .parse_mode(ParseMode::MarkdownV2)
-                    .await?;
+                bot.send_message(id, text).await?;
             }
         }
 
@@ -436,7 +398,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
                     };
 
                     format!(
-                        "📊 *Статус сервера*\n\n\
+                        "📊 Статус сервера\n\n\
                          {} CPU: {:.1}%\n\
                          {} RAM: {:.1}%\n\
                          {} Disk: {:.1}%",
@@ -447,9 +409,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, _state: AppState) -> Result
             };
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text)
-                    .parse_mode(ParseMode::MarkdownV2)
-                    .await?;
+                bot.send_message(id, text).await?;
             }
         }
 
@@ -470,8 +430,8 @@ async fn handle_message(bot: Bot, msg: Message, state: AppState) -> Result<()> {
         _ => return Ok(()),
     };
 
-    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
-    if !check_access(user_id) {
+    let user_id = msg.from.as_ref().map(|u| u.id.0);
+    if msg.sender_chat.is_some() || !state.users.allows(user_id) {
         return Ok(());
     }
 
@@ -512,43 +472,26 @@ async fn main() -> Result<()> {
     dotenv().ok();
     tracing_subscriber::fmt::init();
 
+    let users = AllowedUsers::load(&[], "ALLOWED_USERS")?;
     let token = env::var("TASK_ASSISTANT_BOT_TOKEN").context("TASK_ASSISTANT_BOT_TOKEN not set")?;
-
-    let ai = OpenAIClient::from_env()?;
-    let state = AppState { ai: Arc::new(ai) };
-
+    let state = AppState {
+        users,
+        restart: restart_command()?,
+        ai: Arc::new(OpenAIClient::from_env()?),
+        http: telegram_reader::integrations::http::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?,
+    };
     info!("Starting Task Assistant Bot...");
-
-    let bot = Bot::new(token);
-
     let handler = dptree::entry()
         .branch(
             Update::filter_message()
                 .filter(|msg: Message| msg.text() == Some("/start"))
                 .endpoint(handle_start),
         )
-        .branch(
-            Update::filter_callback_query().endpoint(move |bot: Bot, q: CallbackQuery| {
-                let state = state.clone();
-                async move { handle_callback(bot, q, state).await }
-            }),
-        )
-        .branch(
-            Update::filter_message().endpoint(move |bot: Bot, msg: Message| {
-                let state_clone = AppState {
-                    ai: Arc::new(OpenAIClient::from_env().unwrap()),
-                };
-                async move { handle_message(bot, msg, state_clone).await }
-            }),
-        );
-
-    Dispatcher::builder(bot, handler)
-        .enable_ctrlc_handler()
-        .build()
-        .dispatch()
-        .await;
-
-    Ok(())
+        .branch(Update::filter_callback_query().endpoint(handle_callback))
+        .branch(Update::filter_message().endpoint(handle_message));
+    dispatch(Bot::new(token), handler, state, std::future::pending()).await
 }
 
 #[cfg(test)]
@@ -579,15 +522,108 @@ mod tests {
 
     #[test]
     fn restart_command_uses_env_value() {
-        let _guard = EnvGuard::set("N8N_RESTART_COMMAND", "echo restart-n8n");
-
-        assert_eq!(restart_command(), vec!["echo", "restart-n8n"]);
+        let script = "printf '%s' 'quoted argument' | cat";
+        let _guard = EnvGuard::set("N8N_RESTART_COMMAND", script);
+        assert!(matches!(restart_command(), Ok(CommandSpec::Shell(s)) if s == script));
     }
 
     #[test]
     fn backup_dir_uses_env_value() {
         let _guard = EnvGuard::set("BACKUP_DIR", "/tmp/custom-n8n-backups");
 
-        assert_eq!(backup_dir(), Path::new("/tmp/custom-n8n-backups"));
+        assert_eq!(backup_dir(), PathBuf::from("/tmp/custom-n8n-backups"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_metric_does_not_report_invalid_output_as_zero() -> Result<()> {
+        assert_eq!(metric("printf 51.2").await?, 51.2);
+        for command in ["printf unknown", "printf 101", "exit 2"] {
+            assert!(metric(command).await.is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_start_keyboard_offers_only_known_actions() -> Result<()> {
+        let keyboard = serde_json::to_value(main_keyboard())?;
+        let callbacks = keyboard["inline_keyboard"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row[0]["callback_data"].as_str().expect("callback"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            callbacks,
+            [
+                "check_n8n",
+                "restart_n8n",
+                "create_backup",
+                "list_backups",
+                "ai_consultant",
+                "server_status"
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unauthorized_message_and_callback_cannot_launch_commands() -> Result<()> {
+        use httpmock::prelude::*;
+        use serde_json::json;
+        let server = MockServer::start_async().await;
+        let user = json!({"id": 13, "is_bot": false, "first_name": "Guest"});
+        let message = json!({"message_id": 1, "date": 1234, "chat": {"id": 13, "type": "private"}, "from": user, "text": "/start"});
+        let callback = serde_json::from_value(json!({
+            "id": "test", "from": user, "chat_instance": "chat", "message": message, "data": "restart_n8n"
+        }))?;
+        let denial = server.mock(|when, then| {
+            when.method(POST)
+                .body_includes("chat_id")
+                .body_includes("Доступ");
+            then.status(200)
+                .json_body(json!({"ok":true, "result": message}));
+        });
+        let answer = server.mock(|when, then| {
+            when.method(POST)
+                .body_includes("callback_query_id")
+                .body_includes("Доступ");
+            then.status(200).json_body(json!({"ok":true,"result":true}));
+        });
+        let bot = Bot::new("123:local").set_api_url(server.base_url().parse()?);
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("not_authorized");
+        let command = CommandSpec::Exec {
+            program: "/usr/bin/touch".into(),
+            args: vec![marker.display().to_string()],
+        };
+        let users = AllowedUsers::parse(&[7], "USERS", None)?;
+
+        let state = AppState {
+            users,
+            restart: command,
+            ai: Arc::new(OpenAIClient::new("fake")?),
+            http: reqwest::Client::new(),
+        };
+        handle_start(
+            bot.clone(),
+            serde_json::from_value(message.clone())?,
+            state.clone(),
+        )
+        .await?;
+        let mut question = message;
+        question["text"] = json!("question");
+        handle_message(
+            bot.clone(),
+            serde_json::from_value(question)?,
+            state.clone(),
+        )
+        .await?;
+
+        handle_callback(bot, callback, state).await?;
+        denial.assert_calls(1);
+        answer.assert_calls(1);
+        assert!(!marker.exists());
+        Ok(())
     }
 }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::stream::{self, StreamExt};
 use grammers_client::peer::Dialog;
@@ -106,9 +106,6 @@ pub async fn run(limit: usize) -> Result<()> {
 /// Run with specific chat type filter
 pub async fn run_with_filter(limit: usize, filter: ChatFilter) -> Result<()> {
     let settings = ListChatsSettings::from_env();
-
-    // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let client = get_client().await?;

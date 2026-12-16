@@ -1,9 +1,12 @@
 //! Vector database integration with Qdrant
 
-use anyhow::Result;
+use super::embeddings::{DEFAULT_MODEL, PREPROCESSING};
+use anyhow::{ensure, Result};
 use qdrant_client::qdrant::{
-    CreateCollectionBuilder, Distance, FieldCondition, Filter, Match, PointStruct, ScoredPoint,
-    SearchPointsBuilder, UpsertPointsBuilder, Value as QdrantValue, VectorParamsBuilder,
+    vector_output, vectors_config, Condition, CreateCollectionBuilder, Distance, FieldCondition,
+    Filter, GetPointsBuilder, Match, PointId, PointStruct, RetrievedPoint, ScoredPoint,
+    SearchPointsBuilder, UpdateResult, UpdateStatus, UpsertPointsBuilder, Value as QdrantValue,
+    VectorParamsBuilder,
 };
 use qdrant_client::Qdrant;
 use std::collections::HashMap;
@@ -12,7 +15,7 @@ use uuid::Uuid;
 
 use super::models::{AnalyzedMessage, SearchResult};
 
-const COLLECTION_NAME: &str = "telegram_messages";
+const COLLECTION_NAME: &str = "telegram_messages_v2";
 
 /// Vector store backed by Qdrant
 pub struct VectorStore {
@@ -23,7 +26,10 @@ pub struct VectorStore {
 impl VectorStore {
     /// Connect to Qdrant server
     pub async fn new(url: &str) -> Result<Self> {
-        let client = Qdrant::from_url(url).build()?;
+        let client = Qdrant::from_url(url)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
 
         Ok(Self {
             client,
@@ -60,10 +66,51 @@ impl VectorStore {
 
             info!("Collection created successfully");
         } else {
-            debug!("Collection '{}' already exists", COLLECTION_NAME);
+            let info = self.client.collection_info(COLLECTION_NAME).await?.result;
+            let config = info
+                .and_then(|i| i.config)
+                .and_then(|c| c.params)
+                .and_then(|p| p.vectors_config)
+                .and_then(|v| v.config);
+            ensure!(matches!(config,Some(vectors_config::Config::Params(p)) if p.size==self.dimension as u64 && p.distance()==Distance::Cosine),
+                "incompatible Qdrant collection {COLLECTION_NAME}, expected {} dimensions and cosine distance",self.dimension);
         }
 
         Ok(())
+    }
+
+    /// Fetch by deterministic id. A confirmed point is its own durable checkpoint.
+    /// On metadata-only changes, keep the already paid-for vector.
+    pub(crate) async fn changes(
+        &self,
+        messages: &[AnalyzedMessage],
+    ) -> Result<Vec<AnalyzedMessage>> {
+        let ids: Vec<PointId> = messages.iter().map(|m| m.id.to_string().into()).collect();
+        let response = self
+            .client
+            .get_points(
+                GetPointsBuilder::new(COLLECTION_NAME, ids)
+                    .with_payload(true)
+                    .with_vectors(true),
+            )
+            .await?;
+        let mut existing: HashMap<_, _> = response
+            .result
+            .into_iter()
+            .filter_map(|mut p| Some((p.id.take()?, p)))
+            .collect();
+        let mut changed = Vec::new();
+        for message in messages {
+            let id = PointId::from(message.id.to_string());
+            let Some(point) = existing.remove(&id) else {
+                changed.push(message.clone());
+                continue;
+            };
+            if let Some(update) = prepare_update(message, point, self.dimension)? {
+                changed.push(update);
+            }
+        }
+        Ok(changed)
     }
 
     /// Upsert messages into the vector store
@@ -77,9 +124,18 @@ impl VectorStore {
         let count = points.len();
         debug!("Upserting {} points to Qdrant", count);
 
-        self.client
-            .upsert_points(UpsertPointsBuilder::new(COLLECTION_NAME, points))
+        ensure!(
+            messages
+                .iter()
+                .filter_map(|m| m.embedding.as_ref())
+                .all(|v| v.len() == self.dimension && v.iter().all(|n| n.is_finite())),
+            "invalid Qdrant embedding dimension or value"
+        );
+        let response = self
+            .client
+            .upsert_points(UpsertPointsBuilder::new(COLLECTION_NAME, points).wait(true))
             .await?;
+        require_completed(response.result)?;
 
         info!("Successfully upserted {} messages", count);
         Ok(count)
@@ -92,12 +148,24 @@ impl VectorStore {
         limit: u64,
         filter: Option<SearchFilter>,
     ) -> Result<Vec<SearchResult>> {
-        let mut search_builder =
-            SearchPointsBuilder::new(COLLECTION_NAME, query_embedding, limit).with_payload(true);
-
-        if let Some(f) = filter {
-            search_builder = search_builder.filter(f.into_qdrant_filter());
-        }
+        let _timer = super::metrics::LATENCY
+            .with_label_values(&["qdrant_query"])
+            .start_timer();
+        ensure!(
+            query_embedding.len() == self.dimension
+                && query_embedding.iter().all(|n| n.is_finite()),
+            "invalid query vector or incompatible dimension"
+        );
+        let mut criteria = filter.unwrap_or_default().into_qdrant_filter();
+        criteria.must.extend([
+            Condition::matches("provider", "openai".to_owned()),
+            Condition::matches("model", DEFAULT_MODEL.to_owned()),
+            Condition::matches("preprocessing", PREPROCESSING.to_owned()),
+            Condition::matches("dimension", self.dimension as i64),
+        ]);
+        let search_builder = SearchPointsBuilder::new(COLLECTION_NAME, query_embedding, limit)
+            .with_payload(true)
+            .filter(criteria);
 
         let results = self.client.search_points(search_builder).await?;
 
@@ -110,15 +178,27 @@ impl VectorStore {
         Ok(search_results)
     }
 
-    /// Delete messages by chat ID
+    /// Legacy unscoped messages use account zero. Never delete another account's data.
     pub async fn delete_by_chat(&self, chat_id: i64) -> Result<()> {
+        self.delete_for_account(0, chat_id).await
+    }
+
+    pub async fn delete_for_account(&self, account_id: i64, chat_id: i64) -> Result<()> {
         use qdrant_client::qdrant::DeletePointsBuilder;
 
-        let filter = SearchFilter::new().chat(chat_id).into_qdrant_filter();
+        let mut filter = SearchFilter::new().chat(chat_id).into_qdrant_filter();
+        filter
+            .must
+            .push(Condition::matches("account_id", account_id));
 
         let delete_request = DeletePointsBuilder::new(COLLECTION_NAME).points(filter);
 
-        self.client.delete_points(delete_request).await?;
+        require_completed(
+            self.client
+                .delete_points(delete_request.wait(true))
+                .await?
+                .result,
+        )?;
 
         info!("Deleted messages for chat {}", chat_id);
         Ok(())
@@ -138,14 +218,69 @@ impl VectorStore {
     }
 }
 
-/// Build a Qdrant point for a message that has a non-empty embedding.
-fn message_point(msg: &AnalyzedMessage) -> Option<PointStruct> {
-    let embedding = msg.embedding.as_ref()?;
-    if embedding.is_empty() {
-        return None;
+fn prepare_update(
+    input: &AnalyzedMessage,
+    point: RetrievedPoint,
+    dimension: usize,
+) -> Result<Option<AnalyzedMessage>> {
+    let stored = point.payload;
+    if stored
+        .get("source_version")
+        .and_then(QdrantValue::as_integer)
+        .is_some_and(|version| version > input.source_version)
+    {
+        return Ok(None);
     }
+    let mut update = input.clone();
+    if !input.reactions_observed && input.reaction_count == 0 {
+        if let Some(count) = stored
+            .get("reaction_count")
+            .and_then(QdrantValue::as_integer)
+        {
+            update.reaction_count = u32::try_from(count)?;
+            update.reactions_observed = true;
+            if let Some(reactions) = stored.get("reactions").and_then(QdrantValue::as_list) {
+                update.reactions = reactions
+                    .iter()
+                    .filter_map(|v| v.as_str().cloned())
+                    .collect();
+            }
+        }
+    }
+    let expected = message_payload(&update, dimension);
+    if [
+        "content_hash",
+        "provider",
+        "model",
+        "dimension",
+        "preprocessing",
+    ]
+    .iter()
+    .all(|&key| stored.get(key) == expected.get(key))
+    {
+        if let Some(vector_output::Vector::Dense(v)) = point.vectors.and_then(|v| v.get_vector()) {
+            ensure!(v.data.len() == dimension, "invalid stored vector length");
+            if stored == expected {
+                return Ok(None);
+            }
+            update.embedding = Some(v.data);
+        }
+    }
+    Ok(Some(update))
+}
 
+fn message_payload(msg: &AnalyzedMessage, dimension: usize) -> HashMap<String, QdrantValue> {
     let mut payload: HashMap<String, QdrantValue> = HashMap::new();
+    payload.insert("account_id".into(), msg.account_id.into());
+    payload.insert("source_version".into(), msg.source_version.into());
+    payload.insert(
+        "content_hash".into(),
+        super::models::content_hash(&msg.text).into(),
+    );
+    payload.insert("provider".into(), "openai".into());
+    payload.insert("model".into(), DEFAULT_MODEL.into());
+    payload.insert("dimension".into(), (dimension as i64).into());
+    payload.insert("preprocessing".into(), PREPROCESSING.into());
     payload.insert("telegram_id".into(), (msg.telegram_id as i64).into());
     payload.insert("chat_id".into(), msg.chat_id.into());
     payload.insert("chat_name".into(), msg.chat_name.clone().into());
@@ -153,14 +288,40 @@ fn message_point(msg: &AnalyzedMessage) -> Option<PointStruct> {
     payload.insert("sender_name".into(), msg.sender_name.clone().into());
     payload.insert("text".into(), msg.text.clone().into());
     payload.insert("timestamp".into(), msg.timestamp.to_rfc3339().into());
-    payload.insert("reaction_count".into(), (msg.reaction_count as i64).into());
+    if msg.reactions_observed || msg.reaction_count > 0 {
+        payload.insert("reaction_count".into(), (msg.reaction_count as i64).into());
+        payload.insert("reactions".into(), msg.reactions.clone().into());
+    }
+    if let Some(id) = msg.reply_to_id {
+        payload.insert("reply_to_id".into(), i64::from(id).into());
+    }
+    if let Some(id) = msg.reply_chat_id {
+        payload.insert("reply_chat_id".into(), id.into());
+    }
+    if let Some(score) = msg.sentiment {
+        payload.insert("sentiment".into(), score.into());
+    }
+    payload.insert("topics".into(), msg.topics.clone().into());
     payload.insert("is_outgoing".into(), msg.is_outgoing.into());
+    payload
+}
 
+/// Build a Qdrant point for a message that has a non-empty embedding.
+fn message_point(msg: &AnalyzedMessage) -> Option<PointStruct> {
+    let embedding = msg.embedding.as_ref().filter(|v| !v.is_empty())?;
     Some(PointStruct::new(
         msg.id.to_string(),
         embedding.clone(),
-        payload,
+        message_payload(msg, embedding.len()),
     ))
+}
+
+fn require_completed(result: Option<UpdateResult>) -> Result<()> {
+    ensure!(
+        result.is_some_and(|r| r.status() == UpdateStatus::Completed),
+        "Qdrant write was not confirmed complete"
+    );
+    Ok(())
 }
 
 /// Parse a search hit back into a message; hits missing required payload fields are dropped.
@@ -170,18 +331,25 @@ fn search_result(point: ScoredPoint) -> Option<SearchResult> {
 
     // Parse payload back to AnalyzedMessage
     let msg = AnalyzedMessage {
-        id: point
-            .id
-            .and_then(|id| {
-                if let qdrant_client::qdrant::point_id::PointIdOptions::Uuid(uuid_str) =
-                    id.point_id_options?
-                {
-                    Uuid::parse_str(&uuid_str).ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(Uuid::new_v4),
+        id: point.id.and_then(|id| {
+            if let qdrant_client::qdrant::point_id::PointIdOptions::Uuid(uuid_str) =
+                id.point_id_options?
+            {
+                Uuid::parse_str(&uuid_str).ok()
+            } else {
+                None
+            }
+        })?,
+        account_id: payload
+            .get("account_id")
+            .and_then(|v| v.as_integer())
+            .unwrap_or_default(),
+        source_version: payload
+            .get("source_version")
+            .and_then(|v| v.as_integer())
+            .unwrap_or_default(),
+        reply_chat_id: payload.get("reply_chat_id").and_then(|v| v.as_integer()),
+        reactions_observed: payload.contains_key("reaction_count"),
         telegram_id: payload.get("telegram_id")?.as_integer()? as i32,
         chat_id: payload.get("chat_id")?.as_integer()?,
         chat_name: payload.get("chat_name")?.as_str()?.to_string(),
@@ -522,7 +690,7 @@ mod tests {
 
     #[test]
     fn collection_name_constant() {
-        assert_eq!(COLLECTION_NAME, "telegram_messages");
+        assert_eq!(COLLECTION_NAME, "telegram_messages_v2");
     }
 
     #[test]
@@ -683,7 +851,12 @@ mod tests {
         );
         assert!(point.vectors.is_some());
         let payload = &point.payload;
-        assert_eq!(payload.len(), 9);
+        assert_eq!(payload["model"].as_str().unwrap(), DEFAULT_MODEL);
+        assert_eq!(payload["dimension"].as_integer(), Some(3));
+        assert_eq!(
+            payload["content_hash"].as_str().unwrap(),
+            &super::super::models::content_hash(&msg.text)
+        );
         assert_eq!(payload["telegram_id"].as_integer(), Some(101));
         assert_eq!(payload["chat_id"].as_integer(), Some(-1001));
         assert_eq!(
@@ -757,18 +930,15 @@ mod tests {
     }
 
     #[test]
-    fn test_search_result_without_uuid_id_gets_fresh_id() {
+    fn test_search_result_without_uuid_id_is_not_fabricated() {
         let msg = message_with_embedding(Some(vec![1.0]));
         let point = message_point(&msg).expect("point");
         let numeric_id = Some(PointId {
             point_id_options: Some(PointIdOptions::Num(5)),
         });
 
-        let numeric = search_result(scored(numeric_id, point.payload.clone())).expect("numeric");
-        let missing = search_result(scored(None, point.payload)).expect("missing");
-
-        assert_ne!(numeric.message.id, msg.id);
-        assert_ne!(missing.message.id, msg.id);
+        assert!(search_result(scored(numeric_id, point.payload.clone())).is_none());
+        assert!(search_result(scored(None, point.payload)).is_none());
     }
 
     #[test]
@@ -835,5 +1005,81 @@ mod tests {
             .is_err());
         assert!(store.delete_by_chat(-1001).await.is_err());
         assert!(store.stats().await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod contract {
+    use super::*;
+    use std::slice::from_ref;
+
+    #[test]
+    fn test_waited_writes_must_be_applied() {
+        assert!(require_completed(None).is_err());
+        for status in [
+            UpdateStatus::Acknowledged,
+            UpdateStatus::WaitTimeout,
+            UpdateStatus::ClockRejected,
+            UpdateStatus::Completed,
+        ] {
+            let result = UpdateResult {
+                status: status.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                require_completed(Some(result)).is_ok(),
+                status == UpdateStatus::Completed
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable TEST_INDEX_QDRANT_URL"]
+    async fn test_qdrant_deduplicates_edits_and_reuses_vectors() -> Result<()> {
+        let url = std::env::var("TEST_INDEX_QDRANT_URL")?;
+        let store = VectorStore::new(&url).await?;
+        store.init_collection().await?;
+        store.init_collection().await?;
+        let mut input = AnalyzedMessage::new(
+            1,
+            -42,
+            "Chat".into(),
+            8,
+            "Test".into(),
+            "Old".into(),
+            chrono::Utc::now(),
+        )
+        .for_account(7);
+        let mut vector = vec![0.0; 1536];
+        vector[0] = 1.0;
+        input.embedding = Some(vector.clone());
+        assert_eq!(store.upsert_messages(from_ref(&input)).await?, 1);
+        input.embedding = None;
+        assert!(store.changes(from_ref(&input)).await?.is_empty());
+        input.reactions_observed = true;
+        input.reaction_count = 7;
+        let metadata = store.changes(from_ref(&input)).await?;
+        assert_eq!(metadata[0].embedding.as_ref(), Some(&vector));
+        store.upsert_messages(&metadata).await?;
+        input.text = "Changed".into();
+        input.source_version += 1;
+        let mut changed = store.changes(from_ref(&input)).await?;
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].embedding.is_none());
+        changed[0].embedding = Some(vector.clone());
+        store.upsert_messages(&changed).await?;
+        let hits = store
+            .search(vector, 5, Some(SearchFilter::new().chat(-42)))
+            .await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id, input.id);
+        assert_eq!(hits[0].message.text, "Changed");
+        assert_eq!(hits[0].message.account_id, 7);
+        assert!(store.changes(&changed).await?.is_empty());
+        store.delete_by_chat(-42).await?;
+        assert!(store.changes(&changed).await?.is_empty());
+        store.delete_for_account(input.account_id, -42).await?;
+        assert_eq!(store.changes(&changed).await?.len(), 1);
+        Ok(())
     }
 }

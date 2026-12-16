@@ -9,6 +9,7 @@
 
 pub mod claude;
 pub mod gemini;
+pub mod http;
 pub mod ollama;
 pub mod openai;
 pub mod yandex_tts;

@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use telegram_reader::chat::{find_chat, peer_name};
-use telegram_reader::{get_client, SessionLock};
+use telegram_reader::get_client;
 
 #[derive(Parser)]
 struct Args {
@@ -294,7 +294,10 @@ impl IdeaCollector {
                         idea.sender
                     ));
                     let preview = if idea.text.len() > 200 {
-                        format!("{}...", &idea.text[..200])
+                        format!(
+                            "{}...",
+                            telegram_reader::text::prefix_bytes(&idea.text, 200)
+                        )
                     } else {
                         idea.text.clone()
                     };
@@ -330,7 +333,10 @@ impl IdeaCollector {
                         problem.sender
                     ));
                     let preview = if problem.text.len() > 200 {
-                        format!("{}...", &problem.text[..200])
+                        format!(
+                            "{}...",
+                            telegram_reader::text::prefix_bytes(&problem.text, 200)
+                        )
                     } else {
                         problem.text.clone()
                     };
@@ -413,7 +419,6 @@ async fn main() -> Result<()> {
     println!("📝 Лимит сообщений: {} на чат", args.limit);
     println!();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let mut collector = IdeaCollector::new();

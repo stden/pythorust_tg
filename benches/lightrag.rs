@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 /// Corpus sizes in messages; the largest is the `lightrag` command default.
 const DOC_COUNTS: [usize; 3] = [100, 1_000, DEFAULT_LIMIT];
-/// Retrieval is super-linear in corpus size, so it is measured on smaller corpora.
+/// Retain the original retrieval corpus sizes for comparison.
 const RETRIEVE_DOC_COUNTS: [usize; 3] = [100, 500, 1_000];
 /// Results requested per query (the `lightrag` binary default).
 const RESULTS_PER_QUERY: usize = 5;
@@ -66,6 +66,9 @@ fn sample_message(i: usize) -> RagMessage {
         .naive_utc();
 
     RagMessage {
+        account_id: 1,
+        chat_id: -((i % CHATS.len()) as i64 + 1),
+        source_version: date.and_utc().timestamp(),
         message_id: i as i64,
         chat_title: CHATS[i % CHATS.len()].to_string(),
         sender_name: Some(sender.to_string()),
@@ -114,7 +117,7 @@ fn ingest_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-/// One query against a pre-built index: scores every chunk and walks the graph per chunk.
+/// One query against a pre-built index, using each strategy.
 fn retrieve_benchmark(c: &mut Criterion) {
     let rt = runtime();
     let mut group = c.benchmark_group("lightrag_retrieve");

@@ -1,18 +1,26 @@
 //! LightRAG command helpers (Rust port of `analyze_with_lightrag.py`).
 //!
-//! - Loads messages from MySQL (`telegram_messages`, `telegram_chats`)
+//! - Loads messages from MySQL (`telegram_messages_v2`, `telegram_chats_v2`)
 //! - Builds documents with reactions and engagement
 //! - Builds a lightweight RAG index with internal LightRAG
 
+use crate::{domain::MessageKey, lightrag::retriever::Document};
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
-use mysql_async::{from_row_opt, params, prelude::Queryable, OptsBuilder, Pool, Row};
-use tracing::{debug, info, warn};
+use mysql_async::{
+    params,
+    prelude::{FromValue, Queryable},
+    OptsBuilder, Pool, Row,
+};
+use tracing::{info, warn};
 
 use crate::lightrag::{LightRAGConfig, LightRAGRetriever, RetrievalMode};
 
 /// Type alias for the message row tuple to reduce complexity
 type MessageRowTuple = (
+    i64,
+    i64,
+    i64,
     i64,
     String,
     Option<String>,
@@ -33,6 +41,9 @@ pub const DEFAULT_BATCH_SIZE: usize = 48;
 /// Message fetched from MySQL for RAG.
 #[derive(Debug, Clone)]
 pub struct RagMessage {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub source_version: i64,
     pub message_id: i64,
     pub chat_title: String,
     pub sender_name: Option<String>,
@@ -54,7 +65,7 @@ pub fn mode_from_str(value: &str) -> RetrievalMode {
     }
 }
 
-/// Load messages from MySQL with the same filters as the Python script.
+/// Load the original eligible messages and explicit edits that retire earlier chunks.
 pub async fn load_messages(limit: usize) -> Result<Vec<RagMessage>> {
     let pool = mysql_pool_from_env()?;
     load_messages_from_pool(&pool, limit).await
@@ -68,22 +79,23 @@ async fn load_messages_from_pool(pool: &Pool, limit: usize) -> Result<Vec<RagMes
 
     let sql = r#"
         SELECT
-            tm.id as message_id,
-            tc.title as chat_title,
+            tm.account_id, tm.chat_id, tm.source_version, tm.id as message_id,
+            COALESCE(tc.title,tm.chat_title) as chat_title,
             tm.sender_name,
-            tm.message_text,
+            CASE WHEN LENGTH(tm.message_text)>20 AND tm.message_text NOT LIKE 'http%'
+                 THEN tm.message_text ELSE '' END as message_text,
             tm.date,
             tm.reactions_count,
             tm.reactions_json,
             tm.views,
             tm.forwards,
             tm.reply_to_msg_id
-        FROM telegram_messages tm
-        JOIN telegram_chats tc ON tm.chat_id = tc.id
+        FROM telegram_messages_v2 tm
+        LEFT JOIN telegram_chats_v2 tc ON tm.account_id=tc.account_id AND tm.chat_id = tc.id
         WHERE tm.message_text IS NOT NULL
-          AND LENGTH(tm.message_text) > 20
-          AND tm.message_text NOT LIKE 'http%%'
-        ORDER BY tm.reactions_count DESC, tm.date DESC
+          AND ((LENGTH(tm.message_text)>20 AND tm.message_text NOT LIKE 'http%')
+               OR tm.source_version > TIMESTAMPDIFF(SECOND,'1970-01-01',tm.date))
+        ORDER BY tm.reactions_count DESC, tm.date DESC, tm.account_id DESC, tm.chat_id DESC, tm.id DESC
         LIMIT :limit
     "#;
 
@@ -92,21 +104,28 @@ async fn load_messages_from_pool(pool: &Pool, limit: usize) -> Result<Vec<RagMes
         .await
         .context("failed to fetch messages from MySQL")?;
 
-    let messages = collect_messages(rows.into_iter().map(row_to_message));
+    let messages = collect_messages(
+        rows.into_iter()
+            .map(row_to_message)
+            .collect::<Result<Vec<_>>>()?,
+    );
 
-    conn.disconnect().await.ok();
+    drop(conn);
     info!("Loaded {} messages from MySQL", messages.len());
     Ok(messages)
 }
 
-/// Keep well-formed messages whose trimmed text is not empty.
+/// A previously indexed message can become ineligible after an edit. Carry an
+/// explicit blank replacement for that key. Omitted rows always stay untouched.
 fn collect_messages(rows: impl IntoIterator<Item = Option<RagMessage>>) -> Vec<RagMessage> {
     let mut messages = Vec::new();
     for row in rows {
         match row {
             Some(mut msg) => {
                 msg.message_text = msg.message_text.trim().to_string();
-                if msg.message_text.is_empty() {
+                if msg.message_text.is_empty()
+                    && msg.source_version <= msg.date.and_utc().timestamp()
+                {
                     continue;
                 }
                 messages.push(msg);
@@ -124,41 +143,58 @@ pub async fn build_retriever(
 ) -> Result<LightRAGRetriever> {
     let mut rag = LightRAGRetriever::new(LightRAGConfig::default());
 
-    if messages.is_empty() {
-        return Ok(rag);
-    }
-
-    let documents: Vec<(String, String)> = messages
-        .iter()
-        .map(|m| (format_source(m), format_document(m)))
-        .collect();
-
-    let batch_size = batch_size.max(1);
-    for (idx, chunk) in documents.chunks(batch_size).enumerate() {
-        let before = rag.len();
-        let _ = rag.ingest_documents(chunk).await?;
-        debug!(
-            "Indexed batch {} ({} docs), total chunks: {}",
-            idx + 1,
-            chunk.len(),
-            rag.len()
-        );
-
-        if rag.len() == before {
-            debug!(
-                "Batch {} added no new chunks (possibly empty texts)",
-                idx + 1
-            );
-        }
-    }
-
-    info!(
-        "LightRAG index ready: {} messages -> {} chunks",
-        messages.len(),
-        rag.len()
-    );
-
+    index_messages(&mut rag, messages, batch_size).await?;
     Ok(rag)
+}
+
+/// Each batch is independently durable. On failure, a retry resumes from stored document versions.
+pub async fn index_messages(
+    rag: &mut LightRAGRetriever,
+    messages: &[RagMessage],
+    batch_size: usize,
+) -> Result<usize> {
+    let mut embedded = 0;
+    let mut confirmed = 0;
+    for batch in messages.chunks(batch_size.max(1)) {
+        let documents: Vec<_> = batch
+            .iter()
+            .map(|m| {
+                let id = MessageKey::new(m.account_id, m.chat_id, m.message_id);
+                (
+                    id.to_string(),
+                    format_source(m),
+                    if m.message_text.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format_document(m)
+                    },
+                    m.source_version,
+                )
+            })
+            .collect();
+        let docs: Vec<_> = documents
+            .iter()
+            .map(|(key, source, text, version)| Document {
+                key,
+                source,
+                text,
+                version: *version,
+            })
+            .collect();
+        embedded += rag
+            .ingest_versioned(&docs)
+            .await
+            .inspect_err(|_| {
+                crate::analysis::metrics::ROWS
+                    .with_label_values(&["lightrag_index", "failed"])
+                    .inc()
+            })
+            .with_context(|| {
+                format!("LightRAG batch failed after {confirmed} confirmed messages")
+            })?;
+        confirmed += batch.len();
+    }
+    Ok(embedded)
 }
 
 /// Format a message into a RAG-ready document.
@@ -212,14 +248,34 @@ pub fn format_source(msg: &RagMessage) -> String {
     )
 }
 
-fn row_to_message(row: Row) -> Option<RagMessage> {
-    from_row_opt::<MessageRowTuple>(row)
-        .ok()
-        .and_then(tuple_to_message)
+fn row_to_message(mut row: Row) -> Result<Option<RagMessage>> {
+    fn field<T: FromValue>(row: &mut Row, name: &str) -> Result<T> {
+        row.take_opt(name)
+            .with_context(|| format!("missing column {name}"))?
+            .map_err(|_| anyhow::anyhow!("invalid archive column {name}"))
+    }
+    Ok(tuple_to_message((
+        field(&mut row, "account_id")?,
+        field(&mut row, "chat_id")?,
+        field(&mut row, "source_version")?,
+        field(&mut row, "message_id")?,
+        field(&mut row, "chat_title")?,
+        field(&mut row, "sender_name")?,
+        field(&mut row, "message_text")?,
+        field(&mut row, "date")?,
+        field(&mut row, "reactions_count")?,
+        field(&mut row, "reactions_json")?,
+        field(&mut row, "views")?,
+        field(&mut row, "forwards")?,
+        field(&mut row, "reply_to_msg_id")?,
+    )))
 }
 
 fn tuple_to_message(row: MessageRowTuple) -> Option<RagMessage> {
     let (
+        account_id,
+        chat_id,
+        source_version,
         message_id,
         chat_title,
         sender_name,
@@ -235,6 +291,9 @@ fn tuple_to_message(row: MessageRowTuple) -> Option<RagMessage> {
     let message_text = message_text?;
 
     Some(RagMessage {
+        account_id,
+        chat_id,
+        source_version,
         message_id,
         chat_title,
         sender_name,
@@ -281,6 +340,9 @@ fn format_engagement(msg: &RagMessage) -> Option<String> {
 }
 
 fn mysql_pool_from_env() -> Result<Pool> {
+    if std::env::var_os("DATABASE_URL").is_some() {
+        return crate::analysis::archive::pool();
+    }
     Ok(Pool::new(mysql_opts_from_vars(|key| {
         std::env::var(key).ok()
     })?))
@@ -321,6 +383,9 @@ mod tests {
     #[test]
     fn formats_document_with_engagement_and_reactions() {
         let msg = RagMessage {
+            account_id: 7,
+            chat_id: -5,
+            source_version: 1,
             message_id: 1,
             chat_title: "Test Chat".into(),
             sender_name: Some("EntityA".into()),
@@ -344,6 +409,9 @@ mod tests {
     #[test]
     fn formats_document_without_optional_fields() {
         let msg = RagMessage {
+            account_id: 7,
+            chat_id: -5,
+            source_version: 1,
             message_id: 99,
             chat_title: "No Extras".into(),
             sender_name: None,
@@ -376,6 +444,9 @@ mod tests {
     #[test]
     fn formats_source_with_fallback_sender() {
         let msg = RagMessage {
+            account_id: 7,
+            chat_id: -5,
+            source_version: 1,
             message_id: 7,
             chat_title: "Test".into(),
             sender_name: Some("".into()),
@@ -396,6 +467,9 @@ mod tests {
     #[test]
     fn engagement_string_skips_zero_values() {
         let base = RagMessage {
+            account_id: 7,
+            chat_id: -5,
+            source_version: 1,
             message_id: 0,
             chat_title: "".into(),
             sender_name: None,
@@ -436,6 +510,9 @@ mod tests {
 
     fn sample_message(id: i64, sender: &str, text: &str) -> RagMessage {
         RagMessage {
+            account_id: 7,
+            chat_id: -5,
+            source_version: 1,
             message_id: id,
             chat_title: "Sample Chat".into(),
             sender_name: Some(sender.into()),
@@ -502,6 +579,9 @@ mod tests {
 
     fn row_tuple(text: Option<&str>) -> MessageRowTuple {
         (
+            7,
+            -5,
+            1,
             42,
             "Chat".to_string(),
             Some("Sender".to_string()),
@@ -562,6 +642,27 @@ mod tests {
 
         let no_password = mysql_opts_from_vars(vars(&[("MYSQL_USER", "u")])).unwrap_err();
         assert!(no_password.to_string().contains("MYSQL_PASSWORD not set"));
+    }
+
+    #[tokio::test]
+    async fn test_canonical_identity_survives_label_and_eligibility_changes() -> Result<()> {
+        let mut rag = LightRAGRetriever::with_local(LightRAGConfig::default());
+        let mut one = sample_message(10, "Alice", "Rust event in Berlin tomorrow");
+        let mut two = one.clone();
+        two.chat_id = -8;
+        assert_eq!(index_messages(&mut rag, &[one.clone(), two], 1).await?, 2);
+        one.chat_title = "Renamed".to_owned();
+        assert_eq!(
+            index_messages(&mut rag, std::slice::from_ref(&one), 1).await?,
+            1
+        );
+        assert_eq!(rag.len(), 2);
+        one.message_text.clear();
+        one.source_version = one.date.and_utc().timestamp() + 1;
+        let edited = collect_messages([Some(one)]);
+        assert_eq!(index_messages(&mut rag, &edited, 1).await?, 0);
+        assert_eq!(rag.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]

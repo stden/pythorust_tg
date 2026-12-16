@@ -37,16 +37,22 @@ impl OpenAIClient {
             return Err(Error::InvalidArgument("OPENAI_API_KEY пустой".to_string()));
         }
 
-        let http = Client::builder()
+        let http = super::http::builder()
             .user_agent("telegram_reader/0.1.0")
             .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+            .map_err(|e| Error::ConnectionError(format!("HTTP client error: {}", e)))?;
 
         Ok(Self {
             http,
             api_key,
             base_url: openai_base_url(),
         })
+    }
+
+    /// Use a compatible endpoint with the same connection pool and policy.
+    pub fn with_base_url(mut self, url: String) -> Self {
+        self.base_url = url;
+        self
     }
 
     /// Chat completion.
@@ -57,6 +63,30 @@ impl OpenAIClient {
         temperature: f32,
         max_tokens: u32,
     ) -> Result<String> {
+        self.complete(messages, model, temperature, max_tokens, true)
+            .await
+    }
+
+    /// The durable queue owns the retry budget. Never stack HTTP retries here.
+    pub async fn queued_completion(
+        &self,
+        messages: Vec<ChatMessage>,
+        model: &str,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> anyhow::Result<String> {
+        self.complete(messages, model, temperature, max_tokens, false)
+            .await
+            .map_err(super::http::worker_error)
+    }
+    async fn complete(
+        &self,
+        messages: Vec<ChatMessage>,
+        model: &str,
+        temperature: f32,
+        max_tokens: u32,
+        retry: bool,
+    ) -> Result<String> {
         let request = ChatRequest {
             model: model.to_string(),
             messages,
@@ -64,36 +94,41 @@ impl OpenAIClient {
             max_tokens,
         };
 
-        let response = self
-            .http
-            .post(format!("{}/chat/completions", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("OpenAI request failed: {}", e)))?;
+        let response = super::http::OPENAI
+            .execute(
+                "OpenAI",
+                self.http
+                    .post(format!("{}/chat/completions", self.base_url))
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .json(&request),
+                retry,
+            )
+            .await?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read response: {}", e)))?;
 
         if !status.is_success() {
-            return Err(Error::InvalidArgument(format!(
-                "OpenAI error {}: {}",
-                status, text
-            )));
+            let message = format!("OpenAI error {status}: {text}");
+            return Err(if super::http::permanent(status) {
+                Error::ProviderRejected(message)
+            } else {
+                Error::ProviderError(message)
+            });
         }
 
         let chat_response: ChatResponse = serde_json::from_str(&text)
-            .map_err(|e| Error::InvalidArgument(format!("Invalid response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Invalid response: {}", e)))?;
 
         chat_response
             .choices
             .first()
             .and_then(|c| c.message.content.clone())
-            .ok_or_else(|| Error::InvalidArgument("Empty response from OpenAI".to_string()))
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| Error::ProviderError("Empty response from OpenAI".to_string()))
     }
 
     /// Sales agent (uses a prompt from file).
@@ -125,7 +160,7 @@ impl OpenAIClient {
     pub async fn transcribe_audio(&self, audio_path: &Path, language: &str) -> Result<String> {
         let file_bytes = tokio::fs::read(audio_path)
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read audio file: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read audio file: {}", e)))?;
 
         let file_name = audio_path
             .file_name()
@@ -140,31 +175,31 @@ impl OpenAIClient {
                 reqwest::multipart::Part::bytes(file_bytes).file_name(file_name.to_string()),
             );
 
-        let response = self
-            .http
-            .post(format!("{}/audio/transcriptions", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Whisper request failed: {}", e)))?;
+        let response = super::http::OPENAI
+            .send(
+                "Whisper",
+                self.http
+                    .post(format!("{}/audio/transcriptions", self.base_url))
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .multipart(form),
+            )
+            .await?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read response: {}", e)))?;
 
         if !status.is_success() {
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Whisper error {}: {}",
                 status, text
             )));
         }
 
-        let transcription: TranscriptionResponse = serde_json::from_str(&text).map_err(|e| {
-            Error::InvalidArgument(format!("Invalid transcription response: {}", e))
-        })?;
+        let transcription: TranscriptionResponse = serde_json::from_str(&text)
+            .map_err(|e| Error::ProviderError(format!("Invalid transcription response: {}", e)))?;
 
         Ok(transcription.text)
     }
@@ -177,19 +212,20 @@ impl OpenAIClient {
             input: text.to_string(),
         };
 
-        let response = self
-            .http
-            .post(format!("{}/audio/speech", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("TTS request failed: {}", e)))?;
+        let response = super::http::OPENAI
+            .send(
+                "TTS",
+                self.http
+                    .post(format!("{}/audio/speech", self.base_url))
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .json(&request),
+            )
+            .await?;
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "TTS error {}: {}",
                 status, text
             )));
@@ -198,11 +234,11 @@ impl OpenAIClient {
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to read audio: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to read audio: {}", e)))?;
 
         tokio::fs::write(output_path, &bytes)
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Failed to write file: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Failed to write file: {}", e)))?;
 
         Ok(())
     }
@@ -353,7 +389,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("OpenAI error 429"));
         assert!(msg.contains("rate limited"));
-        completion_mock.assert_calls(1);
+        completion_mock.assert_calls(3);
     }
 
     #[tokio::test]
@@ -799,5 +835,40 @@ mod tests {
 
         assert_eq!(reply, "ok");
         mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn test_durable_provider_respects_retry_after_without_nested_retries() {
+        let server = MockServer::start_async().await;
+        let send = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(429).header("Retry-After", "300");
+        });
+        let err = client(&server)
+            .queued_completion(vec![], "gpt-test", 0.0, 50)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::queue::RetryAfter>()
+                .unwrap()
+                .0
+                .as_secs(),
+            300
+        );
+        send.assert_calls(1);
+    }
+    #[tokio::test]
+    async fn test_durable_provider_rejects_bad_auth_immediately() {
+        let server = MockServer::start_async().await;
+        let send = server.mock(|when, then| {
+            when.method(POST);
+            then.status(401);
+        });
+        let err = client(&server)
+            .queued_completion(vec![], "gpt-test", 0.0, 50)
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::queue::Permanent>());
+        send.assert_calls(1);
     }
 }

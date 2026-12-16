@@ -18,7 +18,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use telegram_reader::chat::peer_name;
-use telegram_reader::{get_client, SessionLock};
+use telegram_reader::get_client;
 
 #[derive(Parser)]
 struct Args {
@@ -190,7 +190,10 @@ impl ChatTaskChecker {
                         task.sender
                     ));
                     let preview = if task.text.len() > 200 {
-                        format!("{}...", &task.text[..200])
+                        format!(
+                            "{}...",
+                            telegram_reader::text::prefix_bytes(&task.text, 200)
+                        )
                     } else {
                         task.text.clone()
                     };
@@ -224,7 +227,7 @@ impl ChatTaskChecker {
                         q.sender
                     ));
                     let preview = if q.text.len() > 200 {
-                        format!("{}...", &q.text[..200])
+                        format!("{}...", telegram_reader::text::prefix_bytes(&q.text, 200))
                     } else {
                         q.text.clone()
                     };
@@ -255,7 +258,7 @@ impl ChatTaskChecker {
                         p.sender
                     ));
                     let preview = if p.text.len() > 200 {
-                        format!("{}...", &p.text[..200])
+                        format!("{}...", telegram_reader::text::prefix_bytes(&p.text, 200))
                     } else {
                         p.text.clone()
                     };
@@ -283,7 +286,6 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let my_username = env::var("MY_NAME").unwrap_or_else(|_| "your_username".to_string());
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     println!("\n🔍 Проверяю чаты за последние {} дней...", args.days);

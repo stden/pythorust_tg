@@ -3,10 +3,11 @@
 use std::collections::HashSet;
 use std::env;
 
+use super::ingestion;
+use crate::queue::{DeliveryError, Permanent};
 use grammers_client::message::Message;
 use grammers_client::Client;
 use regex::Regex;
-use tokio::signal;
 
 use super::peer_info::sender_id;
 use crate::error::{Error, Result};
@@ -150,15 +151,19 @@ impl LinearBot {
         msg: &Message,
         reply_text: Option<&str>,
     ) -> Result<String> {
-        let text = msg.text();
+        let input = self.input(msg.text(), sender_id(msg.sender()), reply_text)?;
+        let issue = self.linear.create_issue(input).await?;
+        Ok(Self::confirmation(&issue))
+    }
 
+    fn input(&self, text: &str, sender: i64, reply_text: Option<&str>) -> Result<CreateIssueInput> {
         // Check command pattern
         let payload = self
             .matches(text)
             .ok_or_else(|| Error::InvalidArgument("Message doesn't match command".to_string()))?;
 
         // Check sender
-        if !self.is_sender_allowed(sender_id(msg.sender())) {
+        if !self.is_sender_allowed(sender) {
             return Err(Error::InvalidArgument("Sender not allowed".to_string()));
         }
 
@@ -188,45 +193,61 @@ impl LinearBot {
             label_ids: vec![],
         };
 
-        let issue = self.linear.create_issue(input).await?;
-
+        Ok(input)
+    }
+    fn confirmation(issue: &crate::linear::CreatedIssue) -> String {
         let identifier = issue.identifier.as_deref().unwrap_or("");
         let url = issue.url.as_deref().unwrap_or("");
 
-        Ok(format!("Создана задача {} {}", identifier, url)
+        format!("Создана задача {} {}", identifier, url)
             .trim()
-            .to_string())
+            .to_string()
     }
 }
 
-/// Run Linear bot (polling version for grammers 0.8).
-pub async fn run_linear_bot(client: Client) -> Result<()> {
+/// The issue and its Telegram acknowledgement are independently fenced.
+pub async fn run_linear_bot(owner: crate::session::TelegramClient) -> Result<()> {
     let config = LinearBotConfig::from_env();
-    let bot = LinearBot::new(config.clone())?;
-
-    tracing::info!(
-        "Linear bot запущен. Команда {}, команда: {}, разрешённые отправители: {}",
-        config.command_prefix,
-        config.team_key.as_deref().unwrap_or("не задана"),
-        allowed_senders_label(&config)
-    );
-
-    // Polling implementation for grammers 0.8
-    let mut last_seen_id: Option<i32> = None;
-
-    loop {
-        tokio::select! {
-            _ = signal::ctrl_c() => {
-                tracing::info!("Остановка бота...");
-                break;
+    tracing::info!(allowed=%allowed_senders_label(&config),"starting Linear bot");
+    let bot = LinearBot::new(config)?;
+    ingestion::serve(
+        owner,
+        "linear",
+        &|text, sender| bot.matches(text).is_some() && bot.is_sender_allowed(sender),
+        |job, client| {
+            let bot = &bot;
+            async move {
+                let msg = ingestion::Incoming::from_job(&job)?;
+                let issue = job
+                    .effect(
+                        "issue",
+                        async {
+                            let input = bot
+                                .input(&msg.text, msg.sender, None)
+                                .map_err(|e| Permanent(e.to_string()))?;
+                            // Resolve read-only lookups before entering the mutation fence.
+                            bot.linear.get_team_id(&input.team_key).await?;
+                            Ok(serde_json::to_string(&input)?)
+                        },
+                        |body| async move {
+                            let input: CreateIssueInput = serde_json::from_str(&body)
+                                .map_err(|e| DeliveryError::Rejected(e.to_string()))?;
+                            let created = bot
+                                .linear
+                                .create_issue(input)
+                                .await
+                                .map_err(|e| DeliveryError::Unknown(e.to_string()))?;
+                            serde_json::to_string(&created)
+                                .map_err(|e| DeliveryError::Unknown(e.to_string()))
+                        },
+                    )
+                    .await?;
+                let created = serde_json::from_str(&issue.remote)?;
+                ingestion::deliver(&client, &job, &msg, &LinearBot::confirmation(&created)).await
             }
-            _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
-                poll_dialogs(&client, &bot, &mut last_seen_id).await;
-            }
-        }
-    }
-
-    Ok(())
+        },
+    )
+    .await
 }
 
 /// Allowed sender ids for the startup log, or "все" when everyone is allowed.
@@ -241,85 +262,6 @@ fn allowed_senders_label(config: &LinearBotConfig) -> String {
         .map(|id| id.to_string())
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Check the newest message of every dialog once; a failed dialog request ends the round.
-async fn poll_dialogs(client: &Client, bot: &LinearBot, last_seen_id: &mut Option<i32>) {
-    let mut dialogs = client.iter_dialogs();
-
-    while let Some(dialog) = dialogs.next().await.transpose() {
-        let dialog = match dialog {
-            Ok(dialog) => dialog,
-            Err(error) => {
-                tracing::error!("Не удалось получить диалоги: {}", error);
-                return;
-            }
-        };
-        let chat = &dialog.peer;
-        let reference = match crate::chat::peer_ref(chat).await {
-            Ok(reference) => reference,
-            Err(error) => {
-                eprintln!(
-                    "Не удалось получить ссылку на чат {:?}: {}",
-                    chat.id(),
-                    error
-                );
-                continue;
-            }
-        };
-        let mut messages = client.iter_messages(reference);
-
-        match messages.next().await {
-            Ok(Some(msg)) => process_message(client, bot, &msg, last_seen_id).await,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::error!(
-                    "Не удалось получить сообщения чата {:?}: {}",
-                    chat.id(),
-                    error
-                );
-            }
-        }
-    }
-}
-
-/// Answer `msg` if it is a new incoming command; remember the newest message seen.
-async fn process_message(
-    client: &Client,
-    bot: &LinearBot,
-    msg: &Message,
-    last_seen_id: &mut Option<i32>,
-) {
-    let msg_id = msg.id();
-    if let Some(last_id) = *last_seen_id {
-        if msg_id <= last_id {
-            return;
-        }
-    }
-
-    if msg.outgoing() {
-        *last_seen_id = Some(msg_id);
-        return;
-    }
-
-    let text = msg.text();
-    if bot.matches(text).is_some() {
-        match bot.handle_message(client, msg, None).await {
-            Ok(response) => {
-                if let Err(e) = msg.reply(response).await {
-                    tracing::error!("Failed to send reply: {}", e);
-                }
-            }
-            Err(e) => {
-                let error_msg = format!("Ошибка: {}", e);
-                if let Err(e) = msg.reply(error_msg).await {
-                    tracing::error!("Failed to send error reply: {}", e);
-                }
-            }
-        }
-    }
-
-    *last_seen_id = Some(msg_id);
 }
 
 #[cfg(test)]
@@ -481,12 +423,9 @@ mod tests {
 
     // --- group C2 tests ---
 
-    use crate::test_support::{
-        incoming_text, message_from_raw, offline_telegram_client, run_with_deadline, tl_message,
-    };
-    use grammers_tl_types as tl;
+    use crate::test_support::{incoming_text, offline_telegram_client};
+
     use httpmock::prelude::*;
-    use std::time::Duration;
 
     const ISSUE_URL: &str = "https://linear.app/acme/issue/ENG-7";
 
@@ -611,83 +550,13 @@ mod tests {
     }
 
     #[test]
-    fn test_poll_dialogs_stops_on_telegram_error() {
-        let result = run_with_deadline(Duration::from_secs(10), async {
-            let bot = build_bot(LinearBotConfig::default());
-            let mut last_seen_id = None;
-            poll_dialogs(&offline_telegram_client(), &bot, &mut last_seen_id).await;
-            last_seen_id
-        });
-
-        assert_eq!(result, Some(None), "polling must give up on errors");
-    }
-
-    #[tokio::test]
-    async fn test_process_message_skips_seen_messages() {
-        let server = MockServer::start_async().await;
-        let (team, _) = mock_issue_creation(&server);
-        let client = offline_telegram_client();
-        let mut last_seen_id = Some(5);
-
-        let msg = incoming_text(&client, 5, "!linear Fix login", 0);
-        process_message(
-            &client,
-            &mocked_bot(&server, Some("ENG")),
-            &msg,
-            &mut last_seen_id,
-        )
-        .await;
-
-        assert_eq!(last_seen_id, Some(5));
-        team.assert_calls(0);
-    }
-
-    #[tokio::test]
-    async fn test_process_message_only_remembers_outgoing_and_plain_messages() {
-        let server = MockServer::start_async().await;
-        let (team, _) = mock_issue_creation(&server);
-        let client = offline_telegram_client();
-        let bot = mocked_bot(&server, Some("ENG"));
-        let outgoing = message_from_raw(
-            &client,
-            tl::types::Message {
-                id: 6,
-                message: "!linear Fix login".to_string(),
-                ..tl_message(0)
-            },
-        );
-        let mut last_seen_id = None;
-
-        process_message(&client, &bot, &outgoing, &mut last_seen_id).await;
-        assert_eq!(last_seen_id, Some(6));
-
-        process_message(
-            &client,
-            &bot,
-            &incoming_text(&client, 7, "hello", 0),
-            &mut last_seen_id,
-        )
-        .await;
-        assert_eq!(last_seen_id, Some(7));
-        team.assert_calls(0);
-    }
-
-    #[tokio::test]
-    async fn test_process_message_handles_new_commands_even_if_reply_fails() {
-        let server = MockServer::start_async().await;
-        let (team, issue) = mock_issue_creation(&server);
-        let client = offline_telegram_client();
-        let mut last_seen_id = Some(7);
-
-        for (id, bot) in [
-            (8, mocked_bot(&server, Some("ENG"))),
-            (9, mocked_bot(&server, None)),
-        ] {
-            let msg = incoming_text(&client, id, "!linear Fix login", 0);
-            process_message(&client, &bot, &msg, &mut last_seen_id).await;
-            assert_eq!(last_seen_id, Some(id));
-        }
-        team.assert_calls(1);
-        issue.assert_calls(1);
+    fn test_input_preserves_stable_linear_payload() {
+        let bot = mocked_bot(&MockServer::start(), Some("ENG"));
+        let issue = bot.input("!linear Fix | context", 25, None).unwrap();
+        let body = serde_json::to_string(&issue).unwrap();
+        let restored: CreateIssueInput = serde_json::from_str(&body).unwrap();
+        assert_eq!(restored.title, "Fix");
+        assert_eq!(restored.description.as_deref(), Some("context"));
+        assert_eq!(restored.team_key, "ENG");
     }
 }

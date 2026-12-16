@@ -122,16 +122,12 @@ impl AIProjectConsultant {
                         .to_string_lossy()
                         .to_string();
 
-                    // Take first 2000 chars
-                    let truncated = if content.len() > 2000 {
-                        content[..2000].to_string()
-                    } else {
-                        content
-                    };
+                    // Bound the bytes sent to the provider without splitting UTF-8.
+                    let truncated = telegram_reader::text::prefix_bytes(&content, 2000);
 
                     documents.push(KnowledgeDoc {
                         file: relative,
-                        content: truncated,
+                        content: truncated.to_owned(),
                     });
                 }
             }
@@ -462,5 +458,26 @@ async fn main() -> Result<()> {
     match args.mode {
         Mode::Interactive => interactive_mode(&args).await,
         Mode::Telegram => telegram_bot_mode(&args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_index_handles_multibyte_character_across_document_limit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let prefix = "я".repeat(999);
+        std::fs::write(directory.path().join("notes.md"), format!("{prefix}🌍"))?;
+        let consultant = AIProjectConsultant::new(
+            OpenAIClient::new("offline")?,
+            "test".into(),
+            directory.path().into(),
+        );
+        let documents = consultant.index_knowledge_base();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].content, prefix);
+        Ok(())
     }
 }

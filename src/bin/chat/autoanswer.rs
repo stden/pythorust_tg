@@ -6,6 +6,6 @@ use telegram_reader::commands::autoanswer;
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
-    autoanswer::run("gpt-4o-mini").await?;
+    telegram_reader::runtime::with_metrics(autoanswer::run("gpt-4o-mini")).await?;
     Ok(())
 }

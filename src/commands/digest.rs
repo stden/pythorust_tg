@@ -3,7 +3,7 @@
 //! Generates AI-powered summaries of chat discussions for stories/reports
 
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use async_openai::{
     config::OpenAIConfig,
     types::chat::{
@@ -88,10 +88,8 @@ pub async fn run(chat_name: &str, config: DigestConfig) -> Result<String> {
         .map_err(|_| Error::InvalidArgument("OPENAI_API_KEY not set".to_string()))?;
 
     let openai_config = OpenAIConfig::new().with_api_key(api_key);
-    let openai_client = OpenAIClient::with_config(openai_config);
+    let openai_client = crate::integrations::http::openai_sdk(openai_config)?;
 
-    // Acquire session lock
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     println!(

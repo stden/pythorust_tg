@@ -5,10 +5,9 @@ Feature: Linear integration
   I want to create issues in Linear
   So that I can track work
 
-  Scenario: Create a Linear client
-    Given I have a Linear API key
-    When I create a Linear client
-    Then the client is created successfully
+  Scenario: Missing API key
+    When I omit the Linear API key
+    Then the Linear client refuses to start
 
   Scenario: Create an issue
     Given I have a Linear API key

@@ -7,7 +7,6 @@ use regex::Regex;
 use telegram_reader::chat::resolve_chat;
 use telegram_reader::config::{ChatEntity, Config};
 use telegram_reader::get_client;
-use telegram_reader::session::SessionLock;
 
 #[derive(Parser)]
 #[command(name = "search_messages")]
@@ -28,7 +27,7 @@ struct Cli {
     ignore_case: bool,
 
     /// Only show messages from specific user ID
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     user_id: Option<i64>,
 
     /// Only show my own messages
@@ -41,7 +40,6 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let cli = Cli::parse();
 
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     let config = Config::new();
@@ -85,8 +83,7 @@ async fn main() -> Result<()> {
         // Filter by user ID
         if let Some(filter_user_id) = cli.user_id {
             if let Some(sender) = message.sender() {
-                let sender_id: i64 = sender.id().to_string().parse().unwrap_or(0);
-                if sender_id != filter_user_id {
+                if sender.id().bot_api_dialog_id() != Some(filter_user_id) {
                     continue;
                 }
             } else {

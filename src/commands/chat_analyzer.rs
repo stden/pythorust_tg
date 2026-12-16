@@ -8,7 +8,7 @@
 use crate::chat::find_chat;
 use crate::integrations::{ClaudeClient, GeminiClient, OllamaClient, OpenAIClient};
 use crate::reactions::count_reactions;
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use crate::{Error, Result};
 use chrono::{DateTime, Duration, Utc};
 use grammers_client::peer::Peer;
@@ -403,7 +403,6 @@ impl ChatAnalysisResult {
 
 /// Analyze chat and write results to disk.
 pub async fn run(chat: &str, config: AnalyzerConfig) -> Result<ChatAnalysisResult> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
     analyze_with_client(&client, chat, config).await
 }

@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  # Manual dispatch always runs the full validation matrix, including coverage.
   workflow_dispatch:
 
 permissions:
@@ -27,7 +28,9 @@ jobs:
   python:
     name: Python lint & test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
+    env:
+      RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v7
 
@@ -43,11 +46,32 @@ jobs:
           cache-dependency-glob: |
             uv.lock
 
-      - name: Install dependencies
-        # Tests use the pure-Python packages, not the compiled extension — skip
-        # building maturin (faster, no Rust needed in the test job).
-        # Use the committed lockfile to keep dependency resolution reproducible.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: python-contract
+          cache-on-failure: true
+
+      - name: Install frozen dependencies
         run: uv sync --frozen --no-install-project --dev --no-progress
+
+      - name: Install and verify the actual extension
+        run: |
+          uv run --no-sync maturin build --locked --out dist
+          uv pip install --python .venv/bin/python --no-deps --force-reinstall dist/*.whl
+          uv run --no-sync python -I tests/wheel_contract.py
+
+      - name: Build offline CLI fixtures
+        run: >
+          cargo build --locked --no-default-features --bin telegram_reader --bin linear_bot
+          --bin ai_project_consultant --bin n8n_backup --bin task_assistant_bot
+          --bin sales_bot --bin credit_expert_bot
+
+      - name: Run supported behavior scenarios
+        run: uv run --no-sync behave
 
       - name: Ruff lint
         run: uv run --no-sync ruff check .
@@ -61,7 +85,7 @@ jobs:
 
       - name: Run tests with coverage
         if: github.event_name != 'pull_request'
-        run: uv run --no-sync python -m pytest --cov --cov-report=xml --cov-report=term-missing --cov-fail-under=50 -q
+        run: uv run --no-sync python -m pytest --cov --cov-report=xml --cov-report=term-missing --cov-fail-under=90 -q
         # Telegram scripts that require interactive sessions are intentionally not executed in CI.
 
   rust-fmt:
@@ -119,6 +143,19 @@ jobs:
     name: Rust test
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: fixture
+          MYSQL_DATABASE: contract
+          MYSQL_USER: fixture
+          MYSQL_PASSWORD: contract
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -pfixture"
+          --health-interval=5s --health-timeout=5s --health-retries=24
     env:
       RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
     steps:
@@ -143,8 +180,21 @@ jobs:
           shared-key: rust-test
           cache-on-failure: true
 
+      - name: Test independent core and queue
+        run: cargo test --locked -p telegram-core -p telegram-queue
+
       - name: Run tests
         run: cargo nextest run --locked --workspace --all-features
+
+      - name: Check migrations and bot delivery against disposable MySQL
+        env:
+          TEST_MYSQL_URL: mysql://fixture:contract@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/contract
+          TEST_INDEX_MYSQL_URL: mysql://fixture:contract@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/contract
+        run: >
+          cargo test --locked --all-features --lib --bin sales_bot --bin credit_expert_bot --
+          --ignored --test-threads=1
+          history_contract:: history::tests::test_migration_legacy_context_and_redelivery
+          analysis::archive::tests::test_mysql_archive_repeated_migration_and_observations
 
       - name: Run doctests
         run: cargo test --locked --workspace --doc --all-features
@@ -153,7 +203,7 @@ jobs:
     name: Rust coverage
     runs-on: ubuntu-latest
     needs: rust-test
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
     if: github.event_name != 'pull_request'
@@ -178,11 +228,11 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2.91.1
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,cargo-nextest
 
       - name: Generate coverage
-        # Measure the library (the tested core); thin/bot bins are CLI entry points.
-        run: cargo llvm-cov --locked --lib --cobertura --output-path cobertura.xml --fail-under-lines 30
+        # Isolate process-global environment and working-directory tests.
+        run: cargo llvm-cov nextest --locked --workspace --all-features --lib --bins --cobertura --output-path cobertura.xml --fail-under-lines 30
 
   ci-status:
     name: CI status
@@ -192,23 +242,24 @@ jobs:
     if: always()
     steps:
       - name: Check required jobs
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
-          if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" ]]; then
-            echo "A required CI job failed."
-            exit 1
-          fi
-          if [[ "${{ contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
-            echo "A required CI job was cancelled."
-            exit 1
-          fi
-          echo "Required CI jobs passed or were skipped (coverage runs on pushes only)."
+          jq -e '
+            keys == ["python", "rust-clippy", "rust-coverage", "rust-fmt", "rust-test"] and
+            all(to_entries[];
+              if .key == "rust-coverage" and env.EVENT == "pull_request"
+              then .value.result == "skipped"
+              else .value.result == "success" end
+            )' <<< "$CHECKS"
 
   build-rust:
     name: Build Rust release artifacts
     runs-on: ubuntu-latest
-    needs: [rust-fmt, rust-clippy, rust-test]
+    needs: ci-status
     timeout-minutes: 30
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v7
 
@@ -242,9 +293,9 @@ jobs:
   build-python:
     name: Build Python distributions
     runs-on: ubuntu-latest
-    needs: python
-    timeout-minutes: 15
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: ci-status
+    timeout-minutes: 35
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v7
 
@@ -267,10 +318,17 @@ jobs:
           shared-key: maturin-build
           cache-on-failure: true
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
       - name: Build Python packages
         run: |
-          uv sync --frozen --dev --no-progress
-          uv build
+          uv sync --frozen --no-install-project --dev --no-progress
+          uv run --no-sync maturin build --locked --release --out dist
+          uv run --no-sync maturin sdist --out dist
+          uv pip install --python .venv/bin/python --no-deps --force-reinstall dist/*.whl
+          uv run --no-sync python -I tests/wheel_contract.py
 
       - name: Upload Python distributions
         uses: actions/upload-artifact@v7
@@ -283,7 +341,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-rust, build-python]
     timeout-minutes: 10
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:

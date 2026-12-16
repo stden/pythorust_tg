@@ -1,0 +1,17 @@
+[package]
+name = "telegram-queue"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+futures = "0.3.34"
+libsql = { version = "0.10.0", default-features = false, features = ["core"] }
+prometheus = "0.14.0"
+tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt"] }
+tracing = "0.1.44"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

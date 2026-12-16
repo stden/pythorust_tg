@@ -9,7 +9,7 @@
 //! Usage:
 //!   DEVOPS_BOT_TOKEN=... cargo run --bin devops_ai_bot
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use dotenvy::dotenv;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -21,12 +21,12 @@ use teloxide::dispatching::UpdateFilterExt;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use tokio::net::TcpStream;
-use tokio::process::Command;
-use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 use telegram_reader::integrations::openai::{ChatMessage, OpenAIClient};
+use telegram_reader::operations::{deadline, dispatch, Action, AllowedUsers, CommandSpec};
+use telegram_reader::text::{prefix_bytes, suffix_bytes};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "Ты — DevOps/Backend ассистент. Отвечай коротко и по шагам. \
     Всегда предлагай безопасные команды, проверяй статус сервисов, помни про логи и порты. \
@@ -44,9 +44,9 @@ struct ServiceConfig {
     expected_status: u16,
     #[serde(default = "default_timeout")]
     timeout: f64,
-    restart_command: Option<String>,
-    log_command: Option<String>,
-    status_command: Option<String>,
+    restart_command: Option<CommandSpec>,
+    log_command: Option<CommandSpec>,
+    status_command: Option<CommandSpec>,
     tcp_host: Option<String>,
     tcp_port: Option<u16>,
     service_name: Option<String>,
@@ -75,7 +75,8 @@ struct MonitorConfig {
 /// Bot configuration.
 #[derive(Debug, Clone, Deserialize, Default)]
 struct BotConfig {
-    allowed_users: Option<Vec<i64>>,
+    #[serde(default)]
+    allowed_users: Vec<i64>,
 }
 
 /// YAML config structure.
@@ -104,44 +105,101 @@ struct AppState {
     config: Config,
     ai: OpenAIClient,
     ai_model: String,
-    allowed_users: Vec<i64>,
-    last_status: Mutex<HashMap<String, bool>>,
-    last_alert: Mutex<HashMap<String, Instant>>,
+    allowed_users: AllowedUsers,
+    http: reqwest::Client,
 }
 
-impl AppState {
-    fn is_allowed(&self, user_id: i64) -> bool {
-        self.allowed_users.is_empty() || self.allowed_users.contains(&user_id)
-    }
+fn load_config() -> Result<Config> {
+    let path = env::var("DEVOPS_BOT_CONFIG").unwrap_or_else(|_| "devops_bot.yml".to_string());
+    let content =
+        std::fs::read_to_string(Path::new(&path)).with_context(|| format!("Cannot read {path}"))?;
+    parse_config(&content).with_context(|| format!("Invalid {path}"))
 }
 
-/// Load config from YAML file.
-fn load_config() -> Config {
-    let config_path =
-        env::var("DEVOPS_BOT_CONFIG").unwrap_or_else(|_| "devops_bot.yml".to_string());
-    let path = Path::new(&config_path);
-
-    if !path.exists() {
-        warn!("Config file {} not found, using defaults", config_path);
-        return Config::default();
+/// Resolve placeholders after parsing YAML so environment values containing
+/// quotes, colons, pipes or newlines cannot change the structure of the file.
+fn resolve_values(value: &mut serde_yaml::Value, key: &str) -> Result<()> {
+    use serde_yaml::Value;
+    match value {
+        Value::Mapping(map) => {
+            for (key, value) in map {
+                resolve_values(value, key.as_str().unwrap_or_default())?;
+            }
+        }
+        Value::Sequence(items) => {
+            for item in items {
+                resolve_values(item, key)?;
+            }
+        }
+        Value::String(raw) if raw.contains("${") => {
+            let expanded = expand_env_vars(raw);
+            *value = if expanded.is_empty() {
+                Value::Null
+            } else if matches!(
+                key,
+                "alert_chat_id"
+                    | "interval_seconds"
+                    | "cooldown_seconds"
+                    | "timeout"
+                    | "tcp_port"
+                    | "expected_status"
+                    | "enabled"
+                    | "allowed_users"
+            ) {
+                serde_yaml::from_str(&expanded).with_context(|| format!("Invalid {key}"))?
+            } else {
+                Value::String(expanded)
+            };
+        }
+        _ => {}
     }
+    Ok(())
+}
 
-    match std::fs::read_to_string(path) {
-        Ok(content) => match serde_yaml::from_str(&expand_env_vars(&content)) {
-            Ok(cfg) => {
-                info!("Loaded config from {}", config_path);
-                cfg
-            }
-            Err(e) => {
-                error!("Failed to parse config: {}", e);
-                Config::default()
-            }
-        },
-        Err(e) => {
-            error!("Failed to read config: {}", e);
-            Config::default()
+fn parse_config(content: &str) -> Result<Config> {
+    let mut raw = serde_yaml::from_str(content)?;
+    resolve_values(&mut raw, "")?;
+    if let Some(users) = raw.get("bot").and_then(|bot| bot.get("allowed_users")) {
+        ensure!(
+            users.is_sequence(),
+            "bot.allowed_users must be a list of positive Telegram user IDs"
+        );
+    }
+    let mut config: Config =
+        serde_yaml::from_value(raw).context("Check bot.allowed_users and service settings")?;
+    ensure!(
+        config.monitor.interval_seconds.unwrap_or(300) > 0,
+        "monitor.interval_seconds must be positive"
+    );
+    for (name, svc) in &mut config.services {
+        ensure!(
+            !name.is_empty() && !name.contains(':') && name.len() <= 52,
+            "Invalid service name {name:?}"
+        );
+        if svc.name.is_empty() {
+            svc.name = name.clone();
+        }
+        deadline(svc.timeout).with_context(|| format!("Invalid timeout for {name}"))?;
+        if svc.kind == "systemd" && svc.status_command.is_none() {
+            svc.status_command = Some(CommandSpec::Exec {
+                program: "/usr/bin/systemctl".into(),
+                args: vec![
+                    "is-active".into(),
+                    "--".into(),
+                    svc.service_name.clone().unwrap_or_else(|| name.clone()),
+                ],
+            });
+        }
+        for command in [&svc.status_command, &svc.log_command, &svc.restart_command]
+            .into_iter()
+            .flatten()
+        {
+            command
+                .validate()
+                .with_context(|| format!("Invalid command for {name}"))?;
         }
     }
+    Ok(config)
 }
 
 fn expand_env_vars(input: &str) -> String {
@@ -166,7 +224,7 @@ fn expand_env_vars(input: &str) -> String {
 }
 
 /// Check HTTP service.
-async fn check_http(svc: &ServiceConfig) -> CheckResult {
+async fn check_http(client: &reqwest::Client, svc: &ServiceConfig) -> CheckResult {
     let url = match &svc.url {
         Some(u) => u,
         None => {
@@ -179,15 +237,14 @@ async fn check_http(svc: &ServiceConfig) -> CheckResult {
         }
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs_f64(svc.timeout))
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-
     let start = Instant::now();
 
-    match client.get(url).send().await {
+    match client
+        .get(url)
+        .timeout(Duration::from_secs_f64(svc.timeout))
+        .send()
+        .await
+    {
         Ok(resp) => {
             let latency_ms = start.elapsed().as_millis() as u64;
             let status = resp.status().as_u16();
@@ -203,7 +260,7 @@ async fn check_http(svc: &ServiceConfig) -> CheckResult {
         Err(e) => CheckResult {
             name: svc.name.clone(),
             ok: false,
-            detail: e.to_string(),
+            detail: e.without_url().to_string(),
             latency_ms: None,
         },
     }
@@ -271,23 +328,20 @@ async fn check_status_command(svc: &ServiceConfig) -> CheckResult {
         }
     };
 
-    match run_command(cmd, svc.timeout).await {
-        Ok((code, stdout, stderr)) => {
-            let output = if stdout.trim().is_empty() {
-                stderr.trim()
-            } else {
-                stdout.trim()
-            };
-            let ok = code == 0 && (output.contains("active") || output.contains("running"));
-
+    match Action::Status
+        .run(cmd, Duration::from_secs_f64(svc.timeout))
+        .await
+    {
+        Ok(result) => {
+            let output = result.detail();
+            let ok = result.code == 0
+                && output
+                    .split_whitespace()
+                    .any(|word| matches!(word, "active" | "running"));
             CheckResult {
                 name: svc.name.clone(),
                 ok,
-                detail: if output.is_empty() {
-                    format!("exit {}", code)
-                } else {
-                    output.to_string()
-                },
+                detail: prefix_bytes(&output, 1500).to_owned(),
                 latency_ms: None,
             }
         }
@@ -301,9 +355,9 @@ async fn check_status_command(svc: &ServiceConfig) -> CheckResult {
 }
 
 /// Check any service based on kind.
-async fn check_service(svc: &ServiceConfig) -> CheckResult {
+async fn check_service(client: &reqwest::Client, svc: &ServiceConfig) -> CheckResult {
     match svc.kind.as_str() {
-        "http" => check_http(svc).await,
+        "http" => check_http(client, svc).await,
         "tcp" => check_tcp(svc).await,
         "systemd" | "command" => check_status_command(svc).await,
         _ => CheckResult {
@@ -313,21 +367,6 @@ async fn check_service(svc: &ServiceConfig) -> CheckResult {
             latency_ms: None,
         },
     }
-}
-
-/// Run a shell command.
-async fn run_command(cmd: &str, timeout_secs: f64) -> Result<(i32, String, String)> {
-    let output = timeout(
-        Duration::from_secs_f64(timeout_secs),
-        Command::new("sh").args(["-c", cmd]).output(),
-    )
-    .await??;
-
-    Ok((
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    ))
 }
 
 /// Handle /start command.
@@ -388,7 +427,7 @@ async fn handle_status(
     let mut lines = Vec::new();
     for name in names {
         if let Some(svc) = state.config.services.get(&name) {
-            let result = check_service(svc).await;
+            let result = check_service(&state.http, svc).await;
             let emoji = if result.ok { "✅" } else { "❌" };
             let latency = result
                 .latency_ms
@@ -398,7 +437,10 @@ async fn handle_status(
         }
     }
 
-    bot.send_message(msg.chat.id, lines.join("\n")).await?;
+    let report = lines.join("\n");
+    for chunk in telegram_reader::text::telegram_chunks(&report) {
+        bot.send_message(msg.chat.id, chunk).await?;
+    }
     Ok(())
 }
 
@@ -421,7 +463,7 @@ async fn handle_logs(bot: Bot, msg: Message, state: Arc<AppState>, parts: Vec<&s
     };
 
     let log_cmd = match &svc.log_command {
-        Some(c) => c.clone(),
+        Some(c) => c,
         None => {
             bot.send_message(msg.chat.id, "Для сервиса не настроена команда логов.")
                 .await?;
@@ -429,34 +471,18 @@ async fn handle_logs(bot: Bot, msg: Message, state: Arc<AppState>, parts: Vec<&s
         }
     };
 
-    let grep_term = if parts.len() > 2 { parts[2] } else { "" };
-    let cmd = if grep_term.is_empty() {
-        log_cmd
-    } else {
-        format!("{} | grep -i '{}'", log_cmd, grep_term)
-    };
+    let filter = parts[2..].join(" ");
 
     bot.send_message(msg.chat.id, format!("🪵 Читаю логи {}...", svc_name))
         .await?;
 
-    match run_command(&cmd, svc.timeout).await {
-        Ok((code, stdout, stderr)) => {
-            let mut output = if stdout.trim().is_empty() {
-                stderr.trim().to_string()
-            } else {
-                stdout.trim().to_string()
-            };
-
-            if output.is_empty() {
-                output = format!("empty (exit {})", code);
-            }
-
-            // Truncate if too long
-            if output.len() > 3500 {
-                output = output[output.len() - 3500..].to_string();
-            }
-
-            bot.send_message(msg.chat.id, format!("```\n{}\n```", output))
+    match Action::Logs(&filter)
+        .run(log_cmd, Duration::from_secs_f64(svc.timeout))
+        .await
+    {
+        Ok(result) => {
+            let output = result.detail();
+            bot.send_message(msg.chat.id, suffix_bytes(&output, 3500))
                 .await?;
         }
         Err(e) => {
@@ -491,26 +517,20 @@ async fn handle_restart(
         }
     };
 
-    let restart_cmd = match &svc.restart_command {
-        Some(c) => c,
-        None => {
-            bot.send_message(msg.chat.id, "Для сервиса не настроена команда перезапуска.")
-                .await?;
-            return Ok(());
-        }
-    };
+    if svc.restart_command.is_none() {
+        bot.send_message(msg.chat.id, "Для сервиса не настроена команда перезапуска.")
+            .await?;
+        return Ok(());
+    }
 
     let keyboard = InlineKeyboardMarkup::new(vec![vec![
         InlineKeyboardButton::callback("✅ Подтвердить", format!("restart:{}:yes", svc_name)),
         InlineKeyboardButton::callback("❌ Отмена", format!("restart:{}:no", svc_name)),
     ]]);
 
-    bot.send_message(
-        msg.chat.id,
-        format!("Перезапустить {}? Команда:\n`{}`", svc_name, restart_cmd),
-    )
-    .reply_markup(keyboard)
-    .await?;
+    bot.send_message(msg.chat.id, format!("Перезапустить {}?", svc_name))
+        .reply_markup(keyboard)
+        .await?;
 
     Ok(())
 }
@@ -557,9 +577,7 @@ async fn handle_ask(bot: Bot, msg: Message, state: Arc<AppState>, question: Stri
 /// Handle callback queries (restart confirmation).
 async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Result<()> {
     let data = q.data.as_deref().unwrap_or("");
-    let user_id = q.from.id.0 as i64;
-
-    if !state.is_allowed(user_id) {
+    if !state.allowed_users.allows(Some(q.from.id.0)) || q.message.is_none() {
         bot.answer_callback_query(q.id.clone())
             .text("⛔ Нет доступа")
             .show_alert(true)
@@ -572,7 +590,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
     }
 
     let parts: Vec<&str> = data.split(':').collect();
-    if parts.len() != 3 {
+    if parts.len() != 3 || !matches!(parts[2], "yes" | "no") {
         return Ok(());
     }
 
@@ -620,28 +638,28 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
         .await?;
     }
 
-    let (code, stdout, stderr) = run_command(restart_cmd, f64::max(30.0, svc.timeout)).await?;
-    let mut result = if stdout.trim().is_empty() {
-        stderr.trim().to_string()
-    } else {
-        stdout.trim().to_string()
+    let restart = Action::Restart {
+        service: svc_name,
+        callback: &q.id.0,
     };
-
-    if result.is_empty() {
-        result = format!("exit {}", code);
-    }
+    let result = match restart
+        .run(
+            restart_cmd,
+            Duration::from_secs_f64(30.0_f64.max(svc.timeout)),
+        )
+        .await
+    {
+        Ok(output) => format!("exit {}: {}", output.code, output.detail()),
+        Err(error) => format!("❌ {error}"),
+    };
+    let result = prefix_bytes(&result, 1500);
 
     // Check status after restart
     let status_line = {
-        let check = check_service(svc).await;
+        let check = check_service(&state.http, svc).await;
         let emoji = if check.ok { "✅" } else { "❌" };
         format!("\n{} После перезапуска: {}", emoji, check.detail)
     };
-
-    // Truncate
-    if result.len() > 1500 {
-        result = result[result.len() - 1500..].to_string();
-    }
 
     if let Some(msg) = &q.message {
         bot.edit_message_text(
@@ -658,207 +676,139 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
     Ok(())
 }
 
-/// Background monitoring loop.
-async fn monitor_loop(bot: Bot, state: Arc<AppState>) {
-    let monitor_cfg = &state.config.monitor;
-    if !monitor_cfg.enabled {
-        info!("Monitor disabled in config");
-        return;
-    }
+/// Only a delivered failure opens an incident. A failed recovery remains due.
+#[derive(Default)]
+struct AlertState {
+    last_failure_sent: Option<Instant>,
+}
 
-    let interval = monitor_cfg.interval_seconds.unwrap_or(300);
-    let cooldown = monitor_cfg.cooldown_seconds.unwrap_or(300);
-    let alert_chat_id = match monitor_cfg.alert_chat_id.or_else(|| {
-        env::var("DEVOPS_ALERT_CHAT_ID")
-            .ok()
-            .and_then(|s| s.parse().ok())
-    }) {
-        Some(id) => ChatId(id),
-        None => {
-            warn!("No alert_chat_id configured, monitoring disabled");
-            return;
+impl AlertState {
+    fn due(&self, healthy: bool, now: Instant, cooldown: Duration) -> bool {
+        match (healthy, self.last_failure_sent) {
+            (false, Some(last)) => now.saturating_duration_since(last) >= cooldown,
+            (false, None) | (true, Some(_)) => true,
+            (true, None) => false,
         }
-    };
-
-    if state.config.services.is_empty() {
-        info!("No services configured, monitor loop skipped");
-        return;
     }
 
-    info!(
-        "Starting monitor loop for {} services",
-        state.config.services.len()
-    );
+    async fn deliver(
+        &mut self,
+        healthy: bool,
+        send: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        send.await?;
+        self.last_failure_sent = (!healthy).then(Instant::now);
+        Ok(())
+    }
+}
 
+async fn monitor_loop(bot: Bot, state: Arc<AppState>) -> Result<()> {
+    let config = &state.config.monitor;
+    if !config.enabled || state.config.services.is_empty() {
+        info!("Service monitoring disabled");
+        return std::future::pending().await;
+    }
+    let Some(chat) = config
+        .alert_chat_id
+        .or_else(|| env::var("DEVOPS_ALERT_CHAT_ID").ok()?.parse().ok())
+    else {
+        warn!(
+            ready = false,
+            "No alert_chat_id configured, monitoring disabled"
+        );
+        return std::future::pending().await;
+    };
+    let interval = Duration::from_secs(config.interval_seconds.unwrap_or(300));
+    let cooldown = Duration::from_secs(config.cooldown_seconds.unwrap_or(300));
+    let mut alerts = HashMap::<&str, AlertState>::new();
     loop {
         for (name, svc) in &state.config.services {
-            let result = check_service(svc).await;
-            let prev = {
-                let lock = state.last_status.lock().await;
-                lock.get(name).copied()
-            };
-
-            // Update status
-            {
-                let mut lock = state.last_status.lock().await;
-                lock.insert(name.clone(), result.ok);
+            let result = check_service(&state.http, svc).await;
+            let alert = alerts.entry(name).or_default();
+            if !alert.due(result.ok, Instant::now(), cooldown) {
+                continue;
             }
-
-            let now = Instant::now();
-
-            if !result.ok {
-                // Check cooldown
-                let should_alert = {
-                    let lock = state.last_alert.lock().await;
-                    match lock.get(name) {
-                        Some(last) => now.duration_since(*last).as_secs() >= cooldown,
-                        None => true,
-                    }
-                };
-
-                if prev != Some(false) || should_alert {
-                    // Send alert
-                    let _ = bot
-                        .send_message(alert_chat_id, format!("❌ {}: {}", name, result.detail))
-                        .await;
-
-                    let mut lock = state.last_alert.lock().await;
-                    lock.insert(name.clone(), now);
-                }
-            } else if prev == Some(false) {
-                // Recovered
-                let _ = bot
-                    .send_message(
-                        alert_chat_id,
-                        format!("✅ {} восстановился ({})", name, result.detail),
+            let message = if result.ok {
+                format!("✅ {name} восстановился ({})", result.detail)
+            } else {
+                format!("❌ {name}: {}", result.detail)
+            };
+            let sent = alert
+                .deliver(result.ok, async {
+                    timeout(
+                        Duration::from_secs(30),
+                        bot.send_message(ChatId(chat), prefix_bytes(&message, 3900))
+                            .send(),
                     )
-                    .await;
+                    .await??;
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = sent {
+                warn!(%error, service = name, ready = false, "Alert failed and remains due on the next check");
             }
         }
-
-        tokio::time::sleep(Duration::from_secs(interval)).await;
+        tokio::time::sleep(interval).await;
     }
+}
+
+async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Result<()> {
+    if msg.sender_chat.is_some()
+        || !state
+            .allowed_users
+            .allows(msg.from.as_ref().map(|u| u.id.0))
+    {
+        bot.send_message(msg.chat.id, "⛔ Доступ запрещен.").await?;
+        return Ok(());
+    }
+    let text = msg.text().unwrap_or("").to_owned();
+    let parts: Vec<_> = text.split_whitespace().collect();
+    let cmd = parts.first().copied().unwrap_or_default().to_lowercase();
+    match cmd.as_str() {
+        "/start" | "/help" => handle_start(bot, msg).await?,
+        "/status" => {
+            handle_status(bot, msg, state, parts.get(1).map(|name| name.to_string())).await?
+        }
+        "/logs" => handle_logs(bot, msg, state, parts).await?,
+        "/restart" => handle_restart(bot, msg, state, parts).await?,
+        "/ask" => {
+            handle_ask(
+                bot,
+                msg,
+                state,
+                text.strip_prefix("/ask").unwrap_or("").trim().to_owned(),
+            )
+            .await?
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv().ok();
     tracing_subscriber::fmt::init();
-
+    let config = load_config()?;
+    let allowed_users = AllowedUsers::load(&config.bot.allowed_users, "DEVOPS_ALLOWED_USERS")?;
     let token = env::var("DEVOPS_BOT_TOKEN")
         .or_else(|_| env::var("TASK_ASSISTANT_BOT_TOKEN"))
         .or_else(|_| env::var("TELEGRAM_BOT_TOKEN"))
         .context("Set DEVOPS_BOT_TOKEN in environment")?;
 
-    let ai = OpenAIClient::from_env()?;
-    let ai_model = env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
-
-    let mut config = load_config();
-
-    // Ensure service names are set
-    for (name, svc) in config.services.iter_mut() {
-        if svc.name.is_empty() {
-            svc.name = name.clone();
-        }
-        // Generate status command for systemd services
-        if svc.kind == "systemd" && svc.status_command.is_none() {
-            let service_name = svc.service_name.as_ref().unwrap_or(name);
-            svc.status_command = Some(format!("systemctl is-active {}", service_name));
-        }
-    }
-
-    // Get allowed users from config and env
-    let mut allowed_users: Vec<i64> = config.bot.allowed_users.clone().unwrap_or_default();
-    if let Ok(env_users) = env::var("DEVOPS_ALLOWED_USERS") {
-        for part in env_users.split(',') {
-            if let Ok(id) = part.trim().parse() {
-                if !allowed_users.contains(&id) {
-                    allowed_users.push(id);
-                }
-            }
-        }
-    }
-
     let state = Arc::new(AppState {
         config,
-        ai,
-        ai_model,
+        ai: OpenAIClient::from_env()?,
+        ai_model: env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string()),
         allowed_users,
-        last_status: Mutex::new(HashMap::new()),
-        last_alert: Mutex::new(HashMap::new()),
+        http: telegram_reader::integrations::http::builder().build()?,
     });
-
-    info!("Starting DevOps AI Bot...");
-
     let bot = Bot::new(token);
-
-    // Start monitor loop
-    let bot_clone = bot.clone();
-    let state_clone = state.clone();
-    tokio::spawn(async move {
-        monitor_loop(bot_clone, state_clone).await;
-    });
-
+    let monitor = monitor_loop(bot.clone(), state.clone());
     let handler = dptree::entry()
-        // Callback queries
-        .branch(Update::filter_callback_query().endpoint({
-            let state = state.clone();
-            move |bot: Bot, q: CallbackQuery| {
-                let state = state.clone();
-                async move { handle_callback(bot, q, state).await }
-            }
-        }))
-        // Commands
-        .branch(Update::filter_message().endpoint({
-            let state = state.clone();
-            move |bot: Bot, msg: Message| {
-                let state = state.clone();
-                async move {
-                    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
-                    if !state.is_allowed(user_id) {
-                        bot.send_message(msg.chat.id, "⛔ Доступ запрещен.").await?;
-                        return Ok::<_, anyhow::Error>(());
-                    }
-
-                    let text = msg.text().unwrap_or("").to_string();
-                    let parts: Vec<String> =
-                        text.split_whitespace().map(|s| s.to_string()).collect();
-                    let cmd = parts.first().map(|s| s.to_lowercase()).unwrap_or_default();
-
-                    match cmd.as_str() {
-                        "/start" | "/help" => handle_start(bot, msg).await?,
-                        "/status" => {
-                            let target = parts.get(1).cloned();
-                            handle_status(bot, msg, state.clone(), target).await?
-                        }
-                        "/logs" => {
-                            let parts_refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
-                            handle_logs(bot, msg, state.clone(), parts_refs).await?
-                        }
-                        "/restart" => {
-                            let parts_refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
-                            handle_restart(bot, msg, state.clone(), parts_refs).await?
-                        }
-                        "/ask" => {
-                            let question =
-                                text.strip_prefix("/ask").unwrap_or("").trim().to_string();
-                            handle_ask(bot, msg, state.clone(), question).await?
-                        }
-                        _ => {}
-                    }
-
-                    Ok(())
-                }
-            }
-        }));
-
-    Dispatcher::builder(bot, handler)
-        .enable_ctrlc_handler()
-        .build()
-        .dispatch()
-        .await;
-
-    Ok(())
+        .branch(Update::filter_callback_query().endpoint(handle_callback))
+        .branch(Update::filter_message().endpoint(handle_message));
+    dispatch(bot, handler, state, monitor).await
 }
 
 #[cfg(test)]
@@ -894,5 +844,140 @@ mod tests {
         let expanded = expand_env_vars("restart_command: ${N8N_RESTART_COMMAND}");
 
         assert_eq!(expanded, "restart_command: echo restart");
+    }
+
+    #[test]
+    fn test_allowlist_and_service_configuration_fail_closed() -> Result<()> {
+        let config = parse_config("bot: {allowed_users: []}")?;
+        assert!(
+            AllowedUsers::parse(&config.bot.allowed_users, "DEVOPS_ALLOWED_USERS", None).is_err()
+        );
+        for body in [
+            "bot: {allowed_users: [1, invalid]}",
+            "bot: {allowed_users: 1}",
+            "bot: {allowed_users: null}",
+            "services: {test: {timeout: .nan}}",
+            "services: {test: {timeout: -2}}",
+            "services: {test: {restart_command: {program: relative}}}",
+            "monitor: {interval_seconds: 0}",
+            "bot: [",
+        ] {
+            assert!(parse_config(body).is_err(), "{body}");
+        }
+        let config = parse_config("bot: {allowed_users: [12]}")?;
+        let users = AllowedUsers::parse(
+            &config.bot.allowed_users,
+            "DEVOPS_ALLOWED_USERS",
+            Some("24, 12"),
+        )?;
+        assert!(users.allows(Some(12)) && users.allows(Some(24)));
+        assert!(!users.allows(Some(13)));
+        assert!(AllowedUsers::parse(
+            &config.bot.allowed_users,
+            "DEVOPS_ALLOWED_USERS",
+            Some("13,invalid")
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_configuration_preserves_argv_and_shell_templates() -> Result<()> {
+        let script = "printf '%s' 'a: b' | cat";
+        let _guard = EnvGuard::set("TEST_LOG_TEMPLATE", script);
+        let config = parse_config(
+            r#"
+services:
+  web:
+    kind: systemd
+    service_name: "a; b"
+    log_command: ${TEST_LOG_TEMPLATE}
+    restart_command:
+      program: /usr/bin/printf
+      args: ["%s", "a; b"]
+"#,
+        )?;
+        let svc = &config.services["web"];
+        assert!(matches!(&svc.log_command, Some(CommandSpec::Shell(command)) if command == script));
+        assert!(
+            matches!(&svc.status_command, Some(CommandSpec::Exec { args, .. }) if args == &["is-active", "--", "a; b"])
+        );
+        assert!(
+            matches!(&svc.restart_command, Some(CommandSpec::Exec { args, .. }) if args == &["%s", "a; b"])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_alert_cooldown_starts_on_delivery_and_failed_recovery_is_retryable() -> Result<()>
+    {
+        let mut alert = AlertState::default();
+        let cooldown = Duration::from_secs(300);
+        let failed = || async { anyhow::bail!("delivery failed") };
+        assert!(!alert.due(true, Instant::now(), cooldown));
+        assert!(alert.deliver(false, failed()).await.is_err());
+        assert!(alert.due(false, Instant::now(), cooldown));
+        alert.deliver(false, async { Ok(()) }).await?;
+        let sent = alert.last_failure_sent.expect("sent");
+        assert!(!alert.due(false, sent, cooldown));
+        assert!(alert.due(false, sent + cooldown, cooldown));
+        assert!(alert.deliver(true, failed()).await.is_err());
+        assert!(alert.due(true, sent, cooldown));
+        alert.deliver(true, async { Ok(()) }).await?;
+        assert!(!alert.due(true, sent, cooldown));
+        assert!(alert.due(false, sent, cooldown));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unauthorized_message_and_callback_cannot_launch_commands() -> Result<()> {
+        use httpmock::prelude::*;
+        use serde_json::json;
+        let server = MockServer::start_async().await;
+        let user = json!({"id": 13, "is_bot": false, "first_name": "Guest"});
+        let message = json!({"message_id": 1, "date": 1234, "chat": {"id": 13, "type": "private"}, "from": user, "text": "/logs web"});
+        let callback = serde_json::from_value(json!({
+            "id": "test", "from": user, "chat_instance": "chat", "message": message, "data": "restart:web:yes"
+        }))?;
+        let denial = server.mock(|when, then| {
+            when.method(POST)
+                .body_includes("chat_id")
+                .body_includes("Доступ");
+            then.status(200)
+                .json_body(json!({"ok":true, "result": message}));
+        });
+        let answer = server.mock(|when, then| {
+            when.method(POST)
+                .body_includes("callback_query_id")
+                .body_includes("Нет доступа");
+            then.status(200).json_body(json!({"ok":true,"result":true}));
+        });
+        let bot = Bot::new("123:local").set_api_url(server.base_url().parse()?);
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("not_authorized");
+        let command = CommandSpec::Exec {
+            program: "/usr/bin/touch".into(),
+            args: vec![marker.display().to_string()],
+        };
+        let users = AllowedUsers::parse(&[7], "USERS", None)?;
+
+        let mut config = parse_config("services: {web: {}}")?;
+        let svc = config.services.get_mut("web").expect("service");
+        svc.restart_command = Some(command.clone());
+        svc.log_command = Some(command);
+        let state = Arc::new(AppState {
+            config,
+            ai: OpenAIClient::new("fake")?,
+            ai_model: "fake".into(),
+            allowed_users: users,
+            http: reqwest::Client::new(),
+        });
+        handle_message(bot.clone(), serde_json::from_value(message)?, state.clone()).await?;
+
+        handle_callback(bot, callback, state).await?;
+        denial.assert_calls(1);
+        answer.assert_calls(1);
+        assert!(!marker.exists());
+        Ok(())
     }
 }

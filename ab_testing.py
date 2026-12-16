@@ -2,6 +2,7 @@ import logging
 import random
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, List, Optional
 
 # Import Rust implementations for hot path functions
@@ -54,28 +55,12 @@ class ABTestManager:
 
     def _ensure_table(self) -> None:
         """Create experiments table if it does not exist."""
+        migration = (Path(__file__).parent / "migrations/002_create_bot_tables.sql").read_text(encoding="utf-8")
+        start = migration.index("CREATE TABLE IF NOT EXISTS bot_experiments")
+        ddl = migration[start : migration.index(";", start) + 1]
         self.db.ensure_connection()
         with self.db.conn.cursor() as cursor:
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS bot_experiments (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    bot_name VARCHAR(64) NOT NULL,
-                    experiment_name VARCHAR(128) NOT NULL,
-                    session_id BIGINT NULL,
-                    user_id BIGINT NOT NULL,
-                    variant VARCHAR(64) NOT NULL,
-                    conversion TINYINT(1) DEFAULT 0,
-                    conversion_reason VARCHAR(255) NULL,
-                    conversion_value INT NULL,
-                    assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    closed_at TIMESTAMP NULL,
-                    KEY idx_experiment (bot_name, experiment_name, variant),
-                    KEY idx_session (session_id),
-                    KEY idx_user (user_id)
-                )
-                """
-            )
+            cursor.execute(ddl)
         self.db.conn.commit()
 
     def _choose_variant(self) -> PromptVariant:

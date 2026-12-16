@@ -28,7 +28,7 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             qdrant_url: std::env::var("QDRANT_URL")
-                .unwrap_or_else(|_| "http://localhost:6333".to_string()),
+                .unwrap_or_else(|_| "http://localhost:6334".to_string()),
             limit: 10,
             chat_id: None,
             sender_id: None,
@@ -130,7 +130,7 @@ pub struct ContactResult {
 /// Get database statistics
 pub async fn get_stats() -> Result<Stats> {
     let qdrant_url =
-        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6333".to_string());
+        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6334".to_string());
 
     let vector_store = VectorStore::new(&qdrant_url).await?;
     let vector_stats = vector_store.stats().await?;

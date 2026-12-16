@@ -1,9 +1,90 @@
-# GitHub Actions Performance Playbook
+# GitHub Actions validation and timing
 
-This document records the CI/CD optimizations that actually work for this
-repository. It is intentionally practical: every technique below either exists
-in `.github/workflows/ci-cd.yml` or is a proven next step for this Rust/Python
-codebase.
+## Current workflow
+
+[CI/CD](../.github/workflows/ci-cd.yml) runs for pull requests to main, pushes to
+main, version tags and manual dispatch. The same checks cover source, prompts,
+migrations and packaging. There is no path filter. Dispatch is validation only,
+even if the selected ref is a tag. A push of a `v*` tag can package artifacts
+after CI succeeds. The release needs both package jobs.
+
+| Job | Pull request | Main, version tag or dispatch |
+| --- | --- | --- |
+| Python | Installed native wheel, seven executable fixtures, Behave, Ruff and pytest | Same with 90% configured Python coverage gate |
+| Rust fmt and Clippy | Required | Required |
+| Rust test | Core and queue, workspace nextest, SQL contracts and doctests | Required |
+| Rust coverage | Expected skip | Required, 30% line threshold for libraries and binaries |
+| CI status | Requires all five results with that one expected skip | Requires five successes |
+
+The status script rejects missing jobs, cancellation, failure and unexpected
+skips. [Status tests](../tests/test_ci_status.py) execute the actual shell
+step against 63 combinations and check job dependencies and release triggers.
+Use Bash and jq for these tests. The Python job checks the installed wheel
+using isolated Python and exercises the packaged server over MCP stdio.
+See [Python commands](python-contract.md) for local reproduction.
+
+## Local Rust checks
+
+Use the pinned Rust compiler, rustfmt, Clippy, cargo-nextest, cargo-llvm-cov,
+llvm-tools-preview and actionlint. CI uses mold for debug builds on Linux.
+
+```sh
+actionlint
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- \
+  -D warnings -A clippy::unnecessary_cast -A clippy::unnecessary_lazy_evaluations \
+  -A clippy::unnecessary_literal_unwrap -A clippy::print_with_newline
+cargo test --locked -p telegram-core -p telegram-queue
+cargo nextest run --locked --workspace --all-features
+cargo test --locked --workspace --doc --all-features
+cargo llvm-cov nextest --locked --workspace --all-features --lib --bins \
+  --cobertura --output-path cobertura.xml --fail-under-lines 30
+```
+
+The four narrow Clippy exceptions match the prior all-target policy for
+redundant conversions, lazy evaluations, literal unwraps and printing style.
+No additional lint families are disabled. The coverage run isolates tests
+that change process state and measures binary logic as well as libraries.
+The main nextest run also includes the integration target.
+
+For the SQL step, set `TEST_MYSQL_URL` and `TEST_INDEX_MYSQL_URL` to **disposable**
+databases. CI creates a MySQL 8.4 service. These tests write test rows, modify
+schema and simulate failure. Never point them at live data.
+
+```sh
+cargo test --locked --all-features --lib --bin sales_bot --bin credit_expert_bot -- \
+  --ignored --test-threads=1 history_contract:: \
+  history::tests::test_migration_legacy_context_and_redelivery \
+  analysis::archive::tests::test_mysql_archive_repeated_migration_and_observations
+```
+
+[Remote index contracts](indexing.md) use separate disposable services.
+See the [verification record](reliability-checklist.md) for the actual local
+engines, test outcomes and workload timings.
+
+## Hosted baseline on 2026-12-14
+
+[Run 49261252557](https://github.com/stden/pythorust_tg/actions/runs/49261252557)
+was created and started at 10:05:54 UTC. Rust test started four seconds
+later. The runner restored a partial cache of approximately 538 MB in 6.2 s.
+The job took 166 s, including 125 s of Cargo build time and 4.785 s for
+1,269 passing tests, with five skipped. Coverage waited for Rust test and
+started three seconds after it finished. Its cache missed. Of 591 s total,
+558 s were spent building and 1.78 s in the library test runner. Scheduling
+and dependency waits are distinct from build and execution time. These two
+jobs use different artifacts. This sample cannot establish a cache speedup.
+
+[Run 49265370201](https://github.com/stden/pythorust_tg/actions/runs/49265370201)
+on `0f07a75` also ran the substantive language checks. Both hosted runs
+predate the local workflow edits. The release jobs were skipped.
+
+---
+
+## Historical tuning notes
+
+The remaining sections record earlier experiments. Their workflow examples,
+path filters, tooling versions and gate policies are historical. Use the
+workflow and commands above for current validation.
 
 ## The Root Cause That Made CI Green
 
@@ -40,7 +121,7 @@ everything below is optimization on top of an already-green pipeline.
 **Lesson:** never commit a `rustc-wrapper` (or any tool path) that is not
 guaranteed to exist in every environment that reads the config.
 
-## Current Pipeline Shape
+## Former Pipeline Shape
 
 The workflow is optimized around four facts:
 

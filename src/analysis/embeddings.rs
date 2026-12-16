@@ -1,12 +1,15 @@
 //! Embedding generation service using OpenAI
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use async_openai::{
     config::OpenAIConfig,
     types::embeddings::{CreateEmbeddingRequestArgs, EmbeddingInput},
     Client as OpenAIClient,
 };
 use tracing::{debug, info};
+
+pub(crate) const DEFAULT_MODEL: &str = "text-embedding-3-small";
+pub(crate) const PREPROCESSING: &str = "trim-utf8-8000-v1";
 
 /// Service for generating text embeddings
 pub struct EmbeddingService {
@@ -20,10 +23,13 @@ impl EmbeddingService {
         let api_key = std::env::var("OPENAI_API_KEY")
             .map_err(|_| anyhow::anyhow!("OPENAI_API_KEY not set"))?;
 
-        Ok(Self::with_config(
-            OpenAIConfig::new().with_api_key(api_key),
-            "text-embedding-3-small",
-        ))
+        ensure!(!api_key.trim().is_empty(), "OPENAI_API_KEY is empty");
+        let mut service =
+            Self::with_config(OpenAIConfig::new().with_api_key(api_key), DEFAULT_MODEL);
+        service.client = service
+            .client
+            .with_http_client(crate::integrations::http::builder().build()?);
+        Ok(service)
     }
 
     /// Create from an explicit OpenAI configuration (custom API base, key, ...).
@@ -39,6 +45,10 @@ impl EmbeddingService {
         let mut service = Self::new()?;
         service.model = model.into();
         Ok(service)
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        &self.model
     }
 
     /// Generate embedding for a single text
@@ -61,15 +71,7 @@ impl EmbeddingService {
         // Filter out empty texts and truncate long ones
         let processed: Vec<String> = texts
             .iter()
-            .map(|t| {
-                let trimmed = t.trim();
-                if trimmed.len() > 8000 {
-                    // Cut at the last char boundary so multi-byte text cannot panic.
-                    trimmed[..trimmed.floor_char_boundary(8000)].to_string()
-                } else {
-                    trimmed.to_string()
-                }
-            })
+            .map(|t| crate::text::prefix_bytes(t.trim(), 8000).to_owned())
             .filter(|t| !t.is_empty())
             .collect();
 
@@ -77,12 +79,49 @@ impl EmbeddingService {
             return Ok(vec![Vec::new(); texts.len()]);
         }
 
+        let count = processed.len();
         let request = CreateEmbeddingRequestArgs::default()
             .model(&self.model)
-            .input(EmbeddingInput::StringArray(processed.clone()))
+            .input(EmbeddingInput::StringArray(processed))
             .build()?;
 
-        let response = self.client.embeddings().create(request).await?;
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let waiting = super::metrics::LATENCY
+            .with_label_values(&["embedding_wait"])
+            .start_timer();
+        let _slot = tokio::time::timeout(std::time::Duration::from_secs(15), SLOTS.acquire())
+            .await
+            .map_err(|_| anyhow::anyhow!("embedding capacity timeout"))??;
+        waiting.observe_duration();
+        let timer = super::metrics::LATENCY
+            .with_label_values(&["embedding_request"])
+            .start_timer();
+        let mut response = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.client.embeddings().create(request),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("embedding operation deadline exceeded"))??;
+        timer.observe_duration();
+        ensure!(
+            response.model == self.model,
+            "provider returned unexpected embedding model {}",
+            response.model
+        );
+        ensure!(
+            response.data.len() == count,
+            "No embedding returned for one or more inputs: expected {count}, received {}",
+            response.data.len()
+        );
+        response.data.sort_unstable_by_key(|e| e.index);
+        for (index, entry) in response.data.iter().enumerate() {
+            ensure!(
+                entry.index as usize == index
+                    && !entry.embedding.is_empty()
+                    && entry.embedding.iter().all(|v| v.is_finite()),
+                "invalid embedding response at index {index}"
+            );
+        }
 
         info!(
             "Generated {} embeddings, tokens used: {}",
@@ -209,6 +248,25 @@ mod tests {
 
         mock.assert_calls(1);
         assert_eq!(embeddings, vec![vec![0.1, 0.2], Vec::new(), vec![0.3, 0.4]]);
+    }
+
+    #[tokio::test]
+    async fn test_embed_batch_reorders_by_provider_index_and_rejects_partial_result() {
+        let server = MockServer::start_async().await;
+        let mut response = embeddings_response(&[vec![1.0], vec![2.0]]);
+        response["data"].as_array_mut().unwrap().reverse();
+        server.mock(|when, then| {
+            when.method(POST).path("/embeddings");
+            then.status(200).json_body(response);
+        });
+        let service = mock_service(&server);
+        let mut docs = vec!["one".to_owned(), "two".to_owned()];
+        assert_eq!(
+            service.embed_batch(&docs).await.unwrap(),
+            vec![vec![1.0], vec![2.0]]
+        );
+        docs.push("three".to_owned());
+        assert!(service.embed_batch(&docs).await.is_err());
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use chrono::Utc;
 use clap::Parser;
 use std::collections::HashMap;
 use telegram_reader::grammers_client::peer::Peer;
-use telegram_reader::session::{get_client, SessionLock};
+use telegram_reader::session::get_client;
 
 #[derive(Parser)]
 #[command(name = "analyze_contacts")]
@@ -36,9 +36,6 @@ struct ContactAnalysis {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-
-    // Acquire session lock
-    let _lock = SessionLock::acquire()?;
 
     // Connect to Telegram
     let client = get_client().await?;

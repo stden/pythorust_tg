@@ -34,17 +34,7 @@ async fn main() -> Result<()> {
     let mut monitor = N8NMonitor::from_env()?;
 
     match args.action {
-        Action::Run => {
-            // Handle Ctrl+C gracefully
-            tokio::select! {
-                result = monitor.monitor_loop() => {
-                    result?;
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    println!("\n👋 Monitor stopped by user");
-                }
-            }
-        }
+        Action::Run => monitor.monitor_loop().await?,
         Action::Check => {
             let is_healthy = monitor.run_check().await;
             std::process::exit(if is_healthy { 0 } else { 1 });

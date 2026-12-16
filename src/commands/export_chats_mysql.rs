@@ -1,4 +1,4 @@
-//! Export all Telegram dialogs into MySQL (`telegram_chats` table).
+//! Export all Telegram dialogs into MySQL (`telegram_chats_v2` table).
 //!
 //! Mirrors the behavior of the Python script `export_chats_to_mysql.py` but in Rust.
 
@@ -6,12 +6,13 @@ use chrono::NaiveDateTime;
 use grammers_client::peer::{Dialog, Peer};
 use grammers_tl_types as tl;
 use mysql_async::{params, prelude::Queryable, OptsBuilder, Pool};
-use tracing::{info, warn};
+use tracing::info;
 
 use super::peer_info::extract_unread_count;
+#[cfg(test)]
 use crate::chat::peer_raw_id;
 use crate::error::{Error, Result};
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 
 /// Chat metadata ready for database insertion.
 #[derive(Debug)]
@@ -34,15 +35,19 @@ pub async fn run(max_dialogs: usize) -> Result<()> {
     // Ensure environment is loaded for MySQL credentials.
     let _ = dotenvy::dotenv();
 
-    let _lock = SessionLock::acquire()?;
-    let client = get_client().await?;
+    run_with_pool(mysql_pool_from_env()?, max_dialogs).await
+}
 
-    let pool = mysql_pool_from_env()?;
+/// Shared implementation for both historical CLI entry points.
+pub async fn run_with_pool(pool: Pool, max_dialogs: usize) -> Result<()> {
+    let client = get_client().await?;
+    let account_id = client.get_me().await?.raw.id();
     let mut conn = pool
         .get_conn()
         .await
         .map_err(|e| Error::ConnectionError(e.to_string()))?;
 
+    crate::analysis::archive::init(&mut conn).await?;
     let mut dialogs = client.iter_dialogs();
     let mut processed = 0usize;
     let mut inserted = 0u64;
@@ -64,7 +69,7 @@ pub async fn run(max_dialogs: usize) -> Result<()> {
             }
         };
 
-        match insert_chat(&mut conn, &record).await {
+        match insert_chat(&mut conn, account_id, &record).await {
             Ok(affected) => {
                 processed += 1;
 
@@ -80,11 +85,10 @@ pub async fn run(max_dialogs: usize) -> Result<()> {
                 );
             }
             Err(err) => {
-                skipped += 1;
-                warn!(
-                    "Failed to upsert chat {} (id {}): {}",
-                    record.title, record.id, err
-                );
+                return Err(Error::MySqlError(format!(
+                    "chat {} failed after {processed} confirmed writes: {err}",
+                    record.id
+                )));
             }
         }
     }
@@ -94,23 +98,27 @@ pub async fn run(max_dialogs: usize) -> Result<()> {
         processed, inserted, updated, skipped
     );
 
-    conn.disconnect().await.ok();
+    conn.disconnect().await?;
     Ok(())
 }
 
-async fn insert_chat(conn: &mut mysql_async::Conn, chat: &ChatRecord) -> Result<u64> {
+async fn insert_chat(
+    conn: &mut mysql_async::Conn,
+    account_id: i64,
+    chat: &ChatRecord,
+) -> Result<u64> {
     const SQL: &str = r#"
-        INSERT INTO telegram_chats
-        (id, title, username, chat_type, members_count, unread_count,
+        INSERT INTO telegram_chats_v2
+        (account_id, id, title, username, chat_type, members_count, unread_count,
          last_message_date, is_verified, is_restricted, is_creator, is_admin)
-        VALUES (:id, :title, :username, :chat_type, :members_count, :unread_count,
+        VALUES (:account_id, :id, :title, :username, :chat_type, :members_count, :unread_count,
                 :last_message_date, :is_verified, :is_restricted, :is_creator, :is_admin)
         ON DUPLICATE KEY UPDATE
             title = VALUES(title),
             username = VALUES(username),
-            members_count = VALUES(members_count),
+            members_count = COALESCE(VALUES(members_count), members_count),
             unread_count = VALUES(unread_count),
-            last_message_date = VALUES(last_message_date),
+            last_message_date = COALESCE(VALUES(last_message_date), last_message_date),
             is_verified = VALUES(is_verified),
             is_restricted = VALUES(is_restricted),
             is_creator = VALUES(is_creator),
@@ -121,6 +129,7 @@ async fn insert_chat(conn: &mut mysql_async::Conn, chat: &ChatRecord) -> Result<
     conn.exec_drop(
         SQL,
         params! {
+            "account_id" => account_id,
             "id" => chat.id,
             "title" => &chat.title,
             "username" => &chat.username,
@@ -145,7 +154,7 @@ impl ChatRecord {
         let chat_type = chat_type(&dialog.peer)?;
 
         Some(Self {
-            id: peer_raw_id(&dialog.peer),
+            id: dialog.peer.id().bot_api_dialog_id()?,
             title: chat_title(&dialog.peer),
             username: username(&dialog.peer),
             chat_type: chat_type.to_string(),
@@ -700,7 +709,7 @@ mod tests {
 
         let record = ChatRecord::from_dialog(&dialog).expect("record");
 
-        assert_eq!(record.id, 77);
+        assert_eq!(record.id, -1_000_000_000_077);
         assert_eq!(record.title, "Community");
         assert_eq!(record.username.as_deref(), Some("community"));
         assert_eq!(record.chat_type, "supergroup");

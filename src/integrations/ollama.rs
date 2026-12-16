@@ -30,7 +30,7 @@ impl OllamaClient {
 
     /// Create client with custom URL.
     pub fn with_url(base_url: &str) -> Self {
-        let http = Client::builder()
+        let http = super::http::builder()
             .timeout(Duration::from_secs(120))
             .build()
             .expect("Failed to create HTTP client");
@@ -54,17 +54,14 @@ impl OllamaClient {
 
     /// List available models.
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        let response = self
-            .http
-            .get(format!("{}/api/tags", self.base_url))
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Ollama request failed: {}", e)))?;
+        let response = super::http::OLLAMA
+            .request(self.http.get(format!("{}/api/tags", self.base_url)))
+            .await?;
 
         let tags: TagsResponse = response
             .json()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Invalid response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Invalid response: {}", e)))?;
 
         Ok(tags.models.into_iter().map(|m| m.name).collect())
     }
@@ -89,18 +86,18 @@ impl OllamaClient {
             },
         };
 
-        let response = self
-            .http
-            .post(format!("{}/api/generate", self.base_url))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Ollama request failed: {}", e)))?;
+        let response = super::http::OLLAMA
+            .request(
+                self.http
+                    .post(format!("{}/api/generate", self.base_url))
+                    .json(&request),
+            )
+            .await?;
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Ollama error {}: {}",
                 status, text
             )));
@@ -109,7 +106,7 @@ impl OllamaClient {
         let result: GenerateResponse = response
             .json()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Invalid response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Invalid response: {}", e)))?;
 
         Ok(result.response)
     }
@@ -128,18 +125,18 @@ impl OllamaClient {
             options: ChatOptions { temperature },
         };
 
-        let response = self
-            .http
-            .post(format!("{}/api/chat", self.base_url))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("Ollama request failed: {}", e)))?;
+        let response = super::http::OLLAMA
+            .request(
+                self.http
+                    .post(format!("{}/api/chat", self.base_url))
+                    .json(&request),
+            )
+            .await?;
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::ProviderError(format!(
                 "Ollama error {}: {}",
                 status, text
             )));
@@ -148,7 +145,7 @@ impl OllamaClient {
         let result: ChatResponse = response
             .json()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Invalid response: {}", e)))?;
+            .map_err(|e| Error::ProviderError(format!("Invalid response: {}", e)))?;
 
         Ok(result.message.content)
     }
@@ -188,10 +185,10 @@ impl OllamaClient {
             .http
             .post(format!("{}/api/pull", self.base_url))
             .json(&request)
-            .timeout(Duration::from_secs(3600)) // 1 hour for large models
+            .timeout(Duration::from_secs(3600))
             .send()
             .await
-            .map_err(|e| Error::InvalidArgument(format!("Ollama pull failed: {}", e)))?;
+            .map_err(|e| Error::ConnectionError(format!("Ollama pull failed: {}", e)))?;
 
         Ok(response.status().is_success())
     }

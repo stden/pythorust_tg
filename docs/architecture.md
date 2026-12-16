@@ -1,8 +1,9 @@
 # 🏗️ Architecture — Visual Textbook
 
-A complete, GitHub-rendered visual guide to **stden/pythorust_tg**, a Rust-first
-Telegram automation toolkit. Every diagram is grounded in real modules
-(`src/…`), binaries (`src/bin/…`), and the MySQL schema — not idealized.
+The diagrams below describe the earlier single-package architecture. Use
+[the current workspace map](../AGENTS.md), [ingestion and delivery](recovery.md),
+[session ownership](ownership.md), [indexes](indexing.md) and
+[CI](github-actions-performance.md) for current behavior.
 
 > **How to read this doc.** It climbs from the outside in: system context →
 > containers → core components → then runtime flows (sequences, pipelines,

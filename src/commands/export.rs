@@ -8,13 +8,10 @@ use std::io::Write;
 use crate::chat::{fetch_messages, peer_title, resolve_chat};
 use crate::config::ChatEntity;
 use crate::error::Result;
-use crate::session::{get_client, SessionLock};
+use crate::session::get_client;
 use grammers_client::message::Message;
 
 pub async fn run(username: &str, output: Option<&str>, limit: usize) -> Result<()> {
-    // Acquire session lock
-    let _lock = SessionLock::acquire()?;
-
     // Connect to Telegram
     let client = get_client().await?;
 

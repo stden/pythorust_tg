@@ -1,14 +1,41 @@
 //! Data models for message analysis
 
+use crate::domain::MessageKey;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+pub(crate) fn content_hash(text: &str) -> String {
+    format!(
+        "{:x}",
+        bytes::Bytes::copy_from_slice(&Sha256::digest(text.as_bytes()))
+    )
+}
+
+/// UUIDv5, URL namespace, UTF-8 bytes of the versioned Telegram message key.
+pub fn document_id(key: MessageKey) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("pythorust:v2:{key}").as_bytes(),
+    )
+}
 
 /// Analyzed message with embedding
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AnalyzedMessage {
     /// Unique ID for this analyzed message
     pub id: Uuid,
+    /// Zero is reserved for unscoped legacy library callers, never live ingestion.
+    #[serde(default)]
+    pub account_id: i64,
+    /// Telegram edit timestamp, or the original sent time (seconds since Unix epoch).
+    #[serde(default)]
+    pub source_version: i64,
+    #[serde(default)]
+    pub reply_chat_id: Option<i64>,
+    #[serde(default)]
+    pub reactions_observed: bool,
     /// Original Telegram message ID
     pub telegram_id: i32,
     /// Chat ID where the message was sent
@@ -41,6 +68,26 @@ pub struct AnalyzedMessage {
 }
 
 impl AnalyzedMessage {
+    pub fn for_account(mut self, account_id: i64) -> Self {
+        self.account_id = account_id;
+        self.id = document_id(MessageKey::new(
+            account_id,
+            self.chat_id,
+            self.telegram_id.into(),
+        ));
+        self
+    }
+
+    pub fn reply_uuid(&self) -> Option<Uuid> {
+        self.reply_to_id.map(|id| {
+            document_id(MessageKey::new(
+                self.account_id,
+                self.reply_chat_id.unwrap_or(self.chat_id),
+                id.into(),
+            ))
+        })
+    }
+
     pub fn new(
         telegram_id: i32,
         chat_id: i64,
@@ -51,7 +98,11 @@ impl AnalyzedMessage {
         timestamp: DateTime<Utc>,
     ) -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id: document_id(MessageKey::new(0, chat_id, telegram_id.into())),
+            account_id: 0,
+            source_version: timestamp.timestamp(),
+            reply_chat_id: None,
+            reactions_observed: false,
             telegram_id,
             chat_id,
             chat_name,
@@ -165,6 +216,32 @@ pub struct SearchResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn test_message_key_stable_across_edits_and_distinct_across_sources() {
+        let make = |account, chat, text: &str| {
+            AnalyzedMessage::new(
+                3,
+                chat,
+                "News".into(),
+                7,
+                "Ann".into(),
+                text.into(),
+                Utc::now(),
+            )
+            .for_account(account)
+        };
+        let before = make(5, -9, "before");
+        let after = make(5, -9, "after");
+        assert_eq!(before.id, after.id);
+        assert_ne!(before.id, make(6, -9, "before").id);
+        assert_ne!(before.id, make(5, 9, "before").id);
+        assert_ne!(content_hash(&before.text), content_hash(&after.text));
+        let mut reply = make(5, -10, "reply");
+        reply.reply_to_id = Some(3);
+        reply.reply_chat_id = Some(-9);
+        assert_eq!(reply.reply_uuid(), Some(before.id));
+    }
 
     #[test]
     fn builds_analyzed_message_with_defaults() {

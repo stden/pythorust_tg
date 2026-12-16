@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 /// Text chunk produced by the chunker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Chunk {
     /// Unique chunk id
     pub id: Uuid,
@@ -17,12 +17,14 @@ pub struct Chunk {
 
 impl Chunk {
     pub fn new(text: String, start: usize, end: usize, source: impl Into<String>) -> Self {
+        let source = source.into();
+        let namespace = Uuid::new_v5(&Uuid::NAMESPACE_URL, source.as_bytes());
         Self {
-            id: Uuid::new_v4(),
+            id: Uuid::new_v5(&namespace, &(start as u64).to_be_bytes()),
             text,
             start,
             end,
-            source: source.into(),
+            source,
         }
     }
 }
@@ -170,10 +172,12 @@ mod tests {
     }
 
     #[test]
-    fn chunk_has_unique_id() {
+    fn chunk_identity_is_stable_across_edits_and_unique_by_word_offset() {
         let c1 = Chunk::new("text1".into(), 0, 1, "src");
         let c2 = Chunk::new("text2".into(), 0, 1, "src");
-        assert_ne!(c1.id, c2.id);
+        assert_eq!(c1.id, c2.id);
+        assert_ne!(c1.id, Chunk::new("text1".into(), 1, 2, "src").id);
+        assert_ne!(c1.id, Chunk::new("text1".into(), 0, 1, "other").id);
     }
 
     #[test]

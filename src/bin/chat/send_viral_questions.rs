@@ -4,7 +4,7 @@
 
 use telegram_reader::error::{Error, Result};
 use telegram_reader::grammers_client::peer::Peer;
-use telegram_reader::session::{get_client, SessionLock};
+use telegram_reader::session::get_client;
 use tokio::time::{sleep, Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,7 +15,6 @@ struct ViralQuestion {
 
 /// Send message to chat by searching dialogs for matching name
 async fn send_to_chat_by_name(chat_name: &str, message: &str) -> Result<()> {
-    let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
     // Search through all dialogs

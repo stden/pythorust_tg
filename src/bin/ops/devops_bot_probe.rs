@@ -16,7 +16,7 @@ use telegram_reader::grammers_client::update::Update;
 use telegram_reader::{
     chat::find_chat,
     error::{Error, Result},
-    session::{get_client, SessionLock},
+    session::get_client,
 };
 
 #[derive(Parser, Debug)]
@@ -88,7 +88,6 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let timeout = Duration::from_secs(args.timeout_seconds);
 
-    let _lock = SessionLock::acquire()?;
     let mut client = get_client().await?;
 
     let bot_peer = find_chat(&client, &args.bot).await?;
@@ -186,5 +185,5 @@ async fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    client.shutdown().await
 }

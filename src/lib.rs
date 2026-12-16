@@ -11,20 +11,27 @@
 //! - N8N monitoring and backup
 //! - Python bindings via PyO3 for MCP server integration
 
+pub use telegram_core::{domain, text};
 pub mod analysis;
 pub mod analytics;
+pub mod bot_api;
 pub mod chat;
 pub mod config;
 pub mod error;
 pub mod export;
+pub mod history;
 pub mod integrations;
 pub mod lightrag;
 pub mod linear;
 pub mod metrics;
 pub mod n8n;
+pub mod operations;
+pub use telegram_queue as queue;
 pub mod prompts;
+#[cfg(feature = "python")]
 pub mod python;
 pub mod reactions;
+pub mod runtime;
 pub mod session;
 
 // Re-export common types

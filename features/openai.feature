@@ -13,7 +13,7 @@ Feature: OpenAI integration
   Scenario: Create client without an API key
     Given the OpenAI API key is missing
     When I create an OpenAI client without an API key
-    Then an error occurs "API key required"
+    Then an error occurs "OPENAI_API_KEY is required"
 
   Scenario: Default model
     Given I have an OpenAI API key
