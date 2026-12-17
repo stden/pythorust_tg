@@ -10,6 +10,8 @@ guarantee exclusion. Use the same procedure for a rollback.
 `TELEGRAM_SESSION_FILE` takes precedence over `TELEGRAM_SESSION_NAME`. The
 default is `telegram_session.session`. Use an absolute path when working
 directories differ. Initialization requires an existing parent directory.
+Unix clients create the session file with mode `0600` and remove group and
+other access from existing session files before opening SQLite.
 Each session uses a persistent sidecar beside its canonical path, for example
 `/data/account.session` uses `/data/account.lock`. An explicit
 `TELEGRAM_LOCK_FILE` acquires an additional compatibility lock. A shared

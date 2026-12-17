@@ -7,6 +7,7 @@ use telegram_reader::chat::find_chat;
 use telegram_reader::get_client;
 use telegram_reader::grammers_client::message::Message;
 use telegram_reader::grammers_client::peer::Peer;
+use telegram_reader::text_limits::ellipsize;
 
 #[derive(Parser)]
 #[command(name = "delete_my_messages")]
@@ -110,15 +111,7 @@ async fn process_chat(
 fn truncate(s: &str, max_len: usize) -> String {
     if s.is_empty() {
         "[media]".to_string()
-    } else if s.chars().count() <= max_len {
-        s.replace('\n', " ")
     } else {
-        format!(
-            "{}...",
-            s.chars()
-                .take(max_len)
-                .collect::<String>()
-                .replace('\n', " ")
-        )
+        ellipsize(&s.replace('\n', " "), max_len)
     }
 }

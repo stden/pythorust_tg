@@ -234,13 +234,8 @@ async fn main() -> Result<()> {
                 let text = message.text();
                 let preview = if text.is_empty() {
                     "[no text]".to_string()
-                } else if text.len() > 80 {
-                    format!(
-                        "{}…",
-                        telegram_reader::text::prefix_bytes(text, 80).replace('\n', " ")
-                    )
                 } else {
-                    text.replace('\n', " ")
+                    telegram_reader::text_limits::ellipsize_chars(&text.replace('\n', " "), 80, "…")
                 };
                 previews.insert(msg_id, preview);
                 break;

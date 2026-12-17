@@ -62,6 +62,7 @@ impl MonitorConfig {
 pub struct N8NMonitor {
     config: MonitorConfig,
     http: Client,
+    telegram_http: Client,
     consecutive_failures: u32,
     last_restart: Option<DateTime<Utc>>,
     /// Telegram Bot API root (tests point it at a local mock).
@@ -77,13 +78,19 @@ impl N8NMonitor {
         let http = Client::builder()
             .user_agent("n8n_monitor/0.1.0")
             .timeout(Duration::from_secs(config.timeout_secs))
-            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_certs(super::accept_invalid_certs())
             .build()
             .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
 
+        // The N8N self-signed certificate option never applies to Telegram.
+        let telegram_http = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| Error::InvalidArgument(format!("Telegram client error: {e}")))?;
         Ok(Self {
             config,
             http,
+            telegram_http,
             consecutive_failures: 0,
             last_restart: None,
             telegram_api: TELEGRAM_API_BASE.to_string(),
@@ -117,7 +124,15 @@ impl N8NMonitor {
 
         let params = [("chat_id", chat_id.to_string()), ("text", text)];
 
-        match self.http.post(&url).form(&params).send().await {
+        // The URL carries the bot token, so it is dropped from any error before it is logged.
+        let sent = self
+            .telegram_http
+            .post(&url)
+            .form(&params)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url);
+        match sent {
             Ok(resp) if resp.status().is_success() => {
                 info!(message = message, "Telegram alert sent");
             }

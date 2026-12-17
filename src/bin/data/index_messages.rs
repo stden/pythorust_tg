@@ -164,7 +164,10 @@ async fn main() -> Result<()> {
                     result.message.chat_name
                 );
                 println!("   {}", result.message.timestamp.format("%Y-%m-%d %H:%M"));
-                println!("   {}", truncate(&result.message.text, 100));
+                println!(
+                    "   {}",
+                    telegram_reader::text_limits::ellipsize(&result.message.text, 100)
+                );
                 println!();
             }
         }
@@ -210,12 +213,4 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", telegram_reader::text::prefix_bytes(s, max_len))
-    }
 }

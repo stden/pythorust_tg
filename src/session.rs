@@ -185,6 +185,30 @@ pub struct LockedSession {
     ownership: SessionLock,
 }
 
+/// SQLite stores authentication material. Restrict its file before the first write.
+#[cfg(unix)]
+fn restrict_session_file(path: &Path, init: bool) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(init)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("Not a regular session file"));
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o600))?;
+    }
+    Ok(())
+}
+
 impl LockedSession {
     async fn open(path: &Path, legacy: Option<&Path>, init: bool) -> Result<Self> {
         let path = canonical_location(path)?;
@@ -192,6 +216,10 @@ impl LockedSession {
             check_exists(&path)?;
         }
         let ownership = SessionLock::for_canonical(&path, legacy)?;
+        #[cfg(unix)]
+        restrict_session_file(&path, init).map_err(|e| {
+            Error::SessionNotFound(format!("Failed to prepare session {}: {e}", path.display()))
+        })?;
         let storage = SqliteSession::open(&path).await.map_err(|e| {
             let action = if init { "create" } else { "load" };
             Error::SessionNotFound(format!(
@@ -468,6 +496,20 @@ mod tests {
             SessionLock::for_session(&dir.path().join("blocked.session"), None),
             Err(Error::LockError(ref msg)) if msg.contains("blocked.lock")
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_session_file_is_private_on_creation_and_reopen() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir()?;
+        let path = temp.path().join("new.session");
+        drop(LockedSession::open(&path, None, true).await?);
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        drop(LockedSession::open(&path, None, false).await?);
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
         Ok(())
     }
 

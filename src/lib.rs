@@ -33,6 +33,7 @@ pub mod python;
 pub mod reactions;
 pub mod runtime;
 pub mod session;
+pub mod text_limits;
 
 // Re-export common types
 pub use config::{ChatEntity, Config, KNOWN_SENDERS};

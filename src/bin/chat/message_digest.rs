@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use telegram_reader::chat::resolve_chat;
 use telegram_reader::config::{ChatEntity, Config};
 use telegram_reader::get_client;
+use telegram_reader::text_limits::ellipsize;
 
 #[derive(Parser)]
 #[command(name = "message_digest")]
@@ -176,15 +177,5 @@ async fn main() -> Result<()> {
 }
 
 fn truncate(s: &str, max_len: usize) -> String {
-    if s.chars().count() <= max_len {
-        s.replace('\n', " ")
-    } else {
-        format!(
-            "{}...",
-            s.chars()
-                .take(max_len)
-                .collect::<String>()
-                .replace('\n', " ")
-        )
-    }
+    ellipsize(&s.replace('\n', " "), max_len)
 }

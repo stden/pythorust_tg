@@ -14,6 +14,10 @@ Env:
 - Optional: `N8N_API_KEY`
 - Optional alerts: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
 
+The monitor and backup commands verify TLS certificates by default. For a self-signed
+N8N endpoint, set `N8N_INSECURE_TLS=1` or `true` only if you accept unverified
+connections to N8N. Telegram alerts always use certificate verification.
+
 ### systemd template
 `scripts/ops/n8n_monitor.service` is a template: update `WorkingDirectory`, `EnvironmentFile`, and `ExecStart`, then install:
 ```bash
@@ -44,6 +48,9 @@ Env:
 - `TASK_ASSISTANT_BOT_TOKEN`
 - Required `ALLOWED_USERS` with comma-separated positive Telegram user IDs
 - AI answers: `OPENAI_API_KEY`, `OPENAI_MODEL`
+
+Long plain-text responses are split at line breaks where possible, with at most
+4096 UTF-16 code units per message.
 
 ## DevOps AI bot (Rust)
 ```bash

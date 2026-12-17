@@ -19,6 +19,7 @@ use std::fs;
 use std::path::PathBuf;
 use telegram_reader::chat::{find_chat, peer_name};
 use telegram_reader::get_client;
+use telegram_reader::text_limits::ellipsize;
 
 #[derive(Parser)]
 struct Args {
@@ -293,14 +294,7 @@ impl IdeaCollector {
                         idea.date.format("%Y-%m-%d %H:%M"),
                         idea.sender
                     ));
-                    let preview = if idea.text.len() > 200 {
-                        format!(
-                            "{}...",
-                            telegram_reader::text::prefix_bytes(&idea.text, 200)
-                        )
-                    } else {
-                        idea.text.clone()
-                    };
+                    let preview = ellipsize(&idea.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }
@@ -332,14 +326,7 @@ impl IdeaCollector {
                         problem.date.format("%Y-%m-%d %H:%M"),
                         problem.sender
                     ));
-                    let preview = if problem.text.len() > 200 {
-                        format!(
-                            "{}...",
-                            telegram_reader::text::prefix_bytes(&problem.text, 200)
-                        )
-                    } else {
-                        problem.text.clone()
-                    };
+                    let preview = ellipsize(&problem.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }

@@ -19,6 +19,7 @@ use std::fs;
 use std::path::PathBuf;
 use telegram_reader::chat::peer_name;
 use telegram_reader::get_client;
+use telegram_reader::text_limits::ellipsize;
 
 #[derive(Parser)]
 struct Args {
@@ -189,14 +190,7 @@ impl ChatTaskChecker {
                         task.date.format("%Y-%m-%d %H:%M"),
                         task.sender
                     ));
-                    let preview = if task.text.len() > 200 {
-                        format!(
-                            "{}...",
-                            telegram_reader::text::prefix_bytes(&task.text, 200)
-                        )
-                    } else {
-                        task.text.clone()
-                    };
+                    let preview = ellipsize(&task.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }
@@ -226,11 +220,7 @@ impl ChatTaskChecker {
                         q.date.format("%Y-%m-%d %H:%M"),
                         q.sender
                     ));
-                    let preview = if q.text.len() > 200 {
-                        format!("{}...", telegram_reader::text::prefix_bytes(&q.text, 200))
-                    } else {
-                        q.text.clone()
-                    };
+                    let preview = ellipsize(&q.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }
@@ -257,11 +247,7 @@ impl ChatTaskChecker {
                         p.date.format("%Y-%m-%d %H:%M"),
                         p.sender
                     ));
-                    let preview = if p.text.len() > 200 {
-                        format!("{}...", telegram_reader::text::prefix_bytes(&p.text, 200))
-                    } else {
-                        p.text.clone()
-                    };
+                    let preview = ellipsize(&p.text, 200);
                     lines.push(format!("> {}", preview.replace('\n', "\n> ")));
                     lines.push("".to_string());
                 }

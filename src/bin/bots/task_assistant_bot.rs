@@ -25,6 +25,7 @@ use tracing::{error, info};
 use telegram_reader::integrations::openai::OpenAIClient;
 use telegram_reader::operations::{dispatch, Action, AllowedUsers, CommandSpec};
 use telegram_reader::text::suffix_bytes;
+use telegram_reader::text_limits::{split_utf16, TELEGRAM_MESSAGE_LIMIT};
 
 /// Check N8N health.
 async fn check_n8n_health(client: &reqwest::Client) -> (String, Option<u16>, Option<String>) {
@@ -237,6 +238,18 @@ struct AppState {
     restart: CommandSpec,
 }
 
+/// Sends `text` as one or more messages, each within Telegram's length limit.
+async fn send_reply(bot: &Bot, chat_id: ChatId, text: &str) -> Result<()> {
+    let parts = split_utf16(text, TELEGRAM_MESSAGE_LIMIT);
+    if parts.is_empty() {
+        bot.send_message(chat_id, "⚠️ Пустой ответ").await?;
+    }
+    for part in parts {
+        bot.send_message(chat_id, part).await?;
+    }
+    Ok(())
+}
+
 /// Handle /start command.
 async fn handle_start(bot: Bot, msg: Message, state: AppState) -> Result<()> {
     let user_id = msg.from.as_ref().map(|u| u.id.0);
@@ -292,7 +305,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Result<
             );
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text).await?;
+                send_reply(&bot, id, &text).await?;
             }
         }
 
@@ -310,7 +323,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Result<
             };
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text).await?;
+                send_reply(&bot, id, &text).await?;
             }
         }
 
@@ -325,7 +338,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Result<
             };
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text).await?;
+                send_reply(&bot, id, &text).await?;
             }
         }
 
@@ -349,7 +362,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Result<
             };
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text).await?;
+                send_reply(&bot, id, &text).await?;
             }
         }
 
@@ -364,7 +377,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Result<
                         • Напиши скрипт для мониторинга";
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text).await?;
+                send_reply(&bot, id, text).await?;
             }
         }
 
@@ -409,7 +422,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Result<
             };
 
             if let Some(id) = chat_id {
-                bot.send_message(id, text).await?;
+                send_reply(&bot, id, &text).await?;
             }
         }
 
@@ -455,12 +468,11 @@ async fn handle_message(bot: Bot, msg: Message, state: AppState) -> Result<()> {
 
     match state.ai.chat_completion(messages, &model, 0.3, 2048).await {
         Ok(response) => {
-            bot.send_message(msg.chat.id, response).await?;
+            send_reply(&bot, msg.chat.id, &response).await?;
         }
         Err(e) => {
             error!("AI error: {}", e);
-            bot.send_message(msg.chat.id, format!("❌ Ошибка: {}", e))
-                .await?;
+            send_reply(&bot, msg.chat.id, &format!("❌ Ошибка: {}", e)).await?;
         }
     }
 

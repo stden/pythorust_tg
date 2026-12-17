@@ -118,7 +118,10 @@ fn print_results(query: &str, results: &[RetrievalResult]) {
             res.chunk.source
         );
 
-        println!("   {}", truncate(&res.chunk.text.replace('\n', " "), 240));
+        println!(
+            "   {}",
+            telegram_reader::text_limits::ellipsize(&res.chunk.text.replace('\n', " "), 240)
+        );
 
         if !res.matched_entities.is_empty() {
             println!("   matched entities: {}", res.matched_entities.join(", "));
@@ -129,13 +132,5 @@ fn print_results(query: &str, results: &[RetrievalResult]) {
         }
 
         println!();
-    }
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", telegram_reader::text::prefix_bytes(s, max_len))
     }
 }

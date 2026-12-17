@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use telegram_reader::chat::resolve_chat;
 use telegram_reader::config::{ChatEntity, Config};
 use telegram_reader::get_client;
+use telegram_reader::text_limits::ellipsize;
 
 #[derive(Parser)]
 #[command(name = "chat_stats")]
@@ -147,7 +148,7 @@ async fn main() -> Result<()> {
         println!(
             "{:<4} {:<25} {:>8} {:>10} {:>8}",
             i + 1,
-            truncate(name, 24),
+            ellipsize(name, 24),
             stats.message_count,
             stats.total_chars,
             avg_len
@@ -155,12 +156,4 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.chars().count() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", s.chars().take(max_len - 3).collect::<String>())
-    }
 }

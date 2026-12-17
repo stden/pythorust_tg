@@ -320,14 +320,7 @@ fn format_age(time: k8s_openapi::jiff::Timestamp) -> String {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let keep = max.saturating_sub(3);
-        format!("{}...", telegram_reader::text::prefix_chars(s, keep))
-    }
-}
+use telegram_reader::text_limits::ellipsize as truncate;
 
 #[cfg(test)]
 mod tests {
