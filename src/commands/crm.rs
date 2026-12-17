@@ -4,6 +4,7 @@
 //! to extract business information
 
 use crate::error::{Error, Result};
+use crate::history::ChatHistory;
 use crate::session::{get_client, SessionLock};
 use async_openai::{
     config::OpenAIConfig,
@@ -128,7 +129,7 @@ pub async fn parse_chat(chat_name: &str, config: CrmConfig) -> Result<CrmExtract
 
     // Collect messages
     let mut messages: Vec<(String, String, DateTime<Utc>)> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
     while let Some(msg_result) = iter.next().await.transpose() {
         if messages.len() >= config.max_messages {
@@ -339,10 +340,114 @@ pub fn print_extraction(extraction: &CrmExtraction) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::fixture::{sample, sample_with_user, with_failed_history, with_history};
+    use crate::test_support::isolated;
+    use httpmock::prelude::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn test_crm_requires_api_key_before_session_access() {
+        if isolated(&[("OPENAI_API_KEY", None)]) {
+            let result = parse_chat("@ada", CrmConfig::default()).await;
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(msg)) if msg.contains("OPENAI_API_KEY"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_crm_extracts_structured_data_and_handles_unusable_replies() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let extraction = json!({
+            "contacts":[
+                {"name":"Ada","email":"ada@example.org","phone":"123","role":"Lead","company":"A"},
+                {"name":"Ben"}
+            ],
+            "deals":[
+                {"title":"Release","stage":"lead","estimated_value":"500","next_action":"Review"},
+                {"title":"Maintenance"}
+            ],
+            "action_items":[{"task":"Review","assignee":"Ada"}],
+            "sentiment":"positive", "summary":"Release planning"
+        });
+        let success = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions")
+                .body_matches("Unknown: On it.*@ada: !linear Release").body_excludes("Review please");
+            then.status(200).json_body(json!({
+                "id":"crm","object":"chat.completion","created":1,"model":"gpt-4o-mini",
+                "choices":[{"index":0,"message":{"role":"assistant","content":extraction.to_string()}}]
+            }));
+        });
+        let invalid = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("News: Release notes");
+            then.status(200).json_body(json!({
+                "id":"invalid","object":"chat.completion","created":1,"model":"gpt-4o-mini",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"not JSON"}}]
+            }));
+        });
+        let rejected = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_matches("Ada: Отлично, спасибо!.*Team: Работа с Rust");
+            then.status(400).json_body(
+                json!({"error":{"message":"bad request","type":"invalid_request_error"}}),
+            );
+        });
+        if !isolated(&[
+            ("OPENAI_API_KEY", Some("test-key")),
+            ("OPENAI_BASE_URL", Some(&server.base_url())),
+            ("TELEGRAM_LOCK_FILE", Some("crm.lock")),
+        ]) {
+            success.assert_calls(1);
+            invalid.assert_calls(1);
+            rejected.assert_calls(1);
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        let mut data = sample_with_user(None, false).await;
+        let post = data.message_mut(3);
+        post.from_id = Some(post.peer_id.clone());
+        with_history(data, async {
+            let config = CrmConfig {
+                max_messages: 2,
+                ..CrmConfig::default()
+            };
+            // A failed read must not consume one of the two text slots.
+            let result = with_failed_history(sample().await, parse_chat("@ada", config)).await?;
+            assert_eq!(result.summary.as_deref(), Some("Release planning"));
+            assert_eq!(result.action_items[0].assignee.as_deref(), Some("Ada"));
+            assert!(export_contacts_csv(&result).contains("ada@example.org"));
+            assert!(export_deals_csv(&result).contains("Review"));
+            assert_eq!(result.contacts[1].email, None);
+            assert_eq!(result.deals[1].estimated_value, None);
+            print_extraction(&result);
+
+            let empty = CrmConfig {
+                max_messages: 0,
+                ..CrmConfig::default()
+            };
+            let skipped = parse_chat("22", empty).await?;
+            let invalid = parse_chat("33", CrmConfig::default()).await?;
+            for report in [skipped, invalid] {
+                assert!(report.contacts.is_empty() && report.deals.is_empty());
+                assert!(report.summary.is_none());
+                print_extraction(&report);
+            }
+            assert!(matches!(
+                parse_chat("22", CrmConfig::default()).await,
+                Err(Error::OpenAiError(_))
+            ));
+            Ok(())
+        })
+        .await
+    }
 
     #[test]
     fn test_export_contacts_csv() {
         let extraction = CrmExtraction {
+            sentiment: Some("neutral".into()),
             contacts: vec![Contact {
                 name: Some("Sample Contact".to_string()),
                 company: Some("Acme Corp".to_string()),
@@ -355,6 +460,7 @@ mod tests {
         };
 
         let csv = export_contacts_csv(&extraction);
+        print_extraction(&extraction);
         assert!(csv.contains("Sample Contact"));
         assert!(csv.contains("Acme Corp"));
         assert!(csv.contains("contact@example.com"));
@@ -363,6 +469,7 @@ mod tests {
     #[test]
     fn test_export_deals_csv() {
         let extraction = CrmExtraction {
+            sentiment: Some("negative".into()),
             deals: vec![Deal {
                 title: Some("Big Deal".to_string()),
                 stage: Some("negotiation".to_string()),
@@ -373,6 +480,7 @@ mod tests {
         };
 
         let csv = export_deals_csv(&extraction);
+        print_extraction(&extraction);
         assert!(csv.contains("Big Deal"));
         assert!(csv.contains("negotiation"));
         assert!(csv.contains("$10000"));

@@ -58,11 +58,7 @@ impl EmbeddingService {
             .iter()
             .map(|t| {
                 let trimmed = t.trim();
-                if trimmed.len() > 8000 {
-                    trimmed[..8000].to_string()
-                } else {
-                    trimmed.to_string()
-                }
+                trimmed[..trimmed.floor_char_boundary(8000)].to_string()
             })
             .filter(|t| !t.is_empty())
             .collect();
@@ -119,6 +115,8 @@ impl Default for EmbeddingService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use httpmock::prelude::*;
+    use serde_json::json;
 
     fn make_service(model: &str) -> EmbeddingService {
         let client = OpenAIClient::with_config(OpenAIConfig::new().with_api_key("test_key"));
@@ -126,6 +124,67 @@ mod tests {
             client,
             model: model.to_string(),
         }
+    }
+
+    fn mock_response(server: &MockServer, model: &str, input: &[&str], data: serde_json::Value) {
+        server.mock(|when, then| {
+            when.method(POST).path("/v1/embeddings").json_body(json!({
+                "model": model, "input": input
+            }));
+            then.status(200).json_body(json!({
+                "object": "list", "model": model, "data": data,
+                "usage": {"prompt_tokens": 2, "total_tokens": 2}
+            }));
+        });
+    }
+
+    fn mock_service(
+        server: &MockServer,
+        input: &[&str],
+        data: serde_json::Value,
+    ) -> EmbeddingService {
+        mock_response(server, "test-model", input, data);
+        let config = OpenAIConfig::new()
+            .with_api_base(server.url("/v1"))
+            .with_api_key("test_key");
+        EmbeddingService {
+            client: OpenAIClient::with_config(config),
+            model: "test-model".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_embed_batch_skips_blank_inputs_and_preserves_positions() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let data = json!([
+            {"object": "embedding", "index": 0, "embedding": [0.25, 0.75]},
+            {"object": "embedding", "index": 1, "embedding": [1.0, 0.0]}
+        ]);
+        let service = mock_service(&server, &["привет", "мир"], data);
+        let texts = ["  привет\n".into(), " \t".into(), "мир".into(), "".into()];
+        let vectors = service.embed_batch(&texts).await?;
+        assert_eq!(vectors, [vec![0.25, 0.75], vec![], vec![1.0, 0.0], vec![]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_embed_truncates_at_utf8_boundary() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let data = json!([{"object": "embedding", "index": 0, "embedding": [0.5]}]);
+        // The emoji straddles the 8,000-byte limit.
+        let prefix = "a".repeat(7999);
+        let service = mock_service(&server, &[&prefix], data);
+        let vector = service.embed(&format!("{prefix}🙂")).await?;
+        assert_eq!(vector, [0.5]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_embed_rejects_empty_provider_response() {
+        let server = MockServer::start_async().await;
+        let service = mock_service(&server, &["Hello"], json!([]));
+        let error = service.embed("Hello").await.unwrap_err();
+        assert_eq!(error.to_string(), "No embedding returned");
     }
 
     #[test]
@@ -216,22 +275,49 @@ mod tests {
         assert_eq!(service.dimension(), 1536);
     }
 
-    #[tokio::test]
-    #[ignore] // Requires API key
-    async fn test_embed_single() {
-        dotenvy::dotenv().ok();
-        let service = EmbeddingService::new().unwrap();
-        let embedding = service.embed("Hello, world!").await.unwrap();
-        assert_eq!(embedding.len(), 1536);
+    #[test]
+    fn test_new_rejects_missing_api_key() {
+        if crate::test_support::isolated(&[("OPENAI_API_KEY", None)]) {
+            for result in [
+                EmbeddingService::new(),
+                EmbeddingService::with_model("custom"),
+            ] {
+                assert!(matches!(result, Err(e) if e.to_string().contains("OPENAI_API_KEY")));
+            }
+        }
     }
 
     #[tokio::test]
-    #[ignore] // Requires API key
-    async fn test_embed_batch() {
-        dotenvy::dotenv().ok();
-        let service = EmbeddingService::new().unwrap();
+    async fn test_embed_single_with_default_model() -> Result<()> {
+        if !crate::test_support::isolated(&[("OPENAI_API_KEY", Some("test"))]) {
+            return Ok(());
+        }
+        let server = MockServer::start_async().await;
+        std::env::set_var("OPENAI_BASE_URL", server.url("/v1"));
+        let data = json!([{"object": "embedding", "index": 0, "embedding": vec![0.25; 1536]}]);
+        mock_response(&server, "text-embedding-3-small", &["Hello, world!"], data);
+        let service = EmbeddingService::default();
+        let embedding = service.embed("Hello, world!").await?;
+        assert_eq!(embedding, vec![0.25; service.dimension()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_embed_batch_with_custom_model() -> Result<()> {
+        if !crate::test_support::isolated(&[("OPENAI_API_KEY", Some("test"))]) {
+            return Ok(());
+        }
+        let server = MockServer::start_async().await;
+        std::env::set_var("OPENAI_BASE_URL", server.url("/v1"));
+        let data = json!([
+            {"object": "embedding", "index": 0, "embedding": [0.1, 0.9]},
+            {"object": "embedding", "index": 1, "embedding": [0.7, 0.3]}
+        ]);
+        mock_response(&server, "custom", &["Hello", "World"], data);
+        let service = EmbeddingService::with_model("custom")?;
         let texts = vec!["Hello".to_string(), "World".to_string()];
-        let embeddings = service.embed_batch(&texts).await.unwrap();
-        assert_eq!(embeddings.len(), 2);
+        let embeddings = service.embed_batch(&texts).await?;
+        assert_eq!(embeddings, [vec![0.1, 0.9], vec![0.7, 0.3]]);
+        Ok(())
     }
 }

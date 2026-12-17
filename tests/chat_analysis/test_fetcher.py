@@ -54,6 +54,20 @@ async def test_fetcher_context_manager_unauthorized(fetcher):
                 pass
 
 
+async def test_fetcher_without_connection(fetcher):
+    with pytest.raises(RuntimeError, match="Client not connected"):
+        await fetcher.get_messages("@chat")
+    await fetcher.__aexit__(None, None, None)
+
+
+async def test_get_messages_unknown_chat(fetcher, mock_telegram_client):
+    fetcher.client = mock_telegram_client
+    mock_telegram_client.get_entity.side_effect = LookupError("unknown username")
+    with pytest.raises(ValueError, match="Could not find chat '@missing': unknown username"):
+        await fetcher.get_messages("@missing")
+    mock_telegram_client.iter_messages.assert_not_called()
+
+
 def test_get_offset_date(fetcher):
     fetcher.config.days_back = 7
     offset = fetcher._get_offset_date()
@@ -221,19 +235,21 @@ async def test_get_messages(fetcher):
     async def mock_iter(*args, **kwargs):
         yield MagicMock(spec=Message, message="msg1")
         yield MagicMock(spec=Message, message="msg2")
+        yield MagicMock(spec=Message, message="msg3")
 
     mock_client.iter_messages = mock_iter
     fetcher.client = mock_client
 
     with (
-        patch.object(fetcher, "_should_include", side_effect=[True, False]),
+        patch.object(fetcher, "_should_include", side_effect=[True, False, True]),
         patch.object(
             fetcher,
             "_format_message",
-            return_value=FormattedMessage(date=datetime.now(), sender_name="S", text="T", message_id=1),
+            side_effect=[None, FormattedMessage(date=datetime.now(), sender_name="S", text="T", message_id=3)],
         ),
     ):
         messages = await fetcher.get_messages("test_chat")
         assert len(messages) == 1
         assert messages[0].text == "T"
+        assert messages[0].message_id == 3
         mock_client.get_entity.assert_called_with("test_chat")

@@ -2,6 +2,7 @@
 //!
 //! Equivalent to Python's export_chat.py
 
+use crate::history::ChatHistory;
 use std::fs::File;
 use std::io::Write;
 
@@ -17,9 +18,8 @@ pub async fn run(username: &str, output: Option<&str>, limit: usize) -> Result<(
 
     // Resolve username
     let chat = client
-        .resolve_username(username)
-        .await
-        .map_err(|e| Error::TelegramError(e.to_string()))?
+        .lookup_username(username)
+        .await?
         .ok_or_else(|| Error::ChatNotFound(format!("Username @{} not found", username)))?;
 
     let name = match &chat {
@@ -32,10 +32,10 @@ pub async fn run(username: &str, output: Option<&str>, limit: usize) -> Result<(
 
     // Collect messages
     let mut messages = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
     while let Some(msg) = iter.next().await.transpose() {
-        let msg = msg.map_err(|e| Error::TelegramError(e.to_string()))?;
+        let msg = msg?;
         messages.push(msg);
         if messages.len() >= limit {
             break;
@@ -73,4 +73,40 @@ pub async fn run(username: &str, output: Option<&str>, limit: usize) -> Result<(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{download_chat::download_chat, download_user_chat::download_user_chat};
+    use crate::history::fixture::{sample, with_history};
+
+    #[tokio::test]
+    async fn empty_messages_without_media_leave_no_sender_lines_in_exports() -> Result<()> {
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        let mut data = sample().await;
+        data.message_mut(5).message.clear();
+        data.message_mut(4).message.clear();
+        let client = data.client.clone();
+        with_history(data, async {
+            run("ada", Some("plain.md"), 3).await?;
+            let plain = std::fs::read_to_string("plain.md")?;
+            assert_eq!(plain.lines().count(), 3); // Heading, separator, one message.
+            assert!(plain.contains("Ada: !linear Release"));
+            for path in [
+                download_chat(&client, 11, 3).await?,
+                download_user_chat(&client, "ada", 3).await?,
+            ] {
+                let markdown = std::fs::read_to_string(path)?;
+                assert!(markdown.contains("Messages: 3"));
+                assert_eq!(markdown.matches("** (").count(), 1);
+                assert!(markdown.contains("!linear Release"));
+            }
+            Ok(())
+        })
+        .await
+    }
 }

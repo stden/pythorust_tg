@@ -1,5 +1,6 @@
 //! Chat operations and entity resolution
 
+use crate::history::ChatHistory;
 use grammers_client::peer::Peer;
 use grammers_client::Client;
 
@@ -22,7 +23,7 @@ pub async fn resolve_chat(client: &Client, entity: &ChatEntity) -> Result<Peer> 
         ChatEntity::Channel(target_id) => {
             // For channels, we need to get the entity by ID
             // This requires the channel to be in the user's dialogs
-            let mut dialogs = client.iter_dialogs();
+            let mut dialogs = client.dialog_history();
 
             while let Some(dialog) = dialogs
                 .next()
@@ -44,7 +45,7 @@ pub async fn resolve_chat(client: &Client, entity: &ChatEntity) -> Result<Peer> 
             )))
         }
         ChatEntity::Chat(target_id) => {
-            let mut dialogs = client.iter_dialogs();
+            let mut dialogs = client.dialog_history();
 
             while let Some(dialog) = dialogs
                 .next()
@@ -53,13 +54,7 @@ pub async fn resolve_chat(client: &Client, entity: &ChatEntity) -> Result<Peer> 
             {
                 if let Peer::Group(group) = &dialog.peer {
                     // Groups can be either Chat or Channel (megagroup)
-                    let group_id = match &group.raw {
-                        grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                        grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                        grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                        grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                        grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                    };
+                    let group_id = group.raw.id();
                     if group_id == *target_id {
                         return Ok(Peer::Group(group.clone()));
                     }
@@ -72,12 +67,12 @@ pub async fn resolve_chat(client: &Client, entity: &ChatEntity) -> Result<Peer> 
             )))
         }
         ChatEntity::Username(username) => client
-            .resolve_username(username)
+            .lookup_username(username)
             .await
             .map_err(|e| Error::TelegramError(e.to_string()))?
             .ok_or_else(|| Error::ChatNotFound(format!("Username @{} not found", username))),
         ChatEntity::UserId(target_id) => {
-            let mut dialogs = client.iter_dialogs();
+            let mut dialogs = client.dialog_history();
 
             while let Some(dialog) = dialogs
                 .next()
@@ -100,6 +95,22 @@ pub async fn resolve_chat(client: &Client, entity: &ChatEntity) -> Result<Peer> 
     }
 }
 
+/// Sender ID used by the download, send and Linear commands. Preserve their
+/// zero fallback for missing senders and unsupported group representations.
+pub(crate) fn get_sender_id(sender: Option<&Peer>) -> i64 {
+    sender
+        .map(|s| match s {
+            Peer::User(u) => u.raw.id(),
+            Peer::Group(g) => match &g.raw {
+                grammers_tl_types::enums::Chat::Chat(c) => c.id,
+                grammers_tl_types::enums::Chat::Forbidden(f) => f.id,
+                _ => 0,
+            },
+            Peer::Channel(c) => c.raw.id,
+        })
+        .unwrap_or(0)
+}
+
 /// Get the display name for a peer
 pub fn peer_name(peer: &Peer) -> String {
     peer.name()
@@ -119,7 +130,7 @@ pub async fn find_chat(client: &Client, name: &str) -> Result<Peer> {
 
     // Try numeric id (channel/group/user) by scanning dialogs
     if let Ok(target_id) = name.parse::<i64>() {
-        let mut dialogs = client.iter_dialogs();
+        let mut dialogs = client.dialog_history();
         while let Some(dialog) = dialogs
             .next()
             .await
@@ -130,13 +141,7 @@ pub async fn find_chat(client: &Client, name: &str) -> Result<Peer> {
                     return Ok(Peer::Channel(c.clone()));
                 }
                 Peer::Group(g) => {
-                    let group_id = match &g.raw {
-                        grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                        grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                        grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                        grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                        grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                    };
+                    let group_id = g.raw.id();
                     if group_id == target_id {
                         return Ok(Peer::Group(g.clone()));
                     }
@@ -152,7 +157,7 @@ pub async fn find_chat(client: &Client, name: &str) -> Result<Peer> {
     // Try as username (with or without @)
     let username = name.trim_start_matches('@');
     client
-        .resolve_username(username)
+        .lookup_username(username)
         .await
         .map_err(|e| Error::TelegramError(e.to_string()))?
         .ok_or_else(|| Error::ChatNotFound(format!("Chat '{}' not found", name)))

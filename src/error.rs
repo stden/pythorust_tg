@@ -67,9 +67,22 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+impl From<serde_yaml::Error> for Error {
+    fn from(err: serde_yaml::Error) -> Self {
+        Error::SerializationError(err.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_yaml_error_preserves_serialization_details() {
+        let error = serde_yaml::from_str::<serde_yaml::Value>("invalid: [").unwrap_err();
+        let details = error.to_string();
+        assert!(matches!(Error::from(error), Error::SerializationError(s) if s == details));
+    }
 
     #[test]
     fn test_error_display_session_not_found() {
@@ -221,10 +234,25 @@ mod tests {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "test");
         let err: Error = io_err.into();
 
-        // IoError should have a source
-        if let Error::IoError(ref inner) = err {
-            assert!(inner.source().is_none() || inner.source().is_some());
-        }
+        let source = err
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(source.to_string(), "test");
+    }
+
+    #[test]
+    fn test_service_errors_preserve_origin_and_diagnostic() {
+        let telegram = grammers_client::InvocationError::Io(std::io::Error::other("disconnected"));
+        let mysql = mysql_async::Error::from(std::io::Error::other("database unavailable"));
+        assert!(
+            matches!(Error::from(telegram), Error::TelegramError(msg) if msg.contains("disconnected"))
+        );
+        assert!(
+            matches!(Error::from(mysql), Error::MySqlError(msg) if msg.contains("database unavailable"))
+        );
     }
 
     #[test]

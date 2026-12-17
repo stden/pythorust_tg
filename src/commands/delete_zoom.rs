@@ -2,7 +2,9 @@
 //!
 //! Equivalent to Python's delete_zoom_messages.py
 
+use super::delivery::Delivery;
 use crate::error::{Error, Result};
+use crate::history::ChatHistory;
 use crate::session::{get_client, SessionLock};
 
 const ZOOM_URL_PATTERN: &str = "zoom.us";
@@ -30,9 +32,8 @@ pub async fn run(username: &str, limit: usize) -> Result<()> {
 
     // Resolve username
     let chat = client
-        .resolve_username(username)
-        .await
-        .map_err(|e| Error::TelegramError(e.to_string()))?
+        .lookup_username(username)
+        .await?
         .ok_or_else(|| Error::ChatNotFound(format!("Username @{} not found", username)))?;
 
     let name = match &chat {
@@ -45,10 +46,10 @@ pub async fn run(username: &str, limit: usize) -> Result<()> {
 
     // Collect messages
     let mut messages = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
     while let Some(msg) = iter.next().await.transpose() {
-        let msg = msg.map_err(|e| Error::TelegramError(e.to_string()))?;
+        let msg = msg?;
         messages.push(msg);
         if messages.len() >= limit {
             break;
@@ -68,8 +69,8 @@ pub async fn run(username: &str, limit: usize) -> Result<()> {
             println!("Удаляю: {} {}: {}", timestamp, sender, preview);
 
             // Delete message for both users (revoke)
-            if let Err(e) = client
-                .delete_messages(crate::chat::peer_ref(&chat).await?, &[msg.id()])
+            if let Err(e) = Delivery::Delete(crate::chat::peer_ref(&chat).await?, msg.id())
+                .send(&client)
                 .await
             {
                 eprintln!("Failed to delete message: {}", e);
@@ -88,37 +89,22 @@ pub async fn run(username: &str, limit: usize) -> Result<()> {
 mod tests {
     use super::*;
 
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
+    use crate::test_support::isolated;
 
     #[test]
     fn contains_zoom_link_detects_zoom_urls() {
+        if !isolated(&[("ZOOM_URL_PATTERN", None)]) {
+            return;
+        }
         assert!(contains_zoom_link("Join: https://us06web.zoom.us/j/123"));
         assert!(!contains_zoom_link("https://example.com/zoom"));
     }
 
     #[test]
     fn contains_zoom_link_uses_env_pattern() {
-        let _guard = EnvGuard::set("ZOOM_URL_PATTERN", "custom.zoom.example");
+        if !isolated(&[("ZOOM_URL_PATTERN", Some("custom.zoom.example"))]) {
+            return;
+        }
 
         assert!(contains_zoom_link(
             "Join: https://custom.zoom.example/j/123"

@@ -2,6 +2,8 @@
 //!
 //! Supports direct message ids, t.me links, ids from file, or the latest N messages.
 
+use super::delivery::Delivery;
+use crate::history::ChatHistory;
 use std::path::Path;
 use std::time::Duration;
 
@@ -131,7 +133,7 @@ async fn fetch_recent_ids(
     user_id: Option<i64>,
 ) -> Result<Vec<i32>> {
     let mut result = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(chat).await?);
 
     while let Some(msg) = iter.next().await.transpose() {
         let msg = msg.map_err(|e| Error::TelegramError(e.to_string()))?;
@@ -143,13 +145,7 @@ async fn fetch_recent_ids(
             let sender_id = match msg.sender() {
                 Some(Peer::User(u)) => u.raw.id(),
                 Some(Peer::Channel(c)) => c.raw.id,
-                Some(Peer::Group(g)) => match &g.raw {
-                    tl::enums::Chat::Chat(ch) => ch.id,
-                    tl::enums::Chat::Channel(ch) => ch.id,
-                    tl::enums::Chat::Forbidden(ch) => ch.id,
-                    tl::enums::Chat::ChannelForbidden(ch) => ch.id,
-                    tl::enums::Chat::Empty(ch) => ch.id,
-                },
+                Some(Peer::Group(g)) => g.raw.id(),
                 None => 0,
             };
             if sender_id != expected {
@@ -180,11 +176,7 @@ async fn send_reaction(
         add_to_recent: false,
     };
 
-    client
-        .invoke(&request)
-        .await
-        .map_err(|e| Error::TelegramError(e.to_string()))?;
-
+    Delivery::Reaction(&request).send(client).await?;
     Ok(())
 }
 
@@ -264,6 +256,32 @@ pub async fn run(args: ReactArgs) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn test_input_peer_conversions_preserve_chat_type_and_hash() {
+        use crate::history::fixture::{basic_group, sample, uncached_dialog};
+        let data = sample().await;
+        let empty = uncached_dialog(&data.client);
+        assert!(
+            matches!(peer_to_input(&empty.peer), tl::enums::InputPeer::User(u) if u.user_id==99 && u.access_hash==0)
+        );
+        let group = Peer::from_raw(&data.client, basic_group().into());
+        assert!(matches!(peer_to_input(&group),tl::enums::InputPeer::Chat(g) if g.chat_id==22));
+        let mut channel = data
+            .dialogs
+            .iter()
+            .find_map(|dialog| match &dialog.peer {
+                Peer::Channel(channel) => Some(channel.raw.clone()),
+                _ => None,
+            })
+            .expect("expected a channel");
+        channel.broadcast = false;
+        channel.megagroup = true;
+        let megagroup = Peer::from_raw(&data.client, channel.into());
+        assert!(
+            matches!(peer_to_input(&megagroup),tl::enums::InputPeer::Channel(c) if c.channel_id==33 && c.access_hash==2)
+        );
+    }
+
     #[test]
     fn parse_plain_number() {
         assert_eq!(parse_message_token("12345"), Some(12345));
@@ -289,10 +307,35 @@ mod tests {
     }
 
     #[test]
+    fn test_ids_reject_missing_file_even_with_explicit_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("missing.txt");
+        let err = collect_message_ids(&["12".into()], Some(&file)).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(msg) if !msg.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn test_recent_ids_without_filter_include_outgoing_messages_and_report_errors() {
+        use crate::history::fixture::{sample, with_failed_history, with_history};
+        let data = sample().await;
+        let client = data.client.clone();
+        let chat = data.dialogs[0].peer.clone();
+        let ids = with_history(data, fetch_recent_ids(&client, &chat, 2, None))
+            .await
+            .unwrap();
+        assert_eq!(ids, [6, 5]);
+
+        let err = with_failed_history(sample().await, fetch_recent_ids(&client, &chat, 2, None))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::TelegramError(msg) if !msg.is_empty()));
+    }
+
+    #[test]
     fn collect_ids_dedupes() {
         let ids = collect_message_ids(
             &[
-                "123,124".to_string(),
+                "123,invalid,124".to_string(),
                 "https://t.me/c/1/123".to_string(),
                 "125".to_string(),
             ],

@@ -35,10 +35,7 @@ impl LinearClient {
             return Err(Error::InvalidArgument("LINEAR_API_KEY пустой".to_string()));
         }
 
-        let http = Client::builder()
-            .user_agent(format!("telegram_reader/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| Error::LinearError(format!("Не удалось построить HTTP-клиент: {}", e)))?;
+        let http = Self::http_client(concat!("telegram_reader/", env!("CARGO_PKG_VERSION")))?;
 
         Ok(Self {
             http,
@@ -47,6 +44,13 @@ impl LinearClient {
                 .unwrap_or_else(|_| LINEAR_API_URL.to_string()),
             team_cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn http_client(user_agent: &str) -> Result<Client> {
+        Client::builder()
+            .user_agent(user_agent)
+            .build()
+            .map_err(|e| Error::LinearError(format!("Не удалось построить HTTP-клиент: {e}")))
     }
 
     /// Create client with custom base url (primarily for tests).
@@ -292,55 +296,99 @@ mutation IssueCreate($input: IssueCreateInput!) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{isolated, truncated_endpoint};
     use httpmock::prelude::*;
-    use std::env;
 
     fn setup_client(server: &MockServer) -> LinearClient {
         LinearClient::with_base_url("test-key", server.url("/graphql")).expect("client")
     }
 
-    use once_cell::sync::Lazy;
-    use std::sync::Mutex;
-
-    static ENV_MUTEX: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-
-    struct EnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        key: &'static str,
-        original: Option<String>,
+    #[test]
+    fn test_http_client_rejects_malformed_user_agent() {
+        let error = LinearClient::http_client("invalid\nheader").unwrap_err();
+        assert!(matches!(error, Error::LinearError(s) if s.contains("построить HTTP-клиент")));
     }
 
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let lock = ENV_MUTEX.lock().unwrap();
-            let original = env::var(key).ok();
-            env::set_var(key, value);
-            Self {
-                _lock: lock,
-                key,
-                original,
-            }
-        }
+    #[tokio::test]
+    async fn test_team_lookup_and_issue_creation_report_transport_and_graphql_errors() -> Result<()>
+    {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/graphql");
+            then.status(200)
+                .json_body(serde_json::json!({"data": null}));
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/malformed");
+            then.status(200).body("bad-json");
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/errors");
+            then.status(200).json_body(serde_json::json!({
+                "errors": [{"message": "unauthorized"}, {"message": "expired token"}]
+            }));
+        });
+        let input = CreateIssueInput {
+            team_key: "APP".into(),
+            title: "Test issue".into(),
+            description: None,
+            project_id: None,
+            priority: None,
+            assignee_id: None,
+            label_ids: vec![],
+        };
+        for (url, expected) in [
+            ("invalid".to_owned(), "Не удалось обратиться к Linear"),
+            (
+                truncated_endpoint(2).await?,
+                "Не удалось прочитать ответ Linear",
+            ),
+            (server.url("/graphql"), "Пустой ответ от Linear"),
+            (server.url("/malformed"), "не-JSON ответ: bad-json"),
+            (server.url("/errors"), "unauthorized; expired token"),
+        ] {
+            let client = LinearClient::with_base_url("test-key", url)?;
+            let err = client.get_team_id("APP").await.unwrap_err();
+            assert!(matches!(err, Error::LinearError(msg) if msg.contains(expected)));
+            assert!(client.team_cache.lock().unwrap().is_empty());
 
-        fn clear(key: &'static str) -> Self {
-            let lock = ENV_MUTEX.lock().unwrap();
-            let original = env::var(key).ok();
-            env::remove_var(key);
-            Self {
-                _lock: lock,
-                key,
-                original,
-            }
+            // A cached team bypasses the lookup so the mutation sees the same failure.
+            client
+                .team_cache
+                .lock()
+                .unwrap()
+                .insert("APP".into(), "team-123".into());
+            let err = client.create_issue(input.clone()).await.unwrap_err();
+            assert!(matches!(err, Error::LinearError(msg) if msg.contains(expected)));
         }
+        Ok(())
     }
 
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(val) => env::set_var(self.key, val),
-                None => env::remove_var(self.key),
-            }
-        }
+    #[tokio::test]
+    async fn test_team_cache_poisoning_during_lookup_is_reported() {
+        let server = MockServer::start_async().await;
+        let client = setup_client(&server);
+        let cache = client.team_cache.clone();
+        let lookup = server.mock(|when, then| {
+            when.method(POST).path("/graphql");
+            then.respond_with(move |_| {
+                // A concurrent writer fails after the initial cache miss and
+                // before the response is inserted into the cache.
+                let _ = std::panic::catch_unwind(|| {
+                    let _write = cache.lock().unwrap();
+                    panic!("interrupted cache update");
+                });
+                hyper::Response::new(
+                    r#"{"data":{"team":{"id":"1","name":"App","key":"APP"}}}"#.to_owned(),
+                )
+                .into()
+            });
+        });
+        let update_error = client.get_team_id("APP").await.unwrap_err();
+        assert!(matches!(update_error, Error::LinearError(text) if text.contains("обновить кеш")));
+        let lookup_error = client.get_team_id("APP").await.unwrap_err();
+        assert!(matches!(lookup_error, Error::LinearError(text) if text.contains("доступ к кешу")));
+        lookup.assert_calls(1);
     }
 
     #[tokio::test]
@@ -577,7 +625,9 @@ mod tests {
 
     #[test]
     fn from_optional_key_uses_env_when_missing_argument() {
-        let _guard = EnvGuard::set("LINEAR_API_KEY", "env-key");
+        if !isolated(&[("LINEAR_API_KEY", Some("env-key"))]) {
+            return;
+        }
 
         let client = LinearClient::from_optional_key(None).expect("client from env var");
 
@@ -587,7 +637,9 @@ mod tests {
 
     #[test]
     fn from_optional_key_fails_without_argument_or_env() {
-        let _guard = EnvGuard::clear("LINEAR_API_KEY");
+        if !isolated(&[("LINEAR_API_KEY", None)]) {
+            return;
+        }
 
         let err = LinearClient::from_optional_key(None).unwrap_err();
 
@@ -644,7 +696,9 @@ mod tests {
 
     #[test]
     fn from_optional_key_prefers_argument_over_env() {
-        let _guard = EnvGuard::set("LINEAR_API_KEY", "env-key");
+        if !isolated(&[("LINEAR_API_KEY", Some("env-key"))]) {
+            return;
+        }
 
         let client = LinearClient::from_optional_key(Some("arg-key".into())).expect("client");
 

@@ -8,6 +8,7 @@ pub mod autoanswer;
 pub mod chat_analyzer;
 pub mod crm;
 pub mod delete_zoom;
+mod delivery;
 pub mod dialogs;
 pub mod digest;
 pub mod download_chat;
@@ -47,3 +48,6 @@ pub use moderate::{run as moderate_run, ModerateConfig};
 pub use react::run as react_run;
 pub use read::run as read_run;
 pub use tg::run as tg_run;
+
+#[cfg(test)]
+mod history_tests;

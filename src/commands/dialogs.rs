@@ -3,6 +3,7 @@
 //! Quick view of current dialogs with metadata and export
 //! to multiple formats (table/JSON/YAML).
 
+use crate::history::ChatHistory;
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -119,15 +120,13 @@ fn print_table(dialogs: &[DialogInfo]) {
 }
 
 fn print_json(dialogs: &[DialogInfo]) -> Result<()> {
-    let payload = serde_json::to_string_pretty(dialogs)
-        .map_err(|e| Error::SerializationError(e.to_string()))?;
+    let payload = serde_json::to_string_pretty(dialogs)?;
     println!("{payload}");
     Ok(())
 }
 
 fn print_yaml(dialogs: &[DialogInfo]) -> Result<()> {
-    let payload =
-        serde_yaml::to_string(dialogs).map_err(|e| Error::SerializationError(e.to_string()))?;
+    let payload = serde_yaml::to_string(dialogs)?;
     println!("{payload}");
     Ok(())
 }
@@ -139,11 +138,8 @@ fn persist(path: &Path, fmt: OutputFormat, dialogs: &[DialogInfo]) -> Result<()>
 
     let payload = match fmt {
         OutputFormat::Table => render_table(dialogs),
-        OutputFormat::Json => serde_json::to_string_pretty(dialogs)
-            .map_err(|e| Error::SerializationError(e.to_string()))?,
-        OutputFormat::Yaml => {
-            serde_yaml::to_string(dialogs).map_err(|e| Error::SerializationError(e.to_string()))?
-        }
+        OutputFormat::Json => serde_json::to_string_pretty(dialogs)?,
+        OutputFormat::Yaml => serde_yaml::to_string(dialogs)?,
     };
 
     fs::write(path, payload)?;
@@ -182,7 +178,7 @@ fn render_table(dialogs: &[DialogInfo]) -> String {
 async fn fetch_dialogs(client: &Client, limit: usize) -> Result<Vec<DialogInfo>> {
     let mut chat_activity: Vec<DialogInfo> = Vec::new();
     let mut pending: Vec<PendingChat> = Vec::new();
-    let mut dialogs = client.iter_dialogs();
+    let mut dialogs = client.dialog_history();
 
     let mut count = 0;
     while let Some(dialog) = dialogs.next().await? {
@@ -233,10 +229,7 @@ fn classify_peer(peer: &Peer) -> Option<&'static str> {
         Peer::Channel(_) => Some("channel"),
         Peer::Group(_) => Some("group"),
         Peer::User(user) => {
-            let is_bot = match &user.raw {
-                grammers_tl_types::enums::User::User(u) => u.bot,
-                grammers_tl_types::enums::User::Empty(_) => false,
-            };
+            let is_bot = user.is_bot();
             if is_bot {
                 None
             } else {
@@ -257,13 +250,7 @@ fn chat_title(chat: &Peer) -> String {
 fn peer_id(chat: &Peer) -> i64 {
     match chat {
         Peer::Channel(c) => c.raw.id,
-        Peer::Group(g) => match &g.raw {
-            grammers_tl_types::enums::Chat::Empty(c) => c.id,
-            grammers_tl_types::enums::Chat::Chat(c) => c.id,
-            grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-            grammers_tl_types::enums::Chat::Channel(c) => c.id,
-            grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-        },
+        Peer::Group(g) => g.raw.id(),
         Peer::User(u) => u.raw.id(),
     }
 }
@@ -297,7 +284,7 @@ async fn fetch_missing_last_messages(
                     return None;
                 }
             };
-            let mut messages = client.iter_messages(reference);
+            let mut messages = client.message_history(reference);
             match messages.next().await.transpose() {
                 Some(Ok(msg)) => Some(DialogInfo {
                     title: chat.title,
@@ -324,8 +311,82 @@ async fn fetch_missing_last_messages(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::history::fixture;
+
+    // Both listing commands see a bot, an empty group, a folder with a cached
+    // last message, and a user whose access hash is missing.
+    pub(crate) async fn folder_history() -> fixture::Conversation {
+        use grammers_tl_types as tl;
+        let mut history = fixture::sample_with_user(Some("ServiceBot"), true).await;
+        history.messages.clear();
+        history
+            .dialogs
+            .push(fixture::uncached_dialog(&history.client));
+        let channel = &mut history.dialogs[2];
+        channel.raw = tl::types::DialogFolder {
+            pinned: false,
+            folder: tl::types::Folder {
+                id: 1,
+                title: "Work".into(),
+                photo: None,
+                autofill_new_broadcasts: false,
+                autofill_public_groups: false,
+                autofill_new_correspondents: false,
+            }
+            .into(),
+            peer: channel.peer.id().into(),
+            top_message: 7,
+            unread_muted_peers_count: 1,
+            unread_unmuted_peers_count: 1,
+            unread_muted_messages_count: 3,
+            unread_unmuted_messages_count: 6,
+        }
+        .into();
+        history
+    }
+
+    #[tokio::test]
+    async fn test_dialogs_keep_folder_metadata_when_other_peers_are_unavailable() -> Result<()> {
+        let history = folder_history().await;
+        let client = history.client.clone();
+        let dialogs = fixture::with_history(history, fetch_dialogs(&client, 10)).await?;
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!((dialogs[0].id, dialogs[0].unread), (33, 9));
+        assert_eq!(dialogs[0].title, "News");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_missing_last_message_skips_transport_failure() {
+        let history = fixture::sample().await;
+        let pending = PendingChat {
+            title: "Team".into(),
+            id: 22,
+            unread: 2,
+            chat_type: "group".into(),
+            peer: history.dialogs[1].peer.clone(),
+        };
+        let client = fixture::disconnected_client();
+        assert!(fetch_missing_last_messages(&client, vec![pending], 0)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_dialogs_stdout_only_and_invalid_output_path() -> Result<()> {
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        fixture::with_history(fixture::sample().await, run(1, "pretty", None)).await?;
+        assert!(matches!(
+            persist(Path::new(""), OutputFormat::Json, &[]),
+            Err(Error::IoError(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn output_format_parse_table() {
@@ -381,6 +442,13 @@ mod tests {
 
         let mut dialogs = vec![
             DialogInfo {
+                title: "Empty".into(),
+                id: 4,
+                chat_type: "user".into(),
+                unread: 0,
+                last_message: None,
+            },
+            DialogInfo {
                 title: "Older".to_string(),
                 id: 1,
                 chat_type: "user".to_string(),
@@ -407,7 +475,14 @@ mod tests {
 
         assert_eq!(dialogs[0].title, "Newer");
         assert_eq!(dialogs[1].title, "Older");
-        assert_eq!(dialogs[2].title, "NoMessage");
+        assert_eq!(dialogs[2].title, "Empty");
+        assert_eq!(dialogs[3].title, "NoMessage");
+        let table = render_table(&dialogs);
+        sort_dialogs(&mut dialogs);
+        assert_eq!(render_table(&dialogs), table, "sorting must be stable");
+        assert!(table.contains("- | Empty"));
+        assert!(table.contains("- | NoMessage"));
+        print_table(&dialogs);
     }
 
     #[test]

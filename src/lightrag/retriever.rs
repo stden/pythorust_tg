@@ -276,12 +276,7 @@ impl LightRAGRetriever {
                 continue;
             }
 
-            let chunks = self.chunker.chunk(text, source.clone());
-            if chunks.is_empty() {
-                continue;
-            }
-
-            for chunk in chunks {
+            for chunk in self.chunker.chunk(text, source.clone()) {
                 let (entities, relations) = self.extractor.extract(&chunk);
                 self.graph.add_entities(&entities);
                 self.graph.add_relations(&relations);
@@ -350,6 +345,50 @@ fn normalize(vec: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_openai_batches_ingestion_and_skips_graph_only_queries() -> Result<()> {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start_async().await;
+        let batch = server.mock(|when, then| {
+            when.method(POST).path("/v1/embeddings").json_body(json!({
+                "model": "text-embedding-3-small", "input": ["Ada writes Rust", "Ben uses Python"]
+            }));
+            then.status(200).json_body(json!({
+                "object": "list", "model": "text-embedding-3-small",
+                "data": [
+                    {"object":"embedding", "index":0, "embedding":[1.0, 0.0]},
+                    {"object":"embedding", "index":1, "embedding":[0.0, 1.0]}
+                ],
+                "usage": {"prompt_tokens": 6, "total_tokens": 6}
+            }));
+        });
+        if !crate::test_support::isolated(&[
+            ("OPENAI_API_KEY", Some("test-key")),
+            ("OPENAI_BASE_URL", Some(&server.url("/v1"))),
+        ]) {
+            batch.assert_calls(1);
+            return Ok(());
+        }
+        let mut rag = LightRAGRetriever::new(LightRAGConfig::default());
+        assert_eq!(rag.backend.dimension(), 1536);
+        assert_eq!(
+            rag.ingest_documents(&[("blank".into(), " ".into())])
+                .await?,
+            0
+        );
+        let docs = [
+            ("one".into(), "Ada writes Rust".into()),
+            ("two".into(), "Ben uses Python".into()),
+        ];
+        assert_eq!(rag.ingest_documents(&docs).await?, 2);
+        let results = rag.retrieve("Rust", 1, RetrievalMode::GraphOnly).await?;
+        assert_eq!(results[0].chunk.source, "one");
+        assert_eq!(results[0].matched_entities, ["Rust"]);
+        Ok(())
+    }
 
     #[test]
     fn cosine_similarity_handles_edge_cases() {
@@ -644,10 +683,9 @@ mod tests {
             .await
             .unwrap();
 
-        if let Some(result) = results.first() {
-            let cloned = result.clone();
-            assert_eq!(result.chunk.text, cloned.chunk.text);
-            assert_eq!(result.score, cloned.score);
-        }
+        let result = results.first().expect("the indexed Rust document");
+        let cloned = result.clone();
+        assert_eq!(result.chunk.text, cloned.chunk.text);
+        assert_eq!(result.score, cloned.score);
     }
 }

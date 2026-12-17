@@ -331,20 +331,263 @@ pub struct CollectionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qdrant_client::qdrant::condition::ConditionOneOf;
-    use qdrant_client::qdrant::r#match::MatchValue;
     use qdrant_client::qdrant::value::Kind;
-    use qdrant_client::qdrant::{Condition, FieldCondition, ListValue};
+    use qdrant_client::qdrant::{Condition, ListValue};
 
-    fn extract_field(condition: &Condition) -> &FieldCondition {
-        match condition
-            .condition_one_of
-            .as_ref()
-            .expect("condition should exist")
-        {
-            ConditionOneOf::Field(field) => field,
-            _ => panic!("expected field condition"),
+    #[tokio::test]
+    async fn test_qdrant_message_search_and_chat_deletion() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_QDRANT_URL") else {
+            eprintln!("Set TEST_QDRANT_URL to a disposable local gRPC endpoint to run this test");
+            return Ok(());
+        };
+        crate::analysis::local_endpoint(&url, "http")?;
+        let graph_uri = std::env::var("TEST_NEO4J_URI").ok();
+        if let Some(uri) = graph_uri.as_deref() {
+            crate::analysis::local_endpoint(uri, "bolt")?;
         }
+        if !crate::test_support::isolated(&[
+            ("QDRANT_URL", Some(&url)),
+            ("NEO4J_URI", graph_uri.as_deref()),
+            ("NEO4J_USER", Some("neo4j")),
+            ("NEO4J_PASSWORD", None),
+            ("OPENAI_API_KEY", Some("test")),
+        ]) {
+            return Ok(());
+        }
+
+        let logs = crate::test_support::capture_logs();
+        let store = VectorStore::with_dimension(&url, 1536).await?;
+        assert!(
+            !store.client.collection_exists(COLLECTION_NAME).await?,
+            "The test needs a fresh Qdrant instance with no {COLLECTION_NAME} collection"
+        );
+        assert!(crate::commands::search::get_stats().await.is_err());
+        store.init_collection().await?;
+        crate::analysis::with_cleanup(
+            check_vector_search(&store, graph_uri.is_some()),
+            store.client.delete_collection(COLLECTION_NAME),
+        )
+        .await?;
+        let events = logs.text();
+        assert!(events.contains("Collection created successfully"));
+        assert!(events.contains("already exists"));
+        assert!(events.contains("Successfully upserted 1 messages"));
+        assert!(events.contains("Deleted messages for chat -101"));
+        Ok(())
+    }
+
+    // Qdrant may acknowledge a write before it is visible to readers.
+    async fn wait_for_points(
+        expected: u64,
+        mut stats: impl AsyncFnMut() -> Result<CollectionStats>,
+    ) -> Result<()> {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats().await?.points_count != expected {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_points_retries_stale_counts_and_times_out_on_stalled_writes() -> Result<()> {
+        use std::{future::ready, time::Duration};
+        use tokio::time::Instant;
+
+        // The first poll returns a stale count. No further writes arrive after the second.
+        let mut counts = [1, 2].into_iter();
+        let mut stats = || {
+            ready(Ok(CollectionStats {
+                points_count: counts.next().unwrap_or(2),
+                dimension: 1536,
+            }))
+        };
+        let start = Instant::now();
+        wait_for_points(2, &mut stats).await?;
+        assert_eq!(start.elapsed(), Duration::from_millis(25));
+
+        let error = wait_for_points(3, &mut stats).await.unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wait_for_points_propagates_backend_errors_without_retrying() {
+        let start = tokio::time::Instant::now();
+        let error = wait_for_points(1, || std::future::ready(Err(anyhow::anyhow!("offline"))))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "offline");
+        assert!(start.elapsed().is_zero());
+    }
+
+    async fn check_vector_search(store: &VectorStore, has_graph: bool) -> Result<()> {
+        use crate::commands::index::{search_similar, tests::index_sample, IndexConfig};
+        use crate::commands::search::{get_stats, search_messages, SearchConfig};
+        use httpmock::prelude::*;
+        use qdrant_client::Payload;
+        use serde_json::json;
+
+        store.init_collection().await?;
+        let mut query = vec![0.0_f32; 1536];
+        query[0] = 1.0;
+        let server = MockServer::start_async().await;
+        std::env::set_var("OPENAI_BASE_URL", server.url("/v1"));
+        let embeddings = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/embeddings")
+                .body_includes("meeting");
+            then.status(200).json_body(json!({
+                "model": "text-embedding-3-small",
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": query}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1}
+            }));
+        });
+
+        let mut message = AnalyzedMessage::new(
+            1,
+            -101,
+            "Project".into(),
+            5,
+            "Sam".into(),
+            "Meeting".into(),
+            chrono::Utc::now(),
+        );
+        let mut blank = message.clone();
+        blank.embedding = Some(Vec::new());
+        assert_eq!(store.upsert_messages(&[message.clone(), blank]).await?, 0);
+        message.embedding = Some(query.clone());
+        message.reaction_count = 3;
+        assert_eq!(
+            store
+                .upsert_messages(std::slice::from_ref(&message))
+                .await?,
+            1
+        );
+
+        // The reader accepts numeric point IDs and optional payload fields.
+        let payload = Payload::try_from(json!({
+            "telegram_id": 2, "chat_id": -102, "chat_name": "Team", "sender_id": 6,
+            "sender_name": "Taylor", "text": "Agenda", "timestamp": message.timestamp,
+            "reply_to_id": 1, "reactions": ["👍"], "is_outgoing": true,
+            "topics": ["planning"], "sentiment": 0.75
+        }))?;
+        let mut malformed = payload.clone();
+        malformed.insert("timestamp", "not a date");
+        malformed.insert("chat_id", message.chat_id);
+        let invalid = PointStruct::new(3_u64, query.clone(), malformed);
+        query.rotate_right(1);
+        let other = PointStruct::new(2_u64, query.clone(), payload);
+        store
+            .client
+            .upsert_points(
+                UpsertPointsBuilder::new(COLLECTION_NAME, vec![other.clone(), invalid]).wait(true),
+            )
+            .await?;
+
+        wait_for_points(3, || store.stats()).await?;
+        let config = SearchConfig::default();
+        let hits = search_messages("meeting", &config).await?;
+        assert_eq!(hits.len(), 2, "the invalid timestamp must be skipped");
+        assert!(hits[0].score > hits[1].score);
+        assert_eq!(hits[0].message.id, message.id);
+        assert_eq!(hits[0].message.timestamp, message.timestamp);
+        assert_eq!(hits[0].message.reaction_count, 3);
+        assert!(hits[0].message.embedding.is_none());
+        let similar = search_similar("meeting", 10).await?;
+        assert_eq!(similar.len(), 2);
+        assert_eq!(similar[0].id, message.id);
+
+        let filtered = SearchConfig {
+            chat_id: Some(-102),
+            sender_id: Some(6),
+            outgoing_only: true,
+            ..config
+        };
+        let hits = search_messages("meeting", &filtered).await?;
+        embeddings.assert_calls(3);
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0].message;
+        assert_eq!(hit.text, "Agenda");
+        assert_eq!(hit.reply_to_id, Some(1));
+        assert_eq!(hit.reactions, ["👍"]);
+        assert_eq!(hit.topics, ["planning"]);
+        assert_eq!(hit.sentiment, Some(0.75));
+
+        let stats = get_stats().await?;
+        assert_eq!((stats.vector_points, stats.vector_dimension), (3, 1536));
+        assert!(stats.graph_messages.is_none());
+        if has_graph {
+            std::env::set_var("NEO4J_PASSWORD", "test");
+            let combined = get_stats().await?;
+            assert!(combined.graph_users.is_some());
+            assert!(combined.graph_chats.is_some());
+            assert!(combined.graph_messages.is_some());
+            assert!(combined.graph_relations.is_some());
+        }
+
+        store.delete_by_chat(message.chat_id).await?;
+        wait_for_points(1, || store.stats()).await?;
+        let remaining = store.search(query.clone(), 10, None).await?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].message.chat_id, -102);
+
+        let indexing = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/embeddings")
+                .body_includes("Rust");
+            then.status(200).json_body(json!({
+                "model": "text-embedding-3-small",
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": vec![0.5; 1536]}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1}
+            }));
+        });
+        let result = index_sample(&IndexConfig {
+            use_graph_db: false,
+            limit: 1,
+            ..Default::default()
+        })
+        .await?;
+        indexing.assert_calls(1);
+        assert_eq!(result.messages_processed, 1);
+        assert_eq!(result.embeddings_generated, 1);
+        assert_eq!(result.vector_db_indexed, 1);
+        wait_for_points(2, || store.stats()).await?;
+
+        // A partially migrated collection may contain missing or mistyped fields.
+        // Query every point so the result limit cannot mask a malformed hit.
+        let mut corrupt = Vec::new();
+        for key in [
+            "telegram_id",
+            "chat_id",
+            "chat_name",
+            "sender_id",
+            "sender_name",
+            "text",
+            "timestamp",
+        ] {
+            let mut missing = other.clone();
+            missing.id = Some((10 + corrupt.len() as u64).into());
+            assert!(missing.payload.remove(key).is_some());
+            let mut mistyped = missing.clone();
+            mistyped.id = Some((11 + corrupt.len() as u64).into());
+            mistyped.payload.insert(key.to_owned(), false.into());
+            corrupt.extend([missing, mistyped]);
+        }
+        let total = 2 + corrupt.len() as u64;
+        store
+            .client
+            .upsert_points(UpsertPointsBuilder::new(COLLECTION_NAME, corrupt).wait(true))
+            .await?;
+        wait_for_points(total, || store.stats()).await?;
+        let hits = store.search(query, total, None).await?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.message.text == "Agenda"));
+        Ok(())
     }
 
     #[test]
@@ -357,36 +600,13 @@ mod tests {
 
         assert_eq!(filter.must.len(), 3);
 
-        let mut seen_chat = false;
-        let mut seen_sender = false;
-        let mut seen_outgoing = false;
-
-        for condition in &filter.must {
-            let field = extract_field(condition);
-            let match_value = field
-                .r#match
-                .as_ref()
-                .and_then(|m| m.match_value.as_ref())
-                .expect("match value");
-
-            match field.key.as_str() {
-                "chat_id" => {
-                    assert!(matches!(match_value, MatchValue::Integer(v) if *v == 42));
-                    seen_chat = true;
-                }
-                "sender_id" => {
-                    assert!(matches!(match_value, MatchValue::Integer(v) if *v == 7));
-                    seen_sender = true;
-                }
-                "is_outgoing" => {
-                    assert!(matches!(match_value, MatchValue::Boolean(v) if *v));
-                    seen_outgoing = true;
-                }
-                other => panic!("unexpected field key {}", other),
-            }
+        for expected in [
+            Condition::matches("chat_id", 42_i64),
+            Condition::matches("sender_id", 7_i64),
+            Condition::matches("is_outgoing", true),
+        ] {
+            assert!(filter.must.contains(&expected), "Missing {expected:?}");
         }
-
-        assert!(seen_chat && seen_sender && seen_outgoing);
         assert!(filter.should.is_empty());
         assert!(filter.must_not.is_empty());
     }
@@ -532,9 +752,7 @@ mod tests {
     fn single_condition_filter() {
         let filter = SearchFilter::new().chat(99).into_qdrant_filter();
 
-        assert_eq!(filter.must.len(), 1);
-        let field = extract_field(&filter.must[0]);
-        assert_eq!(field.key, "chat_id");
+        assert_eq!(filter.must, [Condition::matches("chat_id", 99_i64)]);
     }
 
     #[test]
@@ -559,18 +777,14 @@ mod tests {
     fn search_filter_into_qdrant_filter_sender() {
         let filter = SearchFilter::new().sender(999).into_qdrant_filter();
 
-        assert_eq!(filter.must.len(), 1);
-        let field = extract_field(&filter.must[0]);
-        assert_eq!(field.key, "sender_id");
+        assert_eq!(filter.must, [Condition::matches("sender_id", 999_i64)]);
     }
 
     #[test]
     fn search_filter_into_qdrant_filter_outgoing() {
         let filter = SearchFilter::new().outgoing(true).into_qdrant_filter();
 
-        assert_eq!(filter.must.len(), 1);
-        let field = extract_field(&filter.must[0]);
-        assert_eq!(field.key, "is_outgoing");
+        assert_eq!(filter.must, [Condition::matches("is_outgoing", true)]);
     }
 
     #[test]

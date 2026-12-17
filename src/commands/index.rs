@@ -1,9 +1,11 @@
 //! Index messages to vector and graph databases
 
+use crate::history::ChatHistory;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use grammers_client::message::Message;
 use grammers_client::Client;
+use std::collections::HashMap;
 use tracing::{debug, error, info, warn};
 
 use crate::analysis::{
@@ -34,8 +36,7 @@ pub struct IndexConfig {
 impl Default for IndexConfig {
     fn default() -> Self {
         Self {
-            qdrant_url: std::env::var("QDRANT_URL")
-                .unwrap_or_else(|_| "http://localhost:6333".to_string()),
+            qdrant_url: crate::config::qdrant_url(),
             use_vector_db: true,
             use_graph_db: true,
             limit: 1000,
@@ -55,20 +56,19 @@ pub async fn index_chat(
 
     let peer = resolve_chat(client, chat_entity).await?;
     let chat_id: i64 = peer.id().to_string().parse().unwrap_or(0);
-    let mut messages_iter = client.iter_messages(crate::chat::peer_ref(&peer).await?);
+    let mut messages_iter = client.message_history(crate::chat::peer_ref(&peer).await?);
 
     // Collect messages
     let mut analyzed_messages = Vec::new();
     let mut count = 0;
-    let mut user_stats: std::collections::HashMap<i64, UserStats> =
-        std::collections::HashMap::new();
+    let mut user_stats: HashMap<i64, UserStats> = HashMap::new();
 
     while let Some(message) = messages_iter.next().await? {
         if count >= config.limit {
             break;
         }
 
-        if let Some(analyzed) = analyze_message(&message, chat_name, chat_id).await {
+        if let Some(analyzed) = analyze_message(&message, chat_name, chat_id, &KNOWN_SENDERS) {
             // Update user stats
             let stats = user_stats
                 .entry(analyzed.sender_id)
@@ -142,10 +142,11 @@ pub async fn index_chat(
 }
 
 /// Analyze a single message
-async fn analyze_message(
+fn analyze_message(
     message: &Message,
     chat_name: &str,
     chat_id: i64,
+    known_senders: &HashMap<i64, &str>,
 ) -> Option<AnalyzedMessage> {
     let text = message.text();
     if text.is_empty() {
@@ -154,7 +155,7 @@ async fn analyze_message(
 
     let sender = message.sender()?;
     let sender_id: i64 = sender.id().to_string().parse().unwrap_or(0);
-    let sender_name: String = match KNOWN_SENDERS.get(&sender_id) {
+    let sender_name: String = match known_senders.get(&sender_id) {
         Some(name) => name.to_string(),
         None => sender.name().unwrap_or("Unknown").to_string(),
     };
@@ -379,8 +380,7 @@ pub async fn search_similar(query: &str, limit: u64) -> Result<Vec<AnalyzedMessa
     let embedding_service = EmbeddingService::new()?;
     let query_embedding = embedding_service.embed(query).await?;
 
-    let qdrant_url =
-        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6333".to_string());
+    let qdrant_url = crate::config::qdrant_url();
 
     let store = VectorStore::new(&qdrant_url).await?;
     let results = store.search(query_embedding, limit, None).await?;
@@ -389,8 +389,145 @@ pub async fn search_similar(query: &str, limit: u64) -> Result<Vec<AnalyzedMessa
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::{history::fixture, test_support::isolated};
+    use httpmock::prelude::*;
+    use serde_json::json;
+
+    // The store tests share their disposable databases with the index command.
+    pub(crate) async fn index_sample(config: &IndexConfig) -> Result<IndexResult> {
+        let history = fixture::sample().await;
+        let client = history.client.clone();
+        fixture::with_history(
+            history,
+            index_chat(&client, &ChatEntity::Chat(22), "Team", config),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_analyze_message_preserves_reply_author_and_topics() {
+        let mut data = fixture::sample().await;
+        // Supply a cached sender for the outgoing reply.
+        let reply = data
+            .messages
+            .iter_mut()
+            .find_map(|message| match &mut message.raw {
+                grammers_tl_types::enums::Message::Message(raw) if raw.id == 5 => {
+                    raw.from_id = Some(data.dialogs[0].peer.id().into());
+                    raw.message = "Спасибо за встречу!".into();
+                    Some(message)
+                }
+                _ => None,
+            })
+            .expect("outgoing reply");
+        let result = analyze_message(reply, "Project", 11, &HashMap::new()).unwrap();
+        assert_eq!(result.telegram_id, 5);
+        assert_eq!(result.sender_id, 11);
+        assert_eq!(result.sender_name, "Ada");
+        assert_eq!(result.reply_to_id, Some(4));
+        assert_eq!(result.timestamp, reply.date());
+        assert!(result.is_outgoing);
+        assert_eq!(result.topics, ["meetup"]);
+        assert_eq!(result.sentiment, Some(0.2));
+
+        let aliases = HashMap::from([(11, "Project lead")]);
+        let aliased = analyze_message(reply, "Project", 11, &aliases).unwrap();
+        assert_eq!(aliased.sender_id, result.sender_id);
+        assert_eq!(aliased.sender_name, "Project lead");
+    }
+
+    #[tokio::test]
+    async fn test_index_chat_keeps_processed_count_when_services_fail() -> Result<()> {
+        if !isolated(&[("OPENAI_API_KEY", None), ("NEO4J_PASSWORD", None)]) {
+            return Ok(());
+        }
+        let config = IndexConfig {
+            qdrant_url: "invalid URL".into(),
+            limit: 1,
+            ..Default::default()
+        };
+        let logs = crate::test_support::capture_logs();
+        let result = index_sample(&config).await?;
+        let output = logs.text();
+        assert!(output.contains("Collected 1 messages from Team"));
+        assert!(output.contains("Failed to generate embeddings"));
+        assert!(output.contains("Failed to index to graph DB"));
+        assert_eq!(result.messages_processed, 1);
+        assert_eq!(result.embeddings_generated, 0);
+        assert_eq!(result.vector_db_indexed, 0);
+        assert_eq!(result.graph_db_indexed, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_index_all_chats_skips_missing_chats_and_media_only_messages() -> Result<()> {
+        if !isolated(&[]) {
+            return Ok(());
+        }
+        std::fs::write(
+            "config.yml",
+            "chats:\n  Team: {type: group, id: 22}\n  Missing: {type: group, id: 999}\n",
+        )?;
+        crate::session::create_session().await?;
+        let config = IndexConfig {
+            use_vector_db: false,
+            use_graph_db: false,
+            generate_embeddings: false,
+            ..Default::default()
+        };
+        let results =
+            fixture::with_history(fixture::sample().await, index_all_chats(&config)).await?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].chat_name, "Team");
+        assert_eq!(results[0].messages_processed, 2);
+        assert_eq!(results[0].embeddings_generated, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_generate_embeddings_preserves_positions_across_batch_boundaries() -> Result<()> {
+        if !isolated(&[("OPENAI_API_KEY", Some("test"))]) {
+            return Ok(());
+        }
+        let logs = crate::test_support::capture_logs();
+        let server = MockServer::start_async().await;
+        std::env::set_var("OPENAI_BASE_URL", server.url("/v1"));
+        let mut messages: Vec<_> = (0..101)
+            .map(|i| AnalyzedMessage {
+                text: format!("msg {i}"),
+                ..Default::default()
+            })
+            .collect();
+        messages[99].text.clear();
+        for batch in messages.chunks(100) {
+            let input: Vec<_> = batch
+                .iter()
+                .map(|m| &m.text)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let data: Vec<_> = input.iter().enumerate().map(|(index, text)| {
+                json!({"object": "embedding", "index": index, "embedding": [text.len(), index]})
+            }).collect();
+            server.mock(|when, then| {
+                when.method(POST).path("/v1/embeddings").json_body(json!({
+                    "model": "text-embedding-3-small", "input": input
+                }));
+                then.status(200).json_body(json!({
+                    "model": "text-embedding-3-small", "object": "list", "data": data,
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1}
+                }));
+            });
+        }
+        assert_eq!(generate_embeddings(&mut messages).await?, 100);
+        assert_eq!(messages[0].embedding, Some(vec![5.0, 0.0]));
+        assert_eq!(messages[98].embedding, Some(vec![6.0, 98.0]));
+        assert!(messages[99].embedding.is_none());
+        assert_eq!(messages[100].embedding, Some(vec![7.0, 0.0]));
+        assert_eq!(logs.text().matches("tokens used: 1").count(), 2);
+        Ok(())
+    }
 
     #[test]
     fn test_index_config_default() {

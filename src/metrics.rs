@@ -126,10 +126,13 @@ async fn handle_request(req: Request<Incoming>) -> Result<Response<Full<Bytes>>,
     }
 }
 
-async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
+async fn serve(addr: SocketAddr) -> std::io::Result<Infallible> {
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, "Prometheus metrics endpoint started");
+    serve_listener(listener).await
+}
 
+async fn serve_listener(listener: TcpListener) -> std::io::Result<Infallible> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let service = service_fn(handle_request);
@@ -147,9 +150,8 @@ async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
 pub fn spawn_metrics_server(addr: SocketAddr) {
     init_collectors();
     tokio::spawn(async move {
-        if let Err(err) = serve(addr).await {
-            error!(%addr, "Metrics server failed: {}", err);
-        }
+        let Err(err) = serve(addr).await;
+        error!(%addr, "Metrics server failed: {}", err);
     });
 }
 
@@ -157,6 +159,115 @@ pub fn spawn_metrics_server(addr: SocketAddr) {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request(addr: SocketAddr, request_line: &str) -> anyhow::Result<String> {
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        let request = format!("{request_line}\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await??;
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn test_metrics_endpoint_handles_bad_requests_and_keeps_serving() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(serve_listener(listener));
+
+        assert!(request(addr, "BAD REQUEST")
+            .await?
+            .starts_with("HTTP/1.1 400"));
+        let missing = request(addr, "GET /other HTTP/1.1").await?;
+        assert!(missing.starts_with("HTTP/1.1 404"));
+        assert!(missing.ends_with("\r\n\r\n"));
+
+        record_command_start("scrape_test");
+        let response = request(addr, "GET /metrics?format=text HTTP/1.1").await?;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains(r#"telegram_reader_command_inflight{command="scrape_test"} 1"#));
+        record_command_result("scrape_test", Duration::from_millis(10), true);
+        server.abort();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_metrics_listener_propagates_accept_failure() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        // On Linux, shutting down the listening socket wakes accept with EINVAL.
+        socket2::SockRef::from(&listener).shutdown(std::net::Shutdown::Read)?;
+        let err = tokio::time::timeout(Duration::from_secs(3), serve_listener(listener))
+            .await?
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_metrics_server_reports_startup_and_occupied_address() -> anyhow::Result<()> {
+        let logs = crate::test_support::capture_logs();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let err = serve(addr).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        spawn_metrics_server(addr);
+        spawn_metrics_server("127.0.0.1:0".parse()?);
+        // Paused time advances once both servers have had a chance to bind.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let output = logs.text();
+        assert!(output.contains("Metrics server failed"));
+        assert!(output.contains(&addr.to_string()));
+        assert!(output.contains("Prometheus metrics endpoint started"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_init_collectors_restores_missing_process_metrics() -> anyhow::Result<()> {
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        default_registry().unregister(Box::new(ProcessCollector::for_self()))?;
+        init_collectors();
+        assert!(prometheus::gather()
+            .iter()
+            .any(|family| family.name() == "process_cpu_seconds_total"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_metrics_response_rejects_malformed_collector() -> anyhow::Result<()> {
+        use prometheus::core::{Collector, Desc};
+        use prometheus::proto::{Metric, MetricFamily};
+
+        struct UnnamedMetric;
+        impl Collector for UnnamedMetric {
+            fn desc(&self) -> Vec<&Desc> {
+                vec![]
+            }
+
+            fn collect(&self) -> Vec<MetricFamily> {
+                let mut family = MetricFamily::default();
+                family.mut_metric().push(Metric::default());
+                vec![family]
+            }
+        }
+
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        prometheus::register(Box::new(UnnamedMetric))?;
+        let response = metrics_response().await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.into_body().collect().await?.to_bytes(),
+            "encode error"
+        );
+        Ok(())
+    }
 
     #[test]
     fn records_successful_command_metrics() {

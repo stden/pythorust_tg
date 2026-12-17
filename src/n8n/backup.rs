@@ -94,11 +94,7 @@ pub struct N8NBackup {
 impl N8NBackup {
     /// Create new backup manager.
     pub fn new(config: BackupConfig) -> Result<Self> {
-        let http = Client::builder()
-            .user_agent("n8n_backup/0.1.0")
-            .danger_accept_invalid_certs(true) // For self-signed certs
-            .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+        let http = super::http_client(Client::builder().user_agent("n8n_backup/0.1.0"))?;
 
         Ok(Self { config, http })
     }
@@ -273,7 +269,6 @@ impl N8NBackup {
 
         let now = Utc::now();
         let mut removed_by_age = 0;
-        let mut removed_by_count = 0;
 
         // Remove by age
         for (path, mtime) in &backups {
@@ -293,13 +288,12 @@ impl N8NBackup {
         backups.retain(|(path, _)| path.exists());
 
         // Remove by count
-        while backups.len() > self.config.max_backups as usize {
-            if let Some((oldest, _)) = backups.first() {
-                fs::remove_file(oldest).await?;
-                info!(file = %oldest.display(), "🗑️ Removed excess backup");
-                removed_by_count += 1;
-                backups.remove(0);
-            }
+        let removed_by_count = backups
+            .len()
+            .saturating_sub(self.config.max_backups as usize);
+        for (oldest, _) in backups.iter().take(removed_by_count) {
+            fs::remove_file(oldest).await?;
+            info!(file = %oldest.display(), "🗑️ Removed excess backup");
         }
 
         if removed_by_age > 0 || removed_by_count > 0 {
@@ -437,73 +431,36 @@ impl std::fmt::Display for BackupEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::isolated;
     use httpmock::prelude::*;
     use serde_json::json;
-    use std::sync::{LazyLock, Mutex};
     use tempfile::tempdir;
-
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    struct EnvGuard {
-        key: String,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self {
-                key: key.to_string(),
-                original,
-            }
-        }
-
-        fn unset(key: &str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self {
-                key: key.to_string(),
-                original,
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(v) => std::env::set_var(&self.key, v),
-                None => std::env::remove_var(&self.key),
-            }
-        }
-    }
 
     #[test]
     fn backup_config_from_env_requires_n8n_url() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _unset = EnvGuard::unset("N8N_URL");
+        if !isolated(&[("N8N_URL", None)]) {
+            return;
+        }
         let err = BackupConfig::from_env().unwrap_err();
         assert!(err.to_string().contains("N8N_URL not set"));
     }
 
     #[test]
     fn backup_config_from_env_parses_values_and_defaults() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let tmp = tempdir().expect("tempdir");
-        let tmp_path = tmp.path().to_string_lossy().to_string();
+        if !isolated(&[
+            ("N8N_URL", Some("http://localhost:5678")),
+            ("N8N_API_KEY", Some("k")),
+            ("BACKUP_DIR", None),
+            ("RETENTION_DAYS", Some("7")),
+            ("MAX_BACKUPS", Some("3")),
+        ]) {
+            return;
+        }
 
-        let _guards = [
-            EnvGuard::set("N8N_URL", "http://localhost:5678"),
-            EnvGuard::set("BACKUP_DIR", &tmp_path),
-            EnvGuard::set("N8N_API_KEY", "k"),
-            EnvGuard::set("RETENTION_DAYS", "7"),
-            EnvGuard::set("MAX_BACKUPS", "3"),
-        ];
-
-        let cfg = BackupConfig::from_env().unwrap();
+        let cfg = N8NBackup::from_env().unwrap().config;
         assert_eq!(cfg.n8n_url, "http://localhost:5678");
         assert_eq!(cfg.api_key.as_deref(), Some("k"));
-        assert_eq!(cfg.backup_dir, PathBuf::from(tmp_path));
+        assert_eq!(cfg.backup_dir, PathBuf::from("/srv/backups/n8n"));
         assert_eq!(cfg.retention_days, 7);
         assert_eq!(cfg.max_backups, 3);
     }
@@ -616,6 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_backup_writes_archive_and_cleans_up_temp_dir() {
+        let logs = crate::test_support::capture_logs();
         let server = MockServer::start_async().await;
 
         server.mock(|when, then| {
@@ -666,6 +624,35 @@ mod tests {
         assert!(listing.contains("workflows.json"));
         assert!(listing.contains("credentials_meta.json"));
         assert!(listing.contains("backup_info.json"));
+        assert!(logs
+            .text()
+            .contains("Retrieved credentials metadata count=1"));
+    }
+
+    #[tokio::test]
+    async fn test_empty_instance_round_trips_metadata_only() -> Result<()> {
+        let server = MockServer::start_async().await;
+        for endpoint in ["/api/v1/workflows", "/api/v1/credentials"] {
+            server.mock(|when, then| {
+                when.method(GET).path(endpoint);
+                then.status(200).json_body(json!({"data": []}));
+            });
+        }
+        let tmp = tempdir()?;
+        let backup = backup_for(&server, tmp.path());
+        let archive = backup.create_backup().await?;
+        let output = std::process::Command::new("tar")
+            .arg("-xOzf")
+            .arg(&archive)
+            .output()?;
+        assert!(output.status.success());
+        // The metadata must be the only regular file in this archive.
+        let info: BackupInfo = serde_json::from_slice(&output.stdout)?;
+        assert_eq!((info.workflows_count, info.credentials_count), (0, 0));
+        assert_eq!(info.n8n_url, server.base_url());
+        backup.restore_backup(&archive).await?;
+        assert!(!tmp.path().join("restore_temp").exists());
+        Ok(())
     }
 
     #[tokio::test]
@@ -703,48 +690,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_old_backups_respects_max_backups_and_ignores_unrelated_files() {
+    async fn test_backup_reports_malformed_data_and_transport_errors() -> Result<()> {
         let server = MockServer::start_async().await;
-        let tmp = tempdir().expect("tempdir");
+        server.mock(|when, then| {
+            when.method(GET);
+            then.status(200).json_body(json!({"data": [{}]}));
+        });
+        let tmp = tempdir()?;
+        let mut backup = backup_for(&server, tmp.path());
+        let err = backup.get_workflows().await.unwrap_err();
+        assert!(err.to_string().contains("Failed to parse workflows"));
+        let err = backup.get_credentials().await.unwrap_err();
+        assert!(err.to_string().contains("Failed to parse credentials"));
 
-        let cfg = BackupConfig {
-            n8n_url: server.base_url(),
-            api_key: None,
-            backup_dir: tmp.path().to_path_buf(),
-            retention_days: 365,
-            max_backups: 2,
-        };
-        let backup = N8NBackup::new(cfg).expect("backup");
+        // The workflows request is required, credentials metadata is optional.
+        backup.config.n8n_url = "invalid url".into();
+        let err = backup.get_workflows().await.unwrap_err();
+        assert!(err.to_string().contains("Failed to get workflows"));
+        assert!(backup.get_credentials().await?.is_empty());
+        Ok(())
+    }
 
-        for name in [
-            "n8n_backup_20250101_000000.tar.gz",
-            "n8n_backup_20250102_000000.tar.gz",
-            "n8n_backup_20250103_000000.tar.gz",
-        ] {
-            tokio::fs::write(tmp.path().join(name), b"x")
-                .await
-                .expect("write dummy");
+    #[tokio::test]
+    async fn test_missing_tar_reports_which_operation_failed() -> Result<()> {
+        if !isolated(&[
+            ("PATH", Some("")),
+            ("N8N_URL", Some("invalid url")),
+            ("N8N_API_KEY", None),
+            ("BACKUP_DIR", Some("backups")),
+        ]) {
+            return Ok(());
         }
-        tokio::fs::write(tmp.path().join("unrelated.gz"), b"y")
-            .await
-            .expect("write unrelated");
+        let backup = N8NBackup::from_env()?;
+        let data = Path::new("source");
+        let archive = Path::new("data.tar.gz");
+        fs::create_dir(data).await?;
+        let err = backup.create_tar_gz(data, archive).await.unwrap_err();
+        assert!(err.to_string().contains("Failed to create archive:"));
+        fs::write(archive, b"placeholder").await?;
+        let err = backup.restore_backup(archive).await.unwrap_err();
+        assert!(err.to_string().contains("Failed to extract archive:"));
+        Ok(())
+    }
 
-        backup.cleanup_old_backups().await.unwrap();
+    #[tokio::test]
+    async fn test_backup_rejects_missing_corrupt_and_unrelated_archives() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let tmp = tempdir()?;
+        let backup = backup_for(&server, tmp.path());
+        let archive = tmp.path().join("test.tar.gz");
+        let err = backup.restore_backup(&archive).await.unwrap_err();
+        assert!(err.to_string().contains("Backup file not found"));
 
-        let mut kept = 0;
-        let mut entries = tokio::fs::read_dir(tmp.path()).await.unwrap();
-        while let Some(entry) = entries.next_entry().await.unwrap() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("n8n_backup_"))
-                && path.extension().is_some_and(|e| e == "gz")
-            {
-                kept += 1;
-            }
+        fs::write(&archive, b"invalid").await?;
+        let err = backup.restore_backup(&archive).await.unwrap_err();
+        assert!(err.to_string().contains("Failed to extract tar archive"));
+        assert!(!tmp.path().join("restore_temp").exists());
+
+        let data = tmp.path().join("other");
+        let err = backup.create_tar_gz(&data, &archive).await.unwrap_err();
+        assert!(err.to_string().contains("Failed to create tar archive"));
+        fs::create_dir(&data).await?;
+        backup.create_tar_gz(&data, &archive).await?;
+        let err = backup.restore_backup(&archive).await.unwrap_err();
+        assert!(err.to_string().contains("No backup data found"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_list_and_rotate_backups_by_time_and_count() -> Result<()> {
+        let logs = crate::test_support::capture_logs();
+        let server = MockServer::start_async().await;
+        let tmp = tempdir()?;
+        let mut backup = backup_for(&server, tmp.path());
+        backup.config.retention_days = 7;
+        backup.config.max_backups = 2;
+
+        let path = |days| tmp.path().join(format!("n8n_backup_{days}.tar.gz"));
+        let now = std::time::SystemTime::now();
+        for days in [7, 3, 10, 1] {
+            let file = std::fs::File::create(path(days))?;
+            file.set_len(1_572_864)?;
+            let age = std::time::Duration::from_secs((24 * days + 12) * 3600);
+            file.set_modified(now - age)?;
         }
+        let other = tmp.path().join("unrelated.gz");
+        fs::write(&other, b"keep").await?;
 
-        assert_eq!(kept, 2);
-        assert!(tmp.path().join("unrelated.gz").exists());
+        let entries = backup.list_backups().await?;
+        assert_eq!(
+            entries.iter().map(|b| b.age_days).collect::<Vec<_>>(),
+            [1, 3, 7, 10]
+        );
+        assert_eq!(
+            entries[0].to_string(),
+            "• n8n_backup_1.tar.gz (1.50 MB, 1 days old)"
+        );
+        backup.cleanup_old_backups().await?;
+        assert!(path(1).exists() && path(3).exists());
+        assert!(!path(7).exists() && !path(10).exists());
+        assert!(other.exists());
+        backup.cleanup_old_backups().await?;
+        assert_eq!(backup.list_backups().await?.len(), 2);
+        let output = logs.text();
+        assert!(output.contains("by_age=1 by_count=1"));
+        assert!(output.contains("No backups to remove"));
+        Ok(())
     }
 }

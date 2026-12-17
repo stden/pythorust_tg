@@ -15,8 +15,12 @@ pub mod analysis;
 pub mod analytics;
 pub mod chat;
 pub mod config;
+pub mod date_utils;
+pub mod env_file;
 pub mod error;
 pub mod export;
+pub mod file_utils;
+mod history;
 pub mod integrations;
 pub mod lightrag;
 pub mod linear;
@@ -24,8 +28,13 @@ pub mod metrics;
 pub mod n8n;
 pub mod prompts;
 pub mod python;
+pub mod rate_limit;
 pub mod reactions;
+pub mod retry;
+pub mod secrets;
 pub mod session;
+pub mod text_utils;
+pub mod timecode;
 
 // Re-export common types
 pub use config::{ChatEntity, Config, KNOWN_SENDERS};
@@ -40,6 +49,9 @@ pub use mysql_async;
 
 // Commands module uses re-exported types, so it must be declared after the re-exports
 pub mod commands;
+
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -91,26 +103,35 @@ mod tests {
     }
 
     #[test]
-    fn test_integration_clients_re_exported() {
-        // Verify integration clients are re-exported
-        fn _uses_openai(_: OpenAIClient) {}
-        fn _uses_gemini(_: GeminiClient) {}
-        fn _uses_ollama(_: OllamaClient) {}
-        fn _uses_claude(_: ClaudeClient) {}
-        fn _uses_yandex(_: YandexTTSClient) {}
-    }
-
-    #[test]
-    fn test_grammers_client_re_export() {
-        // Verify grammers_client is re-exported for binaries
-        use grammers_client::Client;
-        fn _uses_client(_: &Client) {}
-    }
-
-    #[test]
-    fn test_mysql_async_re_export() {
-        // Verify mysql_async is re-exported for binaries
-        use mysql_async::Pool;
-        fn _uses_pool(_: &Pool) {}
+    fn test_client_re_exports_are_the_expected_types() {
+        use std::any::TypeId;
+        assert_eq!(
+            TypeId::of::<OpenAIClient>(),
+            TypeId::of::<integrations::OpenAIClient>()
+        );
+        assert_eq!(
+            TypeId::of::<GeminiClient>(),
+            TypeId::of::<integrations::GeminiClient>()
+        );
+        assert_eq!(
+            TypeId::of::<OllamaClient>(),
+            TypeId::of::<integrations::OllamaClient>()
+        );
+        assert_eq!(
+            TypeId::of::<ClaudeClient>(),
+            TypeId::of::<integrations::ClaudeClient>()
+        );
+        assert_eq!(
+            TypeId::of::<YandexTTSClient>(),
+            TypeId::of::<integrations::YandexTTSClient>()
+        );
+        assert_eq!(
+            TypeId::of::<grammers_client::Client>(),
+            TypeId::of::<::grammers_client::Client>()
+        );
+        assert_eq!(
+            TypeId::of::<mysql_async::Pool>(),
+            TypeId::of::<::mysql_async::Pool>()
+        );
     }
 }

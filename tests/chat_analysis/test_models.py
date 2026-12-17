@@ -97,7 +97,7 @@ def test_chat_analysis_result_to_json():
         activity_level="medium",
         professionalism="casual",
         topics=[],
-        discussions=[],
+        discussions=[Discussion("Release", datetime(2025, 11, 23, 9), ["Alice"], 3, "Ready")],
         key_participants=[],
         activity_metrics=ActivityMetrics(100, 10, 10.0, 50.0, 5.0, 20),
         date_range_start=None,
@@ -111,6 +111,7 @@ def test_chat_analysis_result_to_json():
 
     # Should be valid JSON
     data = json.loads(json_str)
+    assert data["discussions"][0]["date"] == "2025-11-23T09:00:00"
     assert data["chat_name"] == "@test_chat"
     assert data["category"] == "IT"
 
@@ -160,8 +161,11 @@ def test_chat_analysis_result_save_markdown():
         sentiment="positive",
         activity_level="high",
         professionalism="professional",
-        topics=[Topic("AI", 10, "positive", [1, 2, 3])],
-        discussions=[],
+        topics=[Topic("AI", 10, "positive", [1, 2, 3]), Topic("Testing", 2, "neutral")],
+        discussions=[
+            Discussion("Launch", datetime(2025, 11, 12), [f"Guest{i}" for i in range(12)], 20, "Plan approved"),
+            Discussion("Demo", datetime(2025, 11, 13), ["Alice"], 2, "Demo posted"),
+        ],
         key_participants=[{"name": "User1", "message_count": 50, "engagement_score": 8.0}],
         activity_metrics=ActivityMetrics(100, 10, 10.0, 50.0, 5.0, 20),
         date_range_start=datetime(2025, 11, 1),
@@ -185,3 +189,8 @@ def test_chat_analysis_result_save_markdown():
         assert "# Chat Analysis Report" in content
         assert "Topics" in content
         assert "Activity Metrics" in content
+        assert content.count("Key Messages:") == 1
+        assert "### 1. Launch" in content and "Plan approved" in content
+        assert "Guest9" in content and "Guest10" not in content
+        assert content.count("and 2 more...") == 1
+        assert "### 2. Demo" in content and "Demo posted" in content

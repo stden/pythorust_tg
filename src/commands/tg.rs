@@ -3,9 +3,10 @@
 //! Equivalent to Python's tg.py
 
 use crate::chat::resolve_chat;
-use crate::config::{ChatEntity, Config, MEDIA_REACTION_THRESHOLD_TG};
+use crate::config::{ChatEntity, Config};
 use crate::error::Result;
-use crate::export::{create_media_dir, ExportWriter};
+use crate::export::{ExportMode, ExportWriter};
+use crate::history::ChatHistory;
 use crate::session::{get_client, SessionLock};
 use grammers_client::message::Message;
 use tracing::info;
@@ -29,10 +30,10 @@ pub async fn run(chat_name: &str, limit: usize) -> Result<()> {
 
     // Collect messages
     let mut messages: Vec<Message> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
     while let Some(msg) = iter.next().await.transpose() {
-        let msg = msg.map_err(|e| crate::error::Error::TelegramError(e.to_string()))?;
+        let msg = msg?;
         messages.push(msg);
         if messages.len() >= limit {
             break;
@@ -53,60 +54,24 @@ pub async fn run(chat_name: &str, limit: usize) -> Result<()> {
             .sender()
             .map(|s| match s {
                 grammers_client::peer::Peer::User(u) => u.raw.id(),
-                grammers_client::peer::Peer::Group(g) => match &g.raw {
-                    grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                    grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                    grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                    grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                    grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-                },
+                grammers_client::peer::Peer::Group(g) => g.raw.id(),
                 grammers_client::peer::Peer::Channel(c) => c.raw.id,
             })
             .unwrap_or(0);
 
         let sender_name = writer.get_sender_name(sender_id, msg);
         let text = msg.text().to_string();
-        // Note: reactions are not directly accessible in grammers 0.8
+        // The CLI does not currently load engagement data for exports.
         let (reactions, emojis) = (0i32, String::new());
-        let timestamp = msg.date();
-
-        // Handle media
         if msg.media().is_some() {
-            if reactions >= MEDIA_REACTION_THRESHOLD_TG {
-                create_media_dir(chat_name)?;
-                let file_path = format!("{}/media_{}.bin", chat_name, msg.id());
-                println!(
-                    "{} {}: {} {} --->",
-                    timestamp.format("%d.%m.%Y %H:%M:%S"),
-                    sender_name,
-                    text,
-                    emojis
-                );
-                // Note: actual download would need implementation
-                println!(
-                    "{} {}: {} {} {}",
-                    timestamp.format("%d.%m.%Y %H:%M:%S"),
-                    sender_name,
-                    text,
-                    emojis,
-                    file_path
-                );
-                writer.write_message(
-                    &sender_name,
-                    &text,
-                    &emojis,
-                    Some(timestamp),
-                    Some(&file_path),
-                )?;
-            } else {
-                writer.write_message(
-                    &sender_name,
-                    &text,
-                    &emojis,
-                    Some(timestamp),
-                    Some("[Media]"),
-                )?;
-            }
+            writer.write_media(
+                chat_name,
+                &sender_name,
+                msg,
+                reactions,
+                &emojis,
+                ExportMode::Tg,
+            )?;
         } else {
             writer.write_message(&sender_name, &text, &emojis, None, None)?;
         }

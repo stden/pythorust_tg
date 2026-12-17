@@ -1,19 +1,18 @@
-//! Tests for active_chats command
+use super::{assert_missing_session, run_cli};
 
-use telegram_reader::commands::active_chats;
-
-#[tokio::test]
-#[ignore] // Requires Telegram connection
-async fn test_active_chats_run() {
-    // This is an integration test that requires actual Telegram session
-    let result = active_chats::run(5).await;
-    // Should either succeed or fail with a session error
-    assert!(result.is_ok() || result.is_err());
+#[test]
+fn active_chats_requires_a_session_and_releases_the_lock() {
+    let (_, output) = run_cli(&["active-chats", "--limit", "5"], "");
+    assert_missing_session(&output);
 }
 
 #[test]
-fn test_active_chats_module_exists() {
-    // Smoke test to verify module compiles
-    let _smoke = true;
-    assert!(_smoke);
+fn active_chats_rejects_non_numeric_limits() {
+    let (_, output) = run_cli(&["active-chats", "--limit", "many"], "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--limit") && stderr.contains("many"),
+        "{stderr}"
+    );
 }

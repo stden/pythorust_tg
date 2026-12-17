@@ -1,5 +1,6 @@
 """Tests for integrations/prompts.py module."""
 
+import runpy
 import sys
 from pathlib import Path
 
@@ -7,6 +8,14 @@ import pytest
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+
+def test_prompt_preview_lists_names_and_prints_sales_prompt(temp_prompts_dir, monkeypatch, capsys):
+    monkeypatch.chdir(temp_prompts_dir.parent)
+    runpy.run_module("integrations.prompts", run_name="__main__")
+    output = capsys.readouterr().out
+    assert "SALES_AGENT: sales_agent.md" in output
+    assert (temp_prompts_dir / "sales_agent.md").read_text() in output
 
 
 class TestPromptEnum:

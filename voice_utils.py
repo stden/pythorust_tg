@@ -174,15 +174,11 @@ class TelegramVoiceHandler:
 
         # Download the file.
         file = await bot.get_file(voice.file_id)
-        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
-            await bot.download_file(file.file_path, tmp.name)
-            tmp_path = tmp.name
-
-        try:
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = os.path.join(directory, "voice.ogg")
+            await bot.download_file(file.file_path, tmp_path)
             text = await self.recognizer.transcribe_file(tmp_path)
             return text, voice.duration
-        finally:
-            os.unlink(tmp_path)
 
     async def process_voice_ptb(self, update, context) -> Tuple[str, float]:
         """
@@ -201,15 +197,11 @@ class TelegramVoiceHandler:
 
         # Download the file.
         file = await context.bot.get_file(voice.file_id)
-        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
-            await file.download_to_drive(tmp.name)
-            tmp_path = tmp.name
-
-        try:
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = os.path.join(directory, "voice.ogg")
+            await file.download_to_drive(tmp_path)
             text = await self.recognizer.transcribe_file(tmp_path)
             return text, voice.duration
-        finally:
-            os.unlink(tmp_path)
 
     async def process_audio_bytes(self, audio_data: bytes, format: str = "ogg") -> str:
         """

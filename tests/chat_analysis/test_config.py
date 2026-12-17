@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from chat_analysis.config import AnalyzerConfig
 
 
@@ -56,6 +58,20 @@ def test_custom_model():
     assert config.model == "gpt-4"
 
 
+def test_environment_overrides_defaults_but_preserves_explicit_model_and_output(monkeypatch):
+    monkeypatch.setenv("CHAT_ANALYZER_LLM_PROVIDER", "claude")
+    monkeypatch.setenv("CHAT_ANALYZER_MODEL", "environment-model")
+    monkeypatch.setenv("CHAT_ANALYZER_OUTPUT_DIR", "fallback")
+    monkeypatch.setenv("ANALYSIS_RESULTS_DIR", "results")
+    config = AnalyzerConfig()
+    assert config.llm_provider == "claude"
+    assert config.model == "environment-model"
+    assert config.output_dir == Path("results")
+    explicit = AnalyzerConfig(model="custom", output_dir="custom")
+    assert explicit.model == "custom"
+    assert explicit.output_dir == Path("custom")
+
+
 def test_output_dir_creation():
     """Test output directory path handling."""
     config = AnalyzerConfig()
@@ -63,7 +79,8 @@ def test_output_dir_creation():
     assert str(config.output_dir) == "analysis_results"
 
 
-def test_custom_output_dir():
+@pytest.mark.parametrize("directory", [Path("custom"), "custom"])
+def test_custom_output_dir(directory):
     """Test custom output directory."""
-    config = AnalyzerConfig(output_dir=Path("/tmp/test_output"))
-    assert config.output_dir == Path("/tmp/test_output")
+    config = AnalyzerConfig(output_dir=directory)
+    assert config.output_dir == Path("custom")

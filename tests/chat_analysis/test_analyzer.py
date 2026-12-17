@@ -1,8 +1,14 @@
-import pytest
 import asyncio
-from unittest.mock import MagicMock, AsyncMock, patch
+import json
+import runpy
+import sys
 from datetime import datetime
-from chat_analysis.analyzer import ChatAnalyzer, AnalyzerConfig
+from types import SimpleNamespace
+from unittest.mock import MagicMock, AsyncMock, patch
+
+import pytest
+
+from chat_analysis.analyzer import ChatAnalyzer, AnalyzerConfig, run_cli
 from chat_analysis.models import ChatAnalysisResult, Topic, ActivityMetrics
 
 
@@ -49,7 +55,6 @@ async def test_analyze_chat_success(analyzer):
     mock_fetcher.format_messages_for_llm = MagicMock(return_value="formatted text")
     mock_fetcher.get_metadata = MagicMock(return_value={"meta": "data"})
     mock_fetcher.__aenter__ = AsyncMock(return_value=mock_fetcher)
-    mock_fetcher.__aexit__ = AsyncMock()
 
     # Mock LLMAnalyzer
     mock_result = ChatAnalysisResult(
@@ -92,20 +97,79 @@ async def test_analyze_chat_success(analyzer):
         assert len(md_files) == 1
 
 
-@pytest.mark.skip(reason="Consistently failing to catch ValueError for unknown reason")
 @pytest.mark.asyncio
 async def test_analyze_chat_no_messages(analyzer):
-    chat_id = "empty_chat"
+    with patch("chat_analysis.analyzer.MessageFetcher") as factory:
+        fetcher = factory.return_value
+        fetcher.__aenter__.return_value.get_messages = AsyncMock(return_value=[])
+        with pytest.raises(ValueError, match="No messages found in chat 'empty_chat'"):
+            await analyzer.analyze_chat("empty_chat")
+        fetcher.__aexit__.assert_awaited_once()
+    assert not list(analyzer.config.output_dir.iterdir())
 
-    mock_fetcher = MagicMock()
-    mock_fetcher.get_messages = AsyncMock(return_value=[])
-    mock_fetcher.__aenter__ = AsyncMock(return_value=mock_fetcher)
-    mock_fetcher.__aexit__ = AsyncMock()
 
-    with patch("chat_analysis.analyzer.MessageFetcher", return_value=mock_fetcher):
-        with pytest.raises(ValueError) as excinfo:
-            await analyzer.analyze_chat(chat_id)
-        assert "No messages found" in str(excinfo.value)
+@pytest.mark.parametrize(
+    ("format_name", "quiet", "extensions"),
+    [("both", False, {".json", ".md"}), ("markdown", False, {".md"}), ("json", True, {".json"})],
+)
+def test_cli_analysis(tmp_path, monkeypatch, capsys, mock_env, mock_telegram_client, format_name, quiet, extensions):
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Summarize the meeting", encoding="utf-8")
+    output = tmp_path / "results"
+    args = ["analyze", "@team", "--prompt", str(prompt), "--output-dir", str(output), "--output-format", format_name]
+    monkeypatch.setattr(sys, "argv", args + (["--quiet"] if quiet else []))
+
+    telegram = mock_telegram_client
+    telegram.connect = AsyncMock()
+    message = SimpleNamespace(
+        date=datetime(2025, 1, 1), id=1, sender=object(), message="Review the release", media=None, reactions=None
+    )
+    telegram.iter_messages.return_value.__aiter__.return_value = [message]
+    monkeypatch.setattr("chat_analysis.fetcher.TelegramClient", MagicMock(return_value=telegram))
+    openai = MagicMock()
+    monkeypatch.setitem(sys.modules, "openai", openai)
+    create = openai.OpenAI.return_value.chat.completions.create
+    create.return_value.choices[0].message.content = json.dumps(
+        {"topics": [{"name": "Release", "mentions": 1}], "insights": ["Review pending"], "summary": "New version"}
+    )
+
+    assert run_cli() == 0
+    telegram.disconnect.assert_awaited_once()
+    request = create.call_args.kwargs["messages"][-1]["content"]
+    assert request.startswith("Summarize the meeting")
+    assert "Unknown: Review the release" in request
+    assert {path.suffix for path in output.iterdir()} == extensions
+    for path in output.iterdir():
+        assert "New version" in path.read_text(encoding="utf-8")
+    stdout = capsys.readouterr().out
+    if quiet:
+        assert stdout == ""
+    else:
+        assert "ANALYSIS SUMMARY" in stdout
+        assert "Release (1 mentions, neutral)" in stdout
+        assert "Review pending" in stdout
+        assert "Total Messages: 1" in stdout
+
+
+def test_module_exits_on_missing_prompt(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(sys, "argv", ["analyze", "@team", "--prompt", str(tmp_path / "missing.md")])
+    monkeypatch.delitem(sys.modules, "chat_analysis.analyzer")
+    monkeypatch.setattr("builtins.exit", sys.exit)  # Keep pytest's stdin open.
+    with patch("chat_analysis.fetcher.MessageFetcher") as fetcher, pytest.raises(SystemExit) as exc:
+        runpy.run_module("chat_analysis.analyzer", run_name="__main__")
+    assert exc.value.code == 1
+    fetcher.assert_not_called()
+    assert "Prompt file not found" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+def test_cli_failure_traceback_only_in_verbose_mode(monkeypatch, capsys, quiet):
+    monkeypatch.setattr(sys, "argv", ["analyze", "@team"] + (["--quiet"] if quiet else []))
+    with patch("chat_analysis.analyzer.ChatAnalyzer", side_effect=OSError("read only")):
+        assert run_cli() == 1
+    captured = capsys.readouterr()
+    assert "Error: read only" in captured.out
+    assert ("Traceback" in captured.err) is (not quiet)
 
 
 def test_save_results_sanitization(analyzer):

@@ -1,12 +1,14 @@
 //! Sends prepared questions to multiple chats.
 //! Port of the Python script `send_viral_question.py`.
 
+use super::delivery::Delivery;
+use crate::history::ChatHistory;
 use std::time::Duration;
 
 use grammers_client::peer::Peer;
 use tokio::time::sleep;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::session::{get_client, SessionLock};
 
 /// Question with the substring used to find the chat.
@@ -92,11 +94,11 @@ pub async fn run() -> Result<()> {
     let client = get_client().await?;
 
     // Collect dialogs ahead of time to avoid iterating multiple times.
-    let mut dialogs = client.iter_dialogs();
+    let mut dialogs = client.dialog_history();
     let mut chats: Vec<AvailableChat> = Vec::new();
 
     while let Some(dialog) = dialogs.next().await.transpose() {
-        let dialog = dialog.map_err(|e| Error::TelegramError(e.to_string()))?;
+        let dialog = dialog?;
         let title = chat_title(&dialog.peer);
         chats.push(AvailableChat {
             title_lower: title.to_lowercase(),
@@ -112,13 +114,9 @@ pub async fn run() -> Result<()> {
         let target = chats.iter().find(|c| c.title_lower.contains(&needle));
 
         if let Some(chat) = target {
-            client
-                .send_message(
-                    crate::chat::peer_ref(&chat.peer).await?,
-                    question.question.clone(),
-                )
-                .await
-                .map_err(|e| Error::TelegramError(e.to_string()))?;
+            Delivery::Text(crate::chat::peer_ref(&chat.peer).await?, &question.question)
+                .send(&client)
+                .await?;
 
             println!("✅ [{}] Отправлено в '{}'", idx + 1, chat.title);
             // Small delay matching the Python version.
@@ -141,27 +139,7 @@ pub async fn run() -> Result<()> {
 mod tests {
     use super::*;
 
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
+    use crate::test_support::isolated;
 
     #[test]
     fn test_questions_not_empty() {
@@ -177,17 +155,23 @@ mod tests {
     }
 
     #[test]
-    fn test_available_chat_clone() {
-        // Note: We can't fully test this without a real Peer, but we can verify the struct exists
-        assert!(viral_questions().len() >= 2);
+    fn test_invalid_questions_fall_back_to_defaults() {
+        if !isolated(&[("VIRAL_QUESTIONS", Some("invalid||::empty||chat::"))]) {
+            return;
+        }
+        let items = viral_questions();
+        assert_eq!(items.len(), QUESTIONS.len());
+        assert_eq!(items[0].chat_match, QUESTIONS[0].0);
     }
 
     #[test]
     fn viral_questions_use_env_targets_when_set() {
-        let _guard = EnvGuard::set(
+        if !isolated(&[(
             "VIRAL_QUESTIONS",
-            "chat_one::Question one?||chat_two::Question two?",
-        );
+            Some("chat_one::Question one?||chat_two::Question two?"),
+        )]) {
+            return;
+        }
 
         let questions = viral_questions();
 

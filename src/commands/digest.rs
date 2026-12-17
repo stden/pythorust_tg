@@ -3,6 +3,7 @@
 //! Generates AI-powered summaries of chat discussions for stories/reports
 
 use crate::error::{Error, Result};
+use crate::history::ChatHistory;
 use crate::session::{get_client, SessionLock};
 use async_openai::{
     config::OpenAIConfig,
@@ -106,7 +107,7 @@ pub async fn run(chat_name: &str, config: DigestConfig) -> Result<String> {
 
     // Collect messages
     let mut messages: Vec<MessageData> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
     while let Some(msg_result) = iter.next().await.transpose() {
         if messages.len() >= config.max_messages {
@@ -251,6 +252,90 @@ async fn generate_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::fixture::{sample, sample_with_user, with_failed_history, with_history};
+    use crate::test_support::isolated;
+    use httpmock::prelude::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn test_digest_requires_key_before_session_access() {
+        if isolated(&[("OPENAI_API_KEY", None)]) {
+            let result = run("22", DigestConfig::default()).await;
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(msg)) if msg.contains("OPENAI_API_KEY"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_digest_orders_recent_text_and_counts_distinct_senders() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let team = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_matches("Team: Отлично, спасибо!.*Ada: Работа с Rust")
+                .json_body_includes(r#"{"model":"gpt-4o-mini","max_completion_tokens":1500}"#);
+            then.status(200).json_body(json!({
+                "id":"digest", "object":"chat.completion", "created":1, "model":"gpt-4o-mini",
+                "choices":[{"index":0, "message":{"role":"assistant","content":"  Summary  "}}]
+            }));
+        });
+        let limited = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions")
+                .body_matches("Unknown: On it.*@ada: !linear Release").body_excludes("Review please");
+            then.status(200).json_body(json!({
+                "id":"empty", "object":"chat.completion", "created":1, "model":"gpt-4o-mini", "choices":[]
+            }));
+        });
+        let rejected = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("News: Release notes");
+            then.status(400).json_body(
+                json!({"error":{"message":"invalid model","type":"invalid_request_error"}}),
+            );
+        });
+        if !isolated(&[
+            ("OPENAI_API_KEY", Some("test-key")),
+            ("OPENAI_BASE_URL", Some(&server.base_url())),
+            ("TELEGRAM_LOCK_FILE", Some("digest.lock")),
+        ]) {
+            team.assert_calls(1);
+            limited.assert_calls(1);
+            rejected.assert_calls(1);
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        std::fs::write("config.yml", "chats:\n  team: {type: group, id: 22}\n")?;
+        let mut data = sample_with_user(None, false).await;
+        // A post sent on behalf of the group has the group as its sender.
+        let post = data.message_mut(1);
+        post.from_id = Some(post.peer_id.clone());
+        with_history(data, async {
+            let digest = run("team", DigestConfig::default()).await?;
+            assert_eq!(
+                digest,
+                "Summary\n\n---\n*Проанализировано 2 сообщений от 2 участников*"
+            );
+            let limited = DigestConfig {
+                max_messages: 2,
+                ..DigestConfig::default()
+            };
+            let digest = with_failed_history(sample().await, run("@ada", limited)).await?;
+            assert!(digest.starts_with("Не удалось сгенерировать дайджест"));
+            let expired = DigestConfig {
+                hours: 0,
+                ..DigestConfig::default()
+            };
+            assert!(run("team", expired).await?.contains("Нет сообщений"));
+            assert!(matches!(
+                run("33", DigestConfig::default()).await,
+                Err(Error::OpenAiError(_))
+            ));
+            Ok(())
+        })
+        .await
+    }
 
     #[test]
     fn test_count_unique_senders() {

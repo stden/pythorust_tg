@@ -2,7 +2,9 @@
 //!
 //! Monitors chat for profanity, spam, and inappropriate content
 
+use super::delivery::Delivery;
 use crate::error::Result;
+use crate::history::ChatHistory;
 use crate::session::{get_client, SessionLock};
 use regex::Regex;
 use std::collections::HashSet;
@@ -272,8 +274,27 @@ impl ProfanityFilter {
     }
 }
 
+fn sender_name(msg: &grammers_client::message::Message) -> String {
+    match msg.sender() {
+        Some(grammers_client::peer::Peer::User(user)) => user
+            .username()
+            .map(|name| format!("@{name}"))
+            .unwrap_or_else(|| user.full_name()),
+        _ => "Unknown".to_owned(),
+    }
+}
+
 /// Run moderation bot
 pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
+    run_until(chat_name, config, signal::ctrl_c()).await
+}
+
+async fn run_until(
+    chat_name: &str,
+    config: ModerateConfig,
+    shutdown: impl std::future::Future,
+) -> Result<()> {
+    tokio::pin!(shutdown);
     let _lock = SessionLock::acquire()?;
     let client = get_client().await?;
 
@@ -287,21 +308,19 @@ pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
 
     loop {
         tokio::select! {
-            _ = signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 println!("\n🛑 Останавливаю модератора...");
                 break;
             }
             _ = tokio::time::sleep(tokio::time::Duration::from_secs(1)) => {
-                let mut messages = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+                let mut messages = client.message_history(crate::chat::peer_ref(&chat).await?);
 
                 if let Some(Ok(msg)) = messages.next().await.transpose() {
                     let msg_id = msg.id();
 
                     // Skip already seen messages
-                    if let Some(last_id) = last_seen_id {
-                        if msg_id <= last_id {
-                            continue;
-                        }
+                    if matches!(last_seen_id, Some(last_id) if msg_id <= last_id) {
+                        continue;
                     }
                     last_seen_id = Some(msg_id);
 
@@ -317,17 +336,7 @@ pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
 
                     // Check for profanity
                     if filter.contains_profanity(text) {
-                        let sender = if let Some(sender) = msg.sender() {
-                            match sender {
-                                grammers_client::peer::Peer::User(u) => {
-                                    u.username().map(|s| format!("@{}", s))
-                                        .unwrap_or_else(|| u.full_name())
-                                }
-                                _ => "Unknown".to_string(),
-                            }
-                        } else {
-                            "Unknown".to_string()
-                        };
+                        let sender = sender_name(&msg);
 
                         let found = filter.find_profanity(text);
                         println!("⚠️ Обнаружен мат от {}: {:?}", sender, found);
@@ -343,7 +352,7 @@ pub async fn run(chat_name: &str, config: ModerateConfig) -> Result<()> {
                                 "⚠️ {}, пожалуйста, общайтесь культурно!\n\nВаше сообщение:\n{}",
                                 sender, censored
                             );
-                            if let Err(e) = msg.reply(warning).await {
+                            if let Err(e) = Delivery::Reply(&msg, &warning).send(&client).await {
                                 eprintln!("Ошибка отправки предупреждения: {}", e);
                             }
                         }
@@ -365,7 +374,7 @@ pub async fn analyze(chat_name: &str, limit: usize) -> Result<ProfanityStats> {
     let chat = crate::chat::find_chat(&client, chat_name).await?;
 
     let mut stats = ProfanityStats::default();
-    let mut messages = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut messages = client.message_history(crate::chat::peer_ref(&chat).await?);
     let mut count = 0;
 
     while let Some(msg_result) = messages.next().await.transpose() {
@@ -379,17 +388,7 @@ pub async fn analyze(chat_name: &str, limit: usize) -> Result<ProfanityStats> {
             if filter.contains_profanity(text) {
                 stats.messages_with_profanity += 1;
 
-                let sender = if let Some(sender) = msg.sender() {
-                    match sender {
-                        grammers_client::peer::Peer::User(u) => u
-                            .username()
-                            .map(|s| format!("@{}", s))
-                            .unwrap_or_else(|| u.full_name()),
-                        _ => "Unknown".to_string(),
-                    }
-                } else {
-                    "Unknown".to_string()
-                };
+                let sender = sender_name(&msg);
 
                 *stats.offenders.entry(sender).or_insert(0) += 1;
 
@@ -430,7 +429,117 @@ impl ProfanityStats {
 
 #[cfg(test)]
 mod tests {
+    use super::super::delivery::INTERCEPT;
     use super::*;
+    use crate::history::fixture::{sample, sample_with_user, with_failed_history, with_history};
+
+    #[tokio::test(start_paused = true)]
+    async fn moderator_warns_once_and_skips_empty_and_outgoing_messages() -> Result<()> {
+        if let Some(output) = crate::test_support::isolated_output(&[]) {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout.matches("Обнаружен мат от @ada").count(), 1);
+            assert_eq!(stdout.matches("Обнаружен мат от Ada").count(), 1);
+            assert_eq!(stdout.matches("Обнаружен мат от Unknown").count(), 2);
+            assert_eq!(stdout.matches("Удаление сообщения").count(), 1);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.matches("Ошибка отправки предупреждения").count(), 1);
+            return Ok(());
+        }
+
+        drop(crate::session::create_session().await?);
+        assert!(matches!(
+            with_history(sample().await, run("missing", ModerateConfig::default())).await,
+            Err(crate::Error::ChatNotFound(_))
+        ));
+        // Poll the same message twice per conversation, including one failed reply.
+        for (chat, id) in [
+            ("11", 6),
+            ("11", 5),
+            ("11", 4),
+            ("22", 3),
+            ("22", 2),
+            ("22", 1), // Clean text.
+            ("22", 0), // Empty history.
+            ("33", 7),
+        ] {
+            let username = (id != 4).then_some("ada");
+            let mut data = sample_with_user(username, false).await;
+            data.messages.retain(|msg| msg.id() == id);
+            if id > 2 {
+                data.message_mut(id).message = "Блядь!".into();
+            }
+            if id == 3 {
+                data.message_mut(id).from_id = None;
+            }
+            let config = ModerateConfig {
+                delete_profanity: id == 4,
+                send_warning: id == 6 || id == 4,
+                ..Default::default()
+            };
+            let stop = async {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            };
+            let handler = Box::new(move |action: &Delivery<'_>| {
+                let sender = if id == 6 { "@ada" } else { "Ada" };
+                let expected = format!(
+                    "⚠️ {sender}, пожалуйста, общайтесь культурно!\n\nВаше сообщение:\nхулиган!"
+                );
+                assert!(matches!(action, Delivery::Reply(message, warning)
+                    if matches!(id, 4 | 6) && message.id() == id && *warning == expected));
+                if id == 6 {
+                    Err(grammers_client::InvocationError::Dropped)
+                } else {
+                    Ok(())
+                }
+            });
+            let moderator = run_until(chat, config, stop);
+            with_history(data, INTERCEPT.scope(handler, moderator)).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn statistics_rank_named_and_anonymous_offenders() -> Result<()> {
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        let mut partial = sample().await;
+        partial.message_mut(3).message = "Блядь!".into();
+        let stats = with_failed_history(partial, analyze("22", 2)).await?;
+        assert_eq!(stats.total_messages, 2);
+        assert_eq!(stats.profanity_rate(), 50.0);
+
+        let mut data = sample_with_user(None, false).await;
+        for id in 1..=3 {
+            data.message_mut(id).message = "Блядь, блядь!".into();
+        }
+        let anonymous = data.message_mut(1);
+        anonymous.from_id = Some(anonymous.peer_id.clone());
+        data.message_mut(2).from_id = None;
+        with_history(data, async {
+            assert_eq!(analyze("22", 0).await?.profanity_rate(), 0.0);
+            let stats = analyze("22", 3).await?;
+            assert_eq!(stats.profanity_rate(), 100.0);
+            assert_eq!(stats.word_frequency["блядь"], 6);
+            assert_eq!(stats.offenders["Ada"], 1);
+            assert_eq!(stats.top_offenders(1), vec![(&"Unknown".to_owned(), &2)]);
+            Ok(())
+        })
+        .await
+    }
+
+    #[test]
+    fn spam_score_counts_long_caps_and_repeated_links_and_caps_at_100() {
+        let filter = SpamFilter::default();
+        assert_eq!(filter.spam_score("AN ORDINARY UPPERCASE MESSAGE"), 15);
+        assert_eq!(filter.spam_score("http://a http://b"), 0);
+        assert_eq!(filter.spam_score("http://a http://b http://c"), 20);
+        assert_eq!(
+            filter.spam_score("Зарегистрируйте аккаунт на Bybit! Получите бонус до 5000 USDT!"),
+            100
+        );
+    }
 
     #[test]
     fn test_profanity_detection() {

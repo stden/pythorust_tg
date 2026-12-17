@@ -1,37 +1,37 @@
-//! Tests for export command
+use super::{assert_missing_session, run_cli};
 
 #[test]
-fn test_export_validates_username() {
-    // Test that empty username would cause an error
-    let empty = String::new();
-    assert!(empty.is_empty());
-    let valid = String::from("valid_username");
-    assert!(!valid.is_empty());
+fn export_requires_a_username() {
+    let (_, output) = run_cli(&["export"], "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("<USERNAME>"), "{stderr}");
 }
 
 #[test]
-fn test_export_output_path() {
-    // Test output path construction
-    let username = "test_user";
-    let default_output = format!("{}.md", username);
-    assert_eq!(default_output, "test_user.md");
+fn export_rejects_a_negative_limit() {
+    let (_, output) = run_cli(&["export", "test_user", "--limit=-1"], "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--limit") && stderr.contains("-1"),
+        "{stderr}"
+    );
 }
 
 #[test]
-fn test_export_limit_validation() {
-    // Test limit validation
-    let limit: usize = 100;
-    assert!(limit > 0);
-    assert!(limit <= 10000);
+fn export_does_not_create_default_output_without_a_session() {
+    let (dir, output) = run_cli(&["export", "test_user"], "");
+    assert_missing_session(&output);
+    assert!(!dir.path().join("test_user.md").exists());
 }
 
-#[tokio::test]
-#[ignore] // Requires Telegram connection
-async fn test_export_run_requires_valid_session() {
-    use telegram_reader::commands::export;
-
-    // Should fail without session
-    let result = export::run("nonexistent_user", None, 10).await;
-    // Expect session or connection error
-    assert!(result.is_err() || result.is_ok());
+#[test]
+fn export_does_not_create_custom_output_without_a_session() {
+    let (dir, output) = run_cli(
+        &["export", "test_user", "--limit", "10", "--output", "out.md"],
+        "",
+    );
+    assert_missing_session(&output);
+    assert!(!dir.path().join("out.md").exists());
 }

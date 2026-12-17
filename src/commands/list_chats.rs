@@ -2,6 +2,7 @@
 //!
 //! Equivalent to Python's list_chats.py
 
+use crate::history::ChatHistory;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::io::Write;
@@ -213,8 +214,7 @@ fn save_cache(path: &Path, chats: &[ChatInfo]) -> Result<()> {
         chats: chats.to_vec(),
     };
 
-    let serialized = serde_json::to_string_pretty(&payload)
-        .map_err(|e| Error::SerializationError(e.to_string()))?;
+    let serialized = serde_json::to_string_pretty(&payload)?;
 
     fs::write(path, serialized)?;
     Ok(())
@@ -246,7 +246,7 @@ async fn fetch_dialogs(
 ) -> Result<Vec<ChatInfo>> {
     let mut chat_activity: Vec<ChatInfo> = Vec::new();
     let mut pending: Vec<PendingChat> = Vec::new();
-    let mut dialogs = client.iter_dialogs();
+    let mut dialogs = client.dialog_history();
 
     let mut count = 0;
     while let Some(dialog) = dialogs.next().await? {
@@ -297,10 +297,7 @@ fn classify_peer(peer: &Peer) -> Option<&'static str> {
         Peer::Channel(_) => Some("channel"),
         Peer::Group(_) => Some("group"),
         Peer::User(user) => {
-            let is_bot = match &user.raw {
-                grammers_tl_types::enums::User::User(u) => u.bot,
-                grammers_tl_types::enums::User::Empty(_) => false,
-            };
+            let is_bot = user.is_bot();
             if is_bot {
                 None
             } else {
@@ -321,13 +318,7 @@ fn chat_title(chat: &Peer) -> String {
 fn peer_id(chat: &Peer) -> i64 {
     match chat {
         Peer::Channel(c) => c.raw.id,
-        Peer::Group(g) => match &g.raw {
-            grammers_tl_types::enums::Chat::Empty(c) => c.id,
-            grammers_tl_types::enums::Chat::Chat(c) => c.id,
-            grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-            grammers_tl_types::enums::Chat::Channel(c) => c.id,
-            grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-        },
+        Peer::Group(g) => g.raw.id(),
         Peer::User(u) => u.raw.id(),
     }
 }
@@ -361,7 +352,7 @@ async fn fetch_missing_last_messages(
                     return None;
                 }
             };
-            let mut messages = client.iter_messages(reference);
+            let mut messages = client.message_history(reference);
             match messages.next().await.transpose() {
                 Some(Ok(msg)) => Some(ChatInfo {
                     title: chat.title,
@@ -388,7 +379,10 @@ async fn fetch_missing_last_messages(
 }
 
 fn write_yaml(chats: &[ChatInfo]) -> Result<()> {
-    let mut file = File::create("chats.yml")?;
+    write_yaml_to(&mut File::create("chats.yml")?, chats)
+}
+
+fn write_yaml_to(file: &mut dyn Write, chats: &[ChatInfo]) -> Result<()> {
     writeln!(file, "# Активные чаты Telegram")?;
     if let Some(first) = chats.first() {
         writeln!(
@@ -418,10 +412,130 @@ fn write_yaml(chats: &[ChatInfo]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        commands::dialogs::tests::folder_history, history::fixture, test_support::isolated,
+    };
     use chrono::TimeZone;
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn test_yaml_export_propagates_partial_write_failures() -> Result<()> {
+        let chats = [ChatInfo {
+            title: "Team".into(),
+            id: 22,
+            last_message: Utc.with_ymd_and_hms(2024, 1, 15, 11, 12, 13).unwrap(),
+            unread: 2,
+            chat_type: "group".into(),
+        }];
+        let mut complete = Vec::new();
+        write_yaml_to(&mut complete, &chats)?;
+        assert!(std::str::from_utf8(&complete)
+            .unwrap()
+            .contains("15.01.2024 11:12:13"));
+
+        // A fixed-size sink can run out of space at any point in the document.
+        for capacity in 0..complete.len() {
+            let mut partial = vec![0; capacity];
+            assert!(matches!(
+                write_yaml_to(&mut partial.as_mut_slice(), &chats),
+                Err(Error::IoError(err)) if err.kind() == ErrorKind::WriteZero
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_chat_list_skips_bots_and_peers_without_messages() -> Result<()> {
+        let history = folder_history().await;
+        let client = history.client.clone();
+        let settings = ListChatsSettings {
+            max_dialogs: 10,
+            parallel_fetch: 2,
+            ..ListChatsSettings::from_env()
+        };
+        let chats = fixture::with_history(history, fetch_dialogs(&client, &settings)).await?;
+        assert_eq!(chats.len(), 1);
+        assert_eq!((chats[0].id, chats[0].unread), (33, 9));
+        assert_eq!(chats[0].title, "News");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_missing_last_message_skips_transport_failure() {
+        let history = fixture::sample().await;
+        let pending = PendingChat {
+            title: "Team".into(),
+            id: 22,
+            unread: 2,
+            chat_type: "group".into(),
+            peer: history.dialogs[1].peer.clone(),
+        };
+        let client = fixture::disconnected_client();
+        assert!(fetch_missing_last_messages(&client, vec![pending], 0)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_chat_list_populates_default_cache_and_bypasses_it_when_disabled() -> Result<()> {
+        if !isolated(&[
+            ("LIST_CHATS_CACHE_PATH", None),
+            ("LIST_CHATS_DISABLE_CACHE", None),
+            ("LIST_CHATS_MAX_DIALOGS", Some("1")),
+        ]) {
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        fixture::with_history(fixture::sample().await, run(1)).await?;
+        let cached = fs::read(DEFAULT_CACHE_PATH)?;
+        let data: DialogCacheFile = serde_json::from_slice(&cached)?;
+        assert_eq!(data.chats.len(), 1);
+        assert_eq!(data.chats[0].title, "Ada");
+        assert!(matches!(
+            save_cache(Path::new(""), &data.chats),
+            Err(Error::IoError(_))
+        ));
+
+        std::env::set_var("LIST_CHATS_DISABLE_CACHE", "true");
+        let mut empty = fixture::sample().await;
+        empty.dialogs.clear();
+        fixture::with_history(empty, run(1)).await?;
+        let yaml = fs::read_to_string("chats.yml")?;
+        assert!(yaml.contains("chats:"));
+        assert!(!yaml.contains("title:"));
+        assert!(!yaml.contains("Обновлено:"));
+        assert_eq!(fs::read(DEFAULT_CACHE_PATH)?, cached);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_chat_list_writes_yaml_when_cache_path_is_a_directory() -> Result<()> {
+        if !isolated(&[
+            ("LIST_CHATS_CACHE_PATH", Some("cache")),
+            ("LIST_CHATS_DISABLE_CACHE", None),
+            ("LIST_CHATS_MAX_DIALOGS", Some("3")),
+        ]) {
+            return Ok(());
+        }
+        fs::create_dir("cache")?;
+        assert!(matches!(
+            load_cache(Path::new("cache"), Duration::from_secs(60)),
+            Err(Error::IoError(_))
+        ));
+        drop(crate::session::create_session().await?);
+        fixture::with_history(
+            fixture::sample().await,
+            run_with_filter(1, ChatFilter::Channels),
+        )
+        .await?;
+        assert!(Path::new("cache").is_dir());
+        let output = fs::read_to_string("chats.yml")?;
+        assert!(output.contains("title: \"News\""));
+        assert!(!output.contains("Team"));
+        Ok(())
+    }
 
     #[test]
     fn test_chat_filter_all() {
@@ -611,22 +725,17 @@ mod tests {
     fn test_cache_expiration() {
         use tempfile::NamedTempFile;
 
-        let chats = vec![ChatInfo {
-            title: "Test".to_string(),
-            id: 1,
-            last_message: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
-            unread: 0,
-            chat_type: "user".to_string(),
-        }];
-
         let temp_file = NamedTempFile::new().unwrap();
         let path = temp_file.path();
-
-        save_cache(path, &chats).unwrap();
-
-        // Load with 0 TTL (expired)
-        let loaded = load_cache(path, Duration::from_secs(0)).unwrap();
-        assert!(loaded.is_none());
+        fs::write(
+            path,
+            r#"{"generated_at":"2020-01-01T00:00:00Z","chats":[]}"#,
+        )
+        .unwrap();
+        // A TTL too large for chrono must also expire the stale cache.
+        for ttl in [Duration::ZERO, Duration::from_secs(300), Duration::MAX] {
+            assert!(load_cache(path, ttl).unwrap().is_none());
+        }
     }
 
     #[test]

@@ -37,10 +37,7 @@ impl OpenAIClient {
             return Err(Error::InvalidArgument("OPENAI_API_KEY пустой".to_string()));
         }
 
-        let http = Client::builder()
-            .user_agent("telegram_reader/0.1.0")
-            .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+        let http = super::build_http_client(Client::builder().user_agent("telegram_reader/0.1.0"))?;
 
         Ok(Self {
             http,
@@ -252,34 +249,10 @@ pub const TTS_VOICES: &[&str] = &["alloy", "echo", "fable", "onyx", "nova", "shi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{isolated, truncated_endpoint};
     use httpmock::prelude::*;
     use serde_json::json;
-    use std::sync::{LazyLock, Mutex};
     use tempfile::tempdir;
-
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = env::var(key).ok();
-            env::set_var(key, value);
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(value) => env::set_var(self.key, value),
-                None => env::remove_var(self.key),
-            }
-        }
-    }
 
     #[test]
     fn test_new_rejects_empty_key() {
@@ -289,11 +262,14 @@ mod tests {
 
     #[test]
     fn openai_client_uses_base_url_from_env() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard::set("OPENAI_BASE_URL", "https://openai.example.test/v1");
-
-        let client = OpenAIClient::new("test_key").unwrap();
-
+        if !isolated(&[
+            ("OPENAI_BASE_URL", Some("https://openai.example.test/v1")),
+            ("OPENAI_API_KEY", Some("test_key")),
+        ]) {
+            return;
+        }
+        let client = OpenAIClient::from_env().unwrap();
+        assert_eq!(client.api_key, "test_key");
         assert_eq!(client.base_url, "https://openai.example.test/v1");
     }
 
@@ -301,6 +277,97 @@ mod tests {
         let mut client = OpenAIClient::new("test_key").expect("client");
         client.base_url = server.base_url();
         client
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_uses_fallback_without_empty_context_section() -> Result<()> {
+        if !isolated(&[]) {
+            return Ok(());
+        }
+        std::fs::create_dir("prompts")?;
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("Ты продавец-консультант.")
+                .body_excludes("Контекст:");
+            then.status(200).json_body(json!({
+                "choices": [{"message": {"role":"assistant", "content":"Welcome"}}]
+            }));
+        });
+        assert_eq!(
+            client(&server).sales_agent_response("Hi", "").await?,
+            "Welcome"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transport_errors_leave_audio_untouched() -> Result<()> {
+        let dir = tempdir()?;
+        let input = dir.path().join("input.ogg");
+        let output = dir.path().join("speech.mp3");
+        std::fs::write(&input, b"recording")?;
+        std::fs::write(&output, b"old speech")?;
+        let mut client = OpenAIClient::new("test_key")?;
+        for (url, chat, whisper, speech) in [
+            (
+                "invalid".to_owned(),
+                "OpenAI request failed",
+                "Whisper request failed",
+                "TTS request failed",
+            ),
+            (
+                truncated_endpoint(3).await?,
+                "Failed to read response",
+                "Failed to read response",
+                "Failed to read audio",
+            ),
+        ] {
+            client.base_url = url;
+            let err = client
+                .chat_completion(vec![], "model", 0.1, 16)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(chat), "{err}");
+            let err = client.transcribe_audio(&input, "en").await.unwrap_err();
+            assert!(err.to_string().contains(whisper), "{err}");
+            let err = client
+                .text_to_speech("hi", &output, "alloy")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(speech), "{err}");
+            assert_eq!(std::fs::read(&output)?, b"old speech");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_audio_errors_distinguish_local_files_and_invalid_transcription() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let transcription = server.mock(|when, then| {
+            when.method(POST).path("/audio/transcriptions");
+            then.status(200).json_body(json!({"text": null}));
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/audio/speech");
+            then.status(200).body("speech");
+        });
+        let client = client(&server);
+        let dir = tempdir()?;
+        let input = dir.path().join("clip.ogg");
+        let err = client.transcribe_audio(&input, "en").await.unwrap_err();
+        assert!(err.to_string().contains("Failed to read audio file"));
+        transcription.assert_calls(0);
+        std::fs::write(&input, b"recording")?;
+        let err = client.transcribe_audio(&input, "en").await.unwrap_err();
+        assert!(err.to_string().contains("Invalid transcription response"));
+        let err = client
+            .text_to_speech("hello", dir.path(), "nova")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Failed to write file"));
+        Ok(())
     }
 
     #[tokio::test]
@@ -632,8 +699,9 @@ mod tests {
 
     #[test]
     fn openai_client_stores_base_url() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard::set("OPENAI_BASE_URL", "https://api.openai.com/v1");
+        if !isolated(&[("OPENAI_BASE_URL", None)]) {
+            return;
+        }
         let client = OpenAIClient::new("key").unwrap();
         assert_eq!(client.base_url, "https://api.openai.com/v1");
     }

@@ -3,6 +3,7 @@
 //! Search for potential candidates based on message content, activity, interests
 
 use crate::error::Result;
+use crate::history::ChatHistory;
 use crate::session::{get_client, SessionLock};
 use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
@@ -75,7 +76,7 @@ pub async fn hunt_users(
 
     // Collect user data
     let mut user_data: HashMap<i64, UserData> = HashMap::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
     let mut count = 0;
 
     while let Some(msg_result) = iter.next().await.transpose() {
@@ -99,10 +100,7 @@ pub async fn hunt_users(
             let (user_id, username, full_name) = if let Some(sender) = msg.sender() {
                 match sender {
                     grammers_client::peer::Peer::User(u) => {
-                        let user_id = match &u.raw {
-                            grammers_tl_types::enums::User::User(user) => user.id,
-                            grammers_tl_types::enums::User::Empty(empty) => empty.id,
-                        };
+                        let user_id = u.raw.id();
                         (user_id, u.username().map(String::from), u.full_name())
                     }
                     _ => continue, // Skip non-user senders
@@ -222,10 +220,8 @@ fn check_message_match(text: &str, criteria: &HuntCriteria, patterns: &[Regex]) 
 
     // Check regex patterns
     for pattern in patterns {
-        if pattern.is_match(text) {
-            if let Some(mat) = pattern.find(text) {
-                matches.push(mat.as_str().to_string());
-            }
+        if let Some(mat) = pattern.find(text) {
+            matches.push(mat.as_str().to_string());
         }
     }
 
@@ -365,6 +361,47 @@ pub async fn hunt_multiple_chats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transient_history_failure_keeps_matches_and_allows_redacted_previews() -> Result<()> {
+        use crate::history::fixture::{sample, with_failed_history};
+
+        if let Some(output) = crate::test_support::isolated_output(&[]) {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("Ada (@ada)"));
+            assert!(!stdout.contains("Sample message"));
+            assert!(!stdout.contains("Ship the update"));
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        let mut results =
+            with_failed_history(sample().await, hunt_users("11", HuntCriteria::default(), 2))
+                .await?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].matching_messages,
+            ["!linear Release | Ship the update"]
+        );
+        results[0].matching_messages.clear();
+        print_results(&results, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_recency_bonus_expires_after_a_week() {
+        let mut user = UserData {
+            user_id: 1,
+            username: None,
+            full_name: "Guest".into(),
+            messages: vec!["hello".into()],
+            keywords_found: Vec::new(),
+            last_active: Utc::now() - Duration::days(2),
+        };
+        let criteria = HuntCriteria::default();
+        assert_eq!(calculate_score(&user, &criteria), 10.0);
+        user.last_active = Utc::now() - Duration::days(7);
+        assert_eq!(calculate_score(&user, &criteria), 0.0);
+    }
 
     #[test]
     fn test_check_message_match_keywords() {

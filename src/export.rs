@@ -9,8 +9,23 @@ use chrono::{DateTime, Utc};
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 
-use crate::config::KNOWN_SENDERS;
+use crate::config::{Config, KNOWN_SENDERS, MEDIA_REACTION_THRESHOLD, MEDIA_REACTION_THRESHOLD_TG};
 use crate::error::Result;
+
+/// Start each export with a private copy so new senders are scoped to one chat.
+pub(crate) fn sender_cache(known: &HashMap<i64, &str>) -> HashMap<i64, String> {
+    known
+        .iter()
+        .map(|(&id, &name)| (id, name.to_owned()))
+        .collect()
+}
+
+/// The read command skips low-engagement media. The tg command marks it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportMode {
+    Read,
+    Tg,
+}
 
 /// Export context for writing messages to a file
 pub struct ExportWriter {
@@ -25,15 +40,9 @@ impl ExportWriter {
         let file = File::create(&filename)?;
         let writer = BufWriter::new(file);
 
-        // Initialize sender cache with known senders
-        let mut sender_cache = HashMap::new();
-        for (id, name) in KNOWN_SENDERS.iter() {
-            sender_cache.insert(*id, name.to_string());
-        }
-
         Ok(Self {
             writer,
-            sender_cache,
+            sender_cache: sender_cache(&KNOWN_SENDERS),
         })
     }
 
@@ -99,6 +108,39 @@ impl ExportWriter {
         Ok(())
     }
 
+    /// Render a media reference. The caller handles any attachment download.
+    pub(crate) fn write_media(
+        &mut self,
+        chat_name: &str,
+        sender: &str,
+        message: &Message,
+        reactions: i32,
+        emojis: &str,
+        mode: ExportMode,
+    ) -> Result<()> {
+        let timestamp = message.date();
+        let text = message.text();
+        match mode {
+            ExportMode::Read
+                if reactions < MEDIA_REACTION_THRESHOLD || Config::is_github_actions() =>
+            {
+                return Ok(())
+            }
+            ExportMode::Tg if reactions < MEDIA_REACTION_THRESHOLD_TG => {
+                return self.write_message(sender, text, emojis, Some(timestamp), Some("[Media]"));
+            }
+            _ => {}
+        }
+        create_media_dir(chat_name)?;
+        let file_path = format!("{}/media_{}.bin", chat_name, message.id());
+        if mode == ExportMode::Tg {
+            let time = timestamp.format("%d.%m.%Y %H:%M:%S");
+            println!("{time} {sender}: {text} {emojis} --->");
+            println!("{time} {sender}: {text} {emojis} {file_path}");
+        }
+        self.write_message(sender, text, emojis, Some(timestamp), Some(&file_path))
+    }
+
     /// Flush and close the writer
     pub fn finish(mut self) -> Result<()> {
         self.writer.flush()?;
@@ -120,35 +162,48 @@ pub fn media_dir_exists(chat_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::isolated;
     use chrono::{TimeZone, Utc};
-    use std::sync::{LazyLock, Mutex};
-    use tempfile::TempDir;
 
-    static WORKDIR_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    struct DirGuard {
-        original: std::path::PathBuf,
+    #[test]
+    fn test_sender_cache_is_private_to_the_export() {
+        let names = HashMap::from([(11, "Ada")]);
+        let mut first = sender_cache(&names);
+        first.insert(22, "Team".into());
+        let next = sender_cache(&names);
+        assert_eq!(next[&11], "Ada");
+        assert!(!next.contains_key(&22));
     }
 
-    impl DirGuard {
-        fn enter(temp: &TempDir) -> crate::error::Result<Self> {
-            let original = std::env::current_dir()?;
-            std::env::set_current_dir(temp.path())?;
-            Ok(Self { original })
+    #[tokio::test]
+    async fn test_media_thresholds_are_inclusive() -> anyhow::Result<()> {
+        if !isolated(&[("GITHUB_ACTIONS", None)]) {
+            return Ok(());
         }
-    }
-
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.original);
+        let data = crate::history::fixture::sample().await;
+        let media = &data.messages[4];
+        for (chat, mode, limit) in [
+            ("read", ExportMode::Read, MEDIA_REACTION_THRESHOLD),
+            ("tg", ExportMode::Tg, MEDIA_REACTION_THRESHOLD_TG),
+        ] {
+            let mut writer = ExportWriter::new(chat)?;
+            writer.write_media(chat, "Ada", media, limit - 1, "", mode)?;
+            assert!(!media_dir_exists(chat));
+            writer.write_media(chat, "Ada", media, limit, "🔥", mode)?;
+            writer.finish()?;
+            assert!(media_dir_exists(chat));
+            let output = fs::read_to_string(format!("{chat}.md"))?;
+            assert!(output.ends_with(&format!("🔥 {chat}/media_2.bin\n")));
+            assert_eq!(output.contains("[Media]"), mode == ExportMode::Tg);
         }
+        Ok(())
     }
 
     #[test]
     fn writes_header_and_messages() -> crate::error::Result<()> {
-        let _lock = WORKDIR_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir()?;
-        let _guard = DirGuard::enter(&temp)?;
+        if !isolated(&[]) {
+            return Ok(());
+        }
 
         let mut writer = ExportWriter::new("chat_test")?;
         writer.write_header("Prompt line")?;
@@ -177,9 +232,9 @@ mod tests {
 
     #[test]
     fn media_dir_helpers_create_directories() -> crate::error::Result<()> {
-        let _lock = WORKDIR_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir()?;
-        let _guard = DirGuard::enter(&temp)?;
+        if !isolated(&[]) {
+            return Ok(());
+        }
 
         assert!(!media_dir_exists("media_chat"));
         create_media_dir("media_chat")?;
@@ -190,9 +245,9 @@ mod tests {
 
     #[test]
     fn write_message_with_media_without_timestamp() -> crate::error::Result<()> {
-        let _lock = WORKDIR_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir()?;
-        let _guard = DirGuard::enter(&temp)?;
+        if !isolated(&[]) {
+            return Ok(());
+        }
 
         let mut writer = ExportWriter::new("media_only")?;
         writer.write_header("Header")?;
@@ -209,9 +264,9 @@ mod tests {
 
     #[test]
     fn write_message_with_timestamp_without_media() -> crate::error::Result<()> {
-        let _lock = WORKDIR_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir()?;
-        let _guard = DirGuard::enter(&temp)?;
+        if !isolated(&[]) {
+            return Ok(());
+        }
 
         let mut writer = ExportWriter::new("timestamp_only")?;
         writer.write_header("Header")?;
@@ -233,9 +288,9 @@ mod tests {
 
     #[test]
     fn create_media_dir_builds_nested_paths() -> crate::error::Result<()> {
-        let _lock = WORKDIR_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir()?;
-        let _guard = DirGuard::enter(&temp)?;
+        if !isolated(&[]) {
+            return Ok(());
+        }
 
         assert!(!media_dir_exists("nested/dir"));
         create_media_dir("nested/dir")?;
@@ -247,9 +302,9 @@ mod tests {
 
     #[test]
     fn write_message_trims_excess_whitespace() -> crate::error::Result<()> {
-        let _lock = WORKDIR_LOCK.lock().unwrap();
-        let temp = tempfile::tempdir()?;
-        let _guard = DirGuard::enter(&temp)?;
+        if !isolated(&[]) {
+            return Ok(());
+        }
 
         let mut writer = ExportWriter::new("trim_spaces")?;
         writer.write_header("Header")?;

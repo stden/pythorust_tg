@@ -1,11 +1,12 @@
 //! Download chat by ID command.
 
-use std::collections::HashMap;
+use crate::chat::get_sender_id;
+use crate::export::sender_cache;
+use crate::history::ChatHistory;
 use std::fs;
 use std::path::Path;
 
 use grammers_client::message::Message;
-use grammers_client::peer::Peer;
 use grammers_client::Client;
 use regex::Regex;
 
@@ -26,28 +27,13 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// Extract sender ID from peer.
-fn get_sender_id(sender: Option<&Peer>) -> i64 {
-    sender
-        .map(|s| match s {
-            Peer::User(u) => u.raw.id(),
-            Peer::Group(g) => match &g.raw {
-                grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                grammers_tl_types::enums::Chat::Forbidden(f) => f.id,
-                _ => 0,
-            },
-            Peer::Channel(c) => c.raw.id,
-        })
-        .unwrap_or(0)
-}
-
 /// Download chat messages by channel ID.
 pub async fn download_chat(client: &Client, chat_id: i64, limit: usize) -> Result<String> {
     tracing::info!("Connecting to chat {}...", chat_id);
 
     // Try to resolve by ID as string
     let chat = client
-        .resolve_username(&chat_id.to_string())
+        .lookup_username(&chat_id.to_string())
         .await
         .ok()
         .flatten()
@@ -60,7 +46,7 @@ pub async fn download_chat(client: &Client, chat_id: i64, limit: usize) -> Resul
     tracing::info!("Downloading {} messages...", limit);
 
     let mut messages: Vec<Message> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
     while let Some(msg) = iter.next().await? {
         messages.push(msg);
@@ -83,10 +69,7 @@ pub async fn download_chat(client: &Client, chat_id: i64, limit: usize) -> Resul
     content.push_str(&format!("Chat ID: {}\n", chat_id));
     content.push_str(&format!("Messages: {}\n\n---\n\n", messages.len()));
 
-    let mut known_senders: HashMap<i64, String> = KNOWN_SENDERS
-        .iter()
-        .map(|(k, v)| (*k, v.to_string()))
-        .collect();
+    let mut known_senders = sender_cache(&KNOWN_SENDERS);
 
     // Reverse to get oldest first
     for msg in messages.iter().rev() {

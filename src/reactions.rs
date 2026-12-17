@@ -89,6 +89,24 @@ mod tests {
         assert!(emojis.is_empty());
     }
 
+    #[tokio::test]
+    async fn test_count_reactions_distinguishes_regular_and_empty_messages() {
+        let mut data = crate::history::fixture::sample().await;
+        let messages = &mut data.messages[..2];
+        messages[1].raw = tl::types::MessageEmpty {
+            id: 1,
+            peer_id: None,
+        }
+        .into();
+        for message in messages.iter_mut() {
+            if let tl::enums::Message::Message(raw) = &mut message.raw {
+                raw.reactions = Some(reactions_without_empty());
+            }
+        }
+        let counts: Vec<_> = messages.iter().map(count_reactions).collect();
+        assert_eq!(counts, [6, 0]);
+    }
+
     #[test]
     fn aggregates_counts_and_emojis() {
         let (count, emojis) = extract_reactions(Some(&reactions_without_empty()));

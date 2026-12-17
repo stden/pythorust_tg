@@ -2,9 +2,10 @@
 //!
 //! Usage: telegram_reader like --chat "chat_alpha" --user "example_user" --emoji "❤️"
 
+use super::delivery::Delivery;
+use crate::history::ChatHistory;
 use std::time::Duration;
 
-use grammers_client::message::InputReactions;
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::Client;
@@ -118,11 +119,7 @@ fn get_peer_title(peer: &Peer) -> String {
 
 /// Get optional username from a Peer
 fn get_peer_username(peer: &Peer) -> Option<String> {
-    match peer {
-        Peer::User(user) => user.username().map(|u| u.to_string()),
-        Peer::Channel(channel) => channel.username().map(|u| u.to_string()),
-        Peer::Group(group) => group.username().map(|u| u.to_string()),
-    }
+    peer.username().map(str::to_owned)
 }
 
 /// Get numeric id from a Peer, if available
@@ -130,13 +127,7 @@ fn get_peer_id(peer: &Peer) -> Option<i64> {
     match peer {
         Peer::User(user) => Some(user.raw.id()),
         Peer::Channel(channel) => Some(channel.raw.id),
-        Peer::Group(group) => match &group.raw {
-            tl::enums::Chat::Empty(c) => Some(c.id),
-            tl::enums::Chat::Chat(c) => Some(c.id),
-            tl::enums::Chat::Forbidden(c) => Some(c.id),
-            tl::enums::Chat::Channel(c) => Some(c.id),
-            tl::enums::Chat::ChannelForbidden(c) => Some(c.id),
-        },
+        Peer::Group(group) => Some(group.raw.id()),
     }
 }
 
@@ -152,13 +143,9 @@ fn extract_sender_info(peer: &Peer) -> SenderInfo {
 /// Find chat by name (partial match in title)
 async fn find_chat_by_name(client: &Client, name: &str) -> Result<Peer> {
     let name_lower = name.to_lowercase();
-    let mut dialogs = client.iter_dialogs();
+    let mut dialogs = client.dialog_history();
 
-    while let Some(dialog) = dialogs
-        .next()
-        .await
-        .map_err(|e| Error::TelegramError(e.to_string()))?
-    {
+    while let Some(dialog) = dialogs.next().await? {
         let title = get_peer_title(&dialog.peer).to_lowercase();
         if title.contains(&name_lower) {
             info!(
@@ -333,10 +320,10 @@ pub async fn like_user_messages(
     );
 
     // Iterate messages
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
     while let Some(msg) = iter.next().await.transpose() {
-        let msg = msg.map_err(|e| Error::TelegramError(e.to_string()))?;
+        let msg = msg?;
         result.messages_scanned += 1;
 
         if result.messages_scanned > config.limit {
@@ -357,12 +344,8 @@ pub async fn like_user_messages(
             }
 
             // Try to send reaction
-            match client
-                .send_reactions(
-                    crate::chat::peer_ref(&chat).await?,
-                    msg.id(),
-                    InputReactions::emoticon(&config.emoji),
-                )
+            match Delivery::Like(crate::chat::peer_ref(&chat).await?, msg.id(), &config.emoji)
+                .send(&client)
                 .await
             {
                 Ok(()) => {
@@ -559,9 +542,66 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn test_skip_own_reaction_in_both_normal_and_service_messages() -> anyhow::Result<()> {
+        use crate::history::fixture::{sample, with_history};
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        let mut data = sample().await;
+        let reactions: tl::enums::MessageReactions = tl::types::MessageReactions {
+            min: false,
+            can_see_list: true,
+            reactions_as_tags: false,
+            results: Vec::new(),
+            recent_reactions: Some(vec![make_peer_reaction(true, "❤️")]),
+            top_reactors: None,
+        }
+        .into();
+        data.message_mut(3).reactions = Some(reactions.clone());
+        let mut service = tl::types::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: true,
+            silent: false,
+            post: false,
+            legacy: false,
+            id: 2,
+            from_id: Some(data.dialogs[0].peer.id().into()),
+            peer_id: data.dialogs[1].peer.id().into(),
+            saved_peer_id: None,
+            reply_to: None,
+            date: 0,
+            action: tl::enums::MessageAction::PinMessage,
+            reactions: None,
+            ttl_period: None,
+        };
+        data.messages[4].raw = service.clone().into();
+        assert!(!already_reacted_with_emoji(&data.messages[4], "❤️"));
+        service.reactions = Some(reactions);
+        data.messages[4].raw = service.into();
+        data.messages[5].raw = tl::types::MessageEmpty {
+            id: 1,
+            peer_id: Some(data.dialogs[1].peer.id().into()),
+        }
+        .into();
+        assert!(!already_reacted_with_emoji(&data.messages[5], "❤️"));
+        let stats = with_history(
+            data,
+            like_user_messages("22", "@ada", LikeConfig::default()),
+        )
+        .await?;
+        assert_eq!(stats.already_reacted_count, 2);
+        assert_eq!(stats.error_count, 0);
+        assert_eq!(stats.liked_count, 0);
+        Ok(())
+    }
+
     #[test]
     fn detect_existing_reaction() {
-        let reactions = tl::types::MessageReactions {
+        let mut reactions = tl::types::MessageReactions {
             min: false,
             can_see_list: true,
             reactions_as_tags: false,
@@ -572,6 +612,9 @@ mod tests {
 
         assert!(reactions_contain_my_emoji(&reactions, "❤️"));
         assert!(!reactions_contain_my_emoji(&reactions, "🔥"));
+
+        reactions.recent_reactions = None;
+        assert!(!reactions_contain_my_emoji(&reactions, "❤️"));
     }
 
     #[test]

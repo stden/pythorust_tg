@@ -92,7 +92,7 @@ impl DialogEvaluator {
                 r#"
                 SELECT direction, message_text
                 FROM bot_messages
-                WHERE user_id = ?
+                WHERE user_id = ? AND message_text IS NOT NULL
                 ORDER BY created_at ASC
                 LIMIT ?
                 "#,

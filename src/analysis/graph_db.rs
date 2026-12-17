@@ -1,7 +1,7 @@
 //! Graph database integration with Neo4j
 
 use anyhow::Result;
-use neo4rs::{query, Graph, Node};
+use neo4rs::{query, Graph, Node, Row};
 use tracing::{debug, info};
 
 use super::models::{AnalyzedMessage, ChatNode, MessageRelation, UserNode};
@@ -238,18 +238,7 @@ impl GraphStore {
         let mut users = Vec::new();
 
         while let Some(row) = result.next().await? {
-            if let Ok(node) = row.get::<Node>("other") {
-                let user = UserNode {
-                    user_id: node.get("user_id").unwrap_or(0),
-                    name: node.get("name").unwrap_or_default(),
-                    username: node.get("username").ok(),
-                    message_count: node.get::<i64>("message_count").unwrap_or(0) as u32,
-                    reactions_received: node.get::<i64>("reactions_received").unwrap_or(0) as u32,
-                    avg_sentiment: node.get("avg_sentiment").ok(),
-                    active_chats: Vec::new(),
-                };
-                users.push(user);
-            }
+            users.extend(interacting_user(&row));
         }
 
         Ok(users)
@@ -261,54 +250,23 @@ impl GraphStore {
         message_uuid: &str,
         depth: usize,
     ) -> Result<Vec<AnalyzedMessage>> {
-        let q = query(
-            "MATCH path = (start:Message {uuid: $uuid})-[:REPLIES_TO*0..$depth]-(related)
+        // Cypher requires a literal path length. Only interpolate the numeric bound.
+        let cypher = format!(
+            "MATCH path = (start:Message {{uuid: $uuid}})-[:REPLIES_TO*0..{depth}]-(related)
              UNWIND nodes(path) as m
              WITH DISTINCT m
              MATCH (sender:User)-[:SENT]->(m)
              MATCH (m)-[:IN_CHAT]->(chat:Chat)
              RETURN m, sender, chat
              ORDER BY m.timestamp",
-        )
-        .param("uuid", message_uuid)
-        .param("depth", depth as i64);
+        );
+        let q = query(&cypher).param("uuid", message_uuid);
 
         let mut result = self.graph.execute(q).await?;
         let mut messages = Vec::new();
 
         while let Some(row) = result.next().await? {
-            if let (Ok(m), Ok(sender), Ok(chat)) = (
-                row.get::<Node>("m"),
-                row.get::<Node>("sender"),
-                row.get::<Node>("chat"),
-            ) {
-                let msg = AnalyzedMessage {
-                    id: m
-                        .get::<String>("uuid")
-                        .ok()
-                        .and_then(|s| uuid::Uuid::parse_str(&s).ok())
-                        .unwrap_or_else(uuid::Uuid::new_v4),
-                    telegram_id: m.get("telegram_id").unwrap_or(0),
-                    chat_id: chat.get("chat_id").unwrap_or(0),
-                    chat_name: chat.get("name").unwrap_or_default(),
-                    sender_id: sender.get("user_id").unwrap_or(0),
-                    sender_name: sender.get("name").unwrap_or_default(),
-                    text: m.get("text").unwrap_or_default(),
-                    timestamp: chrono::DateTime::parse_from_rfc3339(
-                        &m.get::<String>("timestamp").unwrap_or_default(),
-                    )
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
-                    reply_to_id: m.get("reply_to_id").ok(),
-                    reaction_count: m.get::<i64>("reaction_count").unwrap_or(0) as u32,
-                    reactions: m.get("reactions").unwrap_or_default(),
-                    is_outgoing: m.get("is_outgoing").unwrap_or(false),
-                    embedding: None,
-                    topics: m.get("topics").unwrap_or_default(),
-                    sentiment: m.get("sentiment").ok(),
-                };
-                messages.push(msg);
-            }
+            messages.extend(thread_message(&row));
         }
 
         Ok(messages)
@@ -326,17 +284,53 @@ impl GraphStore {
 
         let mut result = self.graph.execute(counts).await?;
 
-        if let Some(row) = result.next().await? {
-            return Ok(GraphStats {
-                user_count: row.get::<i64>("users").unwrap_or(0) as u64,
-                chat_count: row.get::<i64>("chats").unwrap_or(0) as u64,
-                message_count: row.get::<i64>("messages").unwrap_or(0) as u64,
-                relation_count: row.get::<i64>("relations").unwrap_or(0) as u64,
-            });
-        }
-
-        Ok(GraphStats::default())
+        Ok(GraphStats::from_counts(result.next().await?))
     }
+}
+
+// Rows with missing nodes cannot identify a contact or thread participant.
+fn interacting_user(row: &Row) -> Option<UserNode> {
+    let node = row.get::<Node>("other").ok()?;
+    Some(UserNode {
+        user_id: node.get("user_id").unwrap_or(0),
+        name: node.get("name").unwrap_or_default(),
+        username: node.get("username").ok(),
+        message_count: node.get::<i64>("message_count").unwrap_or(0) as u32,
+        reactions_received: node.get::<i64>("reactions_received").unwrap_or(0) as u32,
+        avg_sentiment: node.get("avg_sentiment").ok(),
+        active_chats: Vec::new(),
+    })
+}
+
+fn thread_message(row: &Row) -> Option<AnalyzedMessage> {
+    let m = row.get::<Node>("m").ok()?;
+    let sender = row.get::<Node>("sender").ok()?;
+    let chat = row.get::<Node>("chat").ok()?;
+    Some(AnalyzedMessage {
+        id: m
+            .get::<String>("uuid")
+            .ok()
+            .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+            .unwrap_or_else(uuid::Uuid::new_v4),
+        telegram_id: m.get("telegram_id").unwrap_or(0),
+        chat_id: chat.get("chat_id").unwrap_or(0),
+        chat_name: chat.get("name").unwrap_or_default(),
+        sender_id: sender.get("user_id").unwrap_or(0),
+        sender_name: sender.get("name").unwrap_or_default(),
+        text: m.get("text").unwrap_or_default(),
+        timestamp: chrono::DateTime::parse_from_rfc3339(
+            &m.get::<String>("timestamp").unwrap_or_default(),
+        )
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now()),
+        reply_to_id: m.get("reply_to_id").ok(),
+        reaction_count: m.get::<i64>("reaction_count").unwrap_or(0) as u32,
+        reactions: m.get("reactions").unwrap_or_default(),
+        is_outgoing: m.get("is_outgoing").unwrap_or(false),
+        embedding: None,
+        topics: m.get("topics").unwrap_or_default(),
+        sentiment: m.get("sentiment").ok(),
+    })
 }
 
 /// Graph statistics
@@ -348,13 +342,34 @@ pub struct GraphStats {
     pub relation_count: u64,
 }
 
+impl GraphStats {
+    fn from_counts(row: Option<Row>) -> Self {
+        let Some(row) = row else {
+            return Self::default();
+        };
+        Self {
+            user_count: row.get::<i64>("users").unwrap_or(0) as u64,
+            chat_count: row.get::<i64>("chats").unwrap_or(0) as u64,
+            message_count: row.get::<i64>("messages").unwrap_or(0) as u64,
+            relation_count: row.get::<i64>("relations").unwrap_or(0) as u64,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn test_incomplete_graph_rows_do_not_create_contacts_or_messages() {
+        let row = Row::new(neo4rs::BoltList::new(), neo4rs::BoltList::new());
+        assert!(interacting_user(&row).is_none());
+        assert!(thread_message(&row).is_none());
+    }
+
+    #[test]
     fn test_graph_stats_default() {
-        let stats = GraphStats::default();
+        let stats = GraphStats::from_counts(None);
         assert_eq!(stats.user_count, 0);
         assert_eq!(stats.chat_count, 0);
         assert_eq!(stats.message_count, 0);
@@ -407,11 +422,197 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires Neo4j connection
     async fn test_graph_store_from_env_requires_password() {
-        std::env::remove_var("NEO4J_PASSWORD");
+        if !crate::test_support::isolated(&[
+            ("NEO4J_URI", None),
+            ("NEO4J_USER", None),
+            ("NEO4J_PASSWORD", None),
+        ]) {
+            return;
+        }
         let result = GraphStore::from_env().await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(error) if error.to_string().contains("NEO4J_PASSWORD")));
+    }
+
+    #[tokio::test]
+    async fn test_neo4j_message_threads_contacts_and_stats() -> Result<()> {
+        use chrono::{Duration, TimeZone, Utc};
+
+        let Ok(uri) = std::env::var("TEST_NEO4J_URI") else {
+            eprintln!("Set TEST_NEO4J_URI to a disposable local Neo4j instance to run this test");
+            return Ok(());
+        };
+        crate::analysis::local_endpoint(&uri, "bolt")?;
+        if !crate::test_support::isolated(&[
+            ("NEO4J_URI", Some(&uri)),
+            ("NEO4J_USER", Some("neo4j")),
+            ("NEO4J_PASSWORD", Some("test")),
+        ]) {
+            return Ok(());
+        }
+
+        let graph = GraphStore::from_env().await?;
+        graph.init_schema().await?;
+        // Never overwrite the fixed user and chat IDs from the Telegram fixture.
+        let mut existing = graph
+            .graph
+            .execute(query(
+                "MATCH (n) WHERE (n:Chat AND n.chat_id = -22) OR (n:User AND n.user_id = 11)
+             RETURN n LIMIT 1",
+            ))
+            .await?;
+        assert!(
+            existing.next().await?.is_none(),
+            "Index fixture IDs already exist"
+        );
+        let sender = rand::random_range(1_000_000_000_i64..i64::MAX);
+        let chat = ChatNode {
+            chat_id: -sender,
+            name: "Project".into(),
+            chat_type: "group".into(),
+            message_count: 2,
+            participant_count: 2,
+        };
+        let contact = UserNode {
+            user_id: sender + 1,
+            name: "Taylor".into(),
+            username: Some("taylor".into()),
+            message_count: 1,
+            reactions_received: 2,
+            avg_sentiment: Some(0.5),
+            active_chats: vec![chat.chat_id],
+        };
+        let start = Utc.with_ymd_and_hms(2024, 8, 1, 10, 0, 0).unwrap();
+        let question = AnalyzedMessage::new(
+            1,
+            chat.chat_id,
+            chat.name.clone(),
+            sender,
+            "Sam".into(),
+            "Ready?".into(),
+            start,
+        );
+        let mut reply = AnalyzedMessage::new(
+            2,
+            chat.chat_id,
+            chat.name.clone(),
+            contact.user_id,
+            contact.name.clone(),
+            "Yes".into(),
+            start + Duration::seconds(30),
+        );
+        reply.reply_to_id = Some(1);
+        reply.topics = vec!["planning".into()];
+        reply.reactions = vec!["👍".into()];
+        reply.reaction_count = 2;
+        reply.sentiment = Some(0.5);
+        let messages = [question, reply];
+        let cleanup = query(
+            "MATCH (n) WHERE (n:Message AND n.uuid IN $ids)
+             OR (n:Message)-[:IN_CHAT]->(:Chat {chat_id: -22})
+             OR (n:User AND n.user_id IN $users)
+             OR (n:Chat AND n.chat_id IN [$chat, -22]) DETACH DELETE n",
+        )
+        .param(
+            "ids",
+            messages.each_ref().map(|m| m.id.to_string()).to_vec(),
+        )
+        .param("users", vec![sender, contact.user_id, 11])
+        .param("chat", chat.chat_id);
+        crate::analysis::with_cleanup(
+            check_threads(&graph, chat, contact, messages),
+            graph.graph.run(cleanup),
+        )
+        .await
+    }
+
+    async fn check_threads(
+        graph: &GraphStore,
+        chat: ChatNode,
+        contact: UserNode,
+        messages: [AnalyzedMessage; 2],
+    ) -> Result<()> {
+        use crate::analysis::models::RelationType;
+        use crate::commands::index::{tests::index_sample, IndexConfig};
+        use crate::commands::search::{find_contacts, find_conversation};
+
+        let before = graph.stats().await?;
+        graph.upsert_chat(&chat).await?;
+        graph.upsert_user(&contact).await?;
+        assert_eq!(graph.upsert_messages(&messages).await?, 2);
+        graph.upsert_message(&messages[1]).await?;
+        let ids = messages.each_ref().map(|message| message.id.to_string());
+        let logs = crate::test_support::capture_logs();
+        graph
+            .create_relation(&MessageRelation {
+                from_id: ids[0].clone(),
+                to_id: ids[1].clone(),
+                relation_type: RelationType::SimilarTo,
+                weight: 0.75,
+                properties: serde_json::json!({"topic": "planning"}),
+            })
+            .await?;
+        assert!(logs.text().contains(&format!(
+            "Created relation: {} -[SIMILAR_TO]-> {}",
+            ids[0], ids[1]
+        )));
+
+        let stats = graph.stats().await?;
+        assert_eq!(stats.user_count, before.user_count + 2);
+        assert_eq!(stats.chat_count, before.chat_count + 1);
+        assert_eq!(stats.message_count, before.message_count + 2);
+        assert_eq!(stats.relation_count, before.relation_count + 6);
+        let contacts = find_contacts(messages[0].sender_id, 1).await?;
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].user_id, contact.user_id);
+        assert_eq!(contacts[0].name, contact.name);
+        assert_eq!(contacts[0].message_count, 1);
+
+        let thread = find_conversation(&ids[1], 1).await?;
+        assert_eq!(thread.len(), 2);
+        for (actual, expected) in thread.iter().zip(&messages) {
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.timestamp, expected.timestamp);
+            assert_eq!(actual.sender_id, expected.sender_id);
+            assert_eq!(actual.chat_id, expected.chat_id);
+            assert_eq!(actual.text, expected.text);
+            assert_eq!(actual.topics, expected.topics);
+            assert_eq!(actual.reactions, expected.reactions);
+            assert_eq!(actual.sentiment, expected.sentiment);
+        }
+        let single = find_conversation(&ids[1], 0).await?;
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, messages[1].id);
+
+        // A partially populated message should still be retrievable.
+        graph
+            .graph
+            .run(
+                query("MATCH (m:Message {uuid: $id}) REMOVE m.timestamp")
+                    .param("id", ids[0].clone()),
+            )
+            .await?;
+        let partial = find_conversation(&ids[0], 0).await?;
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].id, messages[0].id);
+        assert_eq!(partial[0].text, messages[0].text);
+
+        let result = index_sample(&IndexConfig {
+            use_vector_db: false,
+            generate_embeddings: false,
+            ..Default::default()
+        })
+        .await?;
+        assert_eq!(result.graph_db_indexed, 2);
+        let mut summary = graph.graph.execute(query(
+            "MATCH (u:User {user_id: 11})-[:SENT]->(m:Message)-[:IN_CHAT]->(c:Chat {chat_id: -22})
+             RETURN u.message_count AS sent, c.participant_count AS participants, count(m) AS stored"
+        )).await?;
+        let row = summary.next().await?.expect("indexed group");
+        assert_eq!(row.get::<i64>("sent")?, 2);
+        assert_eq!(row.get::<i64>("participants")?, 1);
+        assert_eq!(row.get::<i64>("stored")?, 2);
+        Ok(())
     }
 
     #[test]

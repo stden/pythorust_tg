@@ -182,7 +182,7 @@ impl BotAnalytics {
                 let user_id: i64 = row.get("user_id")?;
                 let bot_name: String = row.get("bot_name")?;
                 let start_naive: NaiveDateTime = row.get("session_start")?;
-                let end_naive: Option<NaiveDateTime> = row.get("session_end");
+                let end_naive: Option<NaiveDateTime> = row.get("session_end")?;
 
                 let start = Utc.from_utc_datetime(&start_naive);
                 let end = end_naive.map(|e| Utc.from_utc_datetime(&e));
@@ -227,7 +227,7 @@ impl BotAnalytics {
                 let user_id: i64 = row.get("user_id")?;
                 let bot_name: String = row.get("bot_name")?;
                 let direction: String = row.get("direction")?;
-                let message_text: Option<String> = row.get("message_text");
+                let message_text: Option<String> = row.get("message_text")?;
                 let created_naive: NaiveDateTime = row.get("created_at")?;
                 let created_at = Utc.from_utc_datetime(&created_naive);
 
@@ -266,19 +266,18 @@ impl BotAnalytics {
 
         let rows: Vec<Row> = conn.exec(&sql, params).await?;
 
+        let first_messages = rows.into_iter().filter_map(|row| {
+            let bot_name = row.get::<String, _>("bot_name")?;
+            let user_id = row.get::<i64, _>("user_id")?;
+            let first = row.get::<NaiveDateTime, _>("first_message")?;
+            Some((bot_name, user_id, Utc.from_utc_datetime(&first)))
+        });
         let mut result: HashMap<String, HashMap<i64, DateTime<Utc>>> = HashMap::new();
-        for row in rows {
-            if let (Some(bot_name), Some(user_id), Some(first_naive)) = (
-                row.get::<String, _>("bot_name"),
-                row.get::<i64, _>("user_id"),
-                row.get::<NaiveDateTime, _>("first_message"),
-            ) {
-                let first_message = Utc.from_utc_datetime(&first_naive);
-                result
-                    .entry(bot_name)
-                    .or_default()
-                    .insert(user_id, first_message);
-            }
+        for (bot_name, user_id, first_message) in first_messages {
+            result
+                .entry(bot_name)
+                .or_default()
+                .insert(user_id, first_message);
         }
 
         Ok(result)
@@ -681,6 +680,184 @@ struct MessageRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offline_analytics() -> BotAnalytics {
+        BotAnalytics::new(Pool::new(mysql_async::Opts::default()))
+    }
+
+    fn message(user_id: i64, created_at: DateTime<Utc>) -> MessageRow {
+        MessageRow {
+            user_id,
+            created_at,
+            bot_name: "sales".into(),
+            direction: "incoming".into(),
+            message_text: Some("Hello".into()),
+        }
+    }
+
+    #[test]
+    fn test_compute_retention_counts_unique_returns_for_eligible_users_only() {
+        let start = Utc::now() - Duration::days(14);
+        let recent = start + Duration::days(11);
+        let first = HashMap::from([
+            (1, start),
+            (2, start),
+            (3, recent),
+            (4, recent),
+            (5, start - Duration::seconds(1)),
+        ]);
+        let day_one = message(1, start + Duration::days(1));
+        let repeat = message(1, day_one.created_at);
+        let day_seven = message(1, start + Duration::days(7));
+        let day_two = message(2, start + Duration::days(2));
+        let other_return = message(2, start + Duration::days(7));
+        let messages = HashMap::from([
+            (1, vec![&day_one, &repeat, &day_seven]),
+            (2, vec![&day_two, &other_return]),
+        ]);
+
+        let (d1, d7) = BotAnalytics::compute_retention(&messages, &first, start);
+        assert_eq!((d1.base, d1.returned, d1.rate), (4, 1, 25.0));
+        assert_eq!((d7.base, d7.returned, d7.rate), (2, 2, 100.0));
+    }
+
+    fn sample_metrics() -> BotMetrics {
+        let start = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let next_day = start + Duration::days(1);
+        let session = |id, user_id, time| SessionStats {
+            messages_in: 1,
+            messages_out: 1,
+            ..SessionStats::new(id, user_id, "sales".into(), time, None)
+        };
+        let sessions = [
+            SessionStats {
+                non_command_in: 1,
+                ..session(3, 10, next_day)
+            },
+            session(1, 10, start),
+            SessionStats {
+                messages_in: 2,
+                messages_out: 2,
+                non_command_in: 2,
+                phone_shared: true,
+                ..session(2, 20, start)
+            },
+            SessionStats {
+                messages_in: 2,
+                ..session(4, 10, next_day + Duration::hours(1))
+            },
+        ];
+        let new_user = message(10, start);
+        let follow_up = message(10, next_day);
+        let existing_user = message(20, start);
+        let messages = HashMap::from([
+            (10, vec![&new_user, &follow_up]),
+            (20, vec![&existing_user]),
+        ]);
+        let first = HashMap::from([(10, start), (20, start - Duration::days(1))]);
+        offline_analytics().build_metrics(&sessions, &messages, &first, start)
+    }
+
+    #[test]
+    fn test_build_metrics_distinguishes_sessions_from_users_and_engaged_from_total() {
+        let metrics = sample_metrics();
+        assert_eq!(
+            (
+                metrics.sessions,
+                metrics.engaged,
+                metrics.multi_turn,
+                metrics.converted
+            ),
+            (4, 2, 1, 1)
+        );
+        assert_eq!(metrics.engaged_rate, 50.0);
+        assert_eq!(metrics.multi_rate, 50.0);
+        assert_eq!(metrics.conversion_rate, 25.0);
+        assert_eq!(metrics.avg_user_messages, 1.5);
+        assert_eq!(metrics.avg_bot_messages, 1.25);
+        assert_eq!((metrics.new_users, metrics.active_users), (1, 2));
+        let daily: Vec<_> = metrics
+            .daily
+            .iter()
+            .map(|d| (d.date.to_string(), d.sessions, d.conversions))
+            .collect();
+        assert_eq!(
+            daily,
+            [
+                ("2024-01-01".to_string(), 2, 1),
+                ("2024-01-02".to_string(), 2, 0)
+            ]
+        );
+    }
+
+    fn empty_metrics() -> BotMetrics {
+        offline_analytics().build_metrics(&[], &HashMap::new(), &HashMap::new(), Utc::now())
+    }
+
+    #[test]
+    fn test_build_metrics_empty_window_has_zero_rates_and_averages() {
+        let metrics = empty_metrics();
+        assert!(metrics.daily.is_empty());
+        assert_eq!(metrics.conversion_rate, 0.0);
+        assert_eq!(metrics.engaged_rate, 0.0);
+        assert_eq!(metrics.multi_rate, 0.0);
+        assert_eq!(metrics.avg_user_messages, 0.0);
+        assert_eq!(metrics.avg_bot_messages, 0.0);
+        assert_eq!(metrics.retention_d1.rate, 0.0);
+        assert_eq!(metrics.retention_d7.rate, 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_render_markdown_writes_ordered_bot_sections_and_daily_rates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("reports/bots.md");
+        let bots = HashMap::from([
+            ("sales".into(), sample_metrics()),
+            ("idle".into(), empty_metrics()),
+        ]);
+        BotAnalytics::render_markdown(&bots, 14, &path).await?;
+        let report = fs::read_to_string(path).await?;
+        let (idle, sales) = report.split_once("## sales").unwrap();
+        assert!(idle.contains("## idle"));
+        assert!(!idle.contains("**Daily conversion**"));
+        assert!(sales.contains("| Multi-turn | 1 | 50.0% of engaged |"));
+        assert!(sales.contains("D1 100.0% (1/1), D7 0.0% (0/1)"));
+        assert!(sales.contains("| 2024-01-01 | 2 | 1 | 50.0% |"));
+        assert!(sales.contains("| 2024-01-02 | 2 | 0 | 0.0% |"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_render_markdown_handles_days_without_sessions_and_reports_write_errors(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut metrics = empty_metrics();
+        metrics.daily.push(DailyStats {
+            date: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            sessions: 0,
+            conversions: 0,
+        });
+        let bots = HashMap::from([("idle".into(), metrics)]);
+        let path = dir.path().join("idle.md");
+        BotAnalytics::render_markdown(&bots, 1, &path).await?;
+        assert!(fs::read_to_string(path)
+            .await?
+            .contains("| 2024-01-01 | 0 | 0 | 0.0% |"));
+        assert!(matches!(
+            BotAnalytics::render_markdown(&bots, 1, Path::new("")).await,
+            Err(Error::IoError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_contains_phone_distinguishes_short_ids_and_formatted_numbers() {
+        let analytics = offline_analytics();
+        assert!(!analytics.contains_phone(&None));
+        assert!(!analytics.contains_phone(&Some("Order 123456789".into())));
+        assert!(analytics.contains_phone(&Some("Call +1 (202) 555-0100".into())));
+        assert!(analytics.contains_phone(&Some("Order 123456, call +1 (202) 555-0100".into())));
+    }
 
     #[test]
     fn test_session_stats() {

@@ -42,10 +42,7 @@ impl GeminiClient {
             return Err(Error::InvalidArgument("GOOGLE_API_KEY пустой".to_string()));
         }
 
-        let http = Client::builder()
-            .user_agent("telegram_reader/0.1.0")
-            .build()
-            .map_err(|e| Error::InvalidArgument(format!("HTTP client error: {}", e)))?;
+        let http = super::build_http_client(Client::builder().user_agent("telegram_reader/0.1.0"))?;
 
         Ok(Self {
             http,
@@ -286,33 +283,9 @@ pub const GEMINI_MODELS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{isolated, truncated_endpoint};
     use httpmock::prelude::*;
     use serde_json::json;
-    use std::sync::{LazyLock, Mutex};
-
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = env::var(key).ok();
-            env::set_var(key, value);
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(value) => env::set_var(self.key, value),
-                None => env::remove_var(self.key),
-            }
-        }
-    }
 
     #[test]
     fn test_new_rejects_empty_key() {
@@ -322,11 +295,18 @@ mod tests {
 
     #[test]
     fn gemini_client_uses_base_url_from_env() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard::set("GEMINI_BASE_URL", "https://gemini.example.test/v1beta");
-
-        let client = GeminiClient::new("test_key", "model").unwrap();
-
+        if !isolated(&[
+            (
+                "GEMINI_BASE_URL",
+                Some("https://gemini.example.test/v1beta"),
+            ),
+            ("GOOGLE_API_KEY", Some("test_key")),
+        ]) {
+            return;
+        }
+        let client = GeminiClient::from_env().unwrap();
+        assert_eq!(client.api_key, "test_key");
+        assert_eq!(client.model, "gemini-2.0-flash");
         assert_eq!(client.base_url, "https://gemini.example.test/v1beta");
     }
 
@@ -342,6 +322,86 @@ mod tests {
         let mut client = GeminiClient::new("test_key", "gemini-2.0-flash").expect("client");
         client.base_url = server.base_url();
         client
+    }
+
+    #[tokio::test]
+    async fn test_sales_agent_uses_fallback_or_custom_prompt_with_context() -> Result<()> {
+        if !isolated(&[]) {
+            return Ok(());
+        }
+        std::fs::create_dir("prompts")?;
+        let server = MockServer::start_async().await;
+        let client = client(&server);
+        for (context, prompt) in [
+            ("", "Ты продавец-консультант."),
+            (
+                "returning buyer",
+                "Custom sales prompt\n\nКонтекст: returning buyer",
+            ),
+        ] {
+            if !context.is_empty() {
+                std::fs::write("prompts/sales_agent.md", "Custom sales prompt")?;
+            }
+            let mock = server.mock(|when, then| {
+                when.method(POST).json_body_includes(
+                    json!({"systemInstruction": {"parts":[{"text": prompt}]}}).to_string(),
+                );
+                then.status(200).json_body(
+                    json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}),
+                );
+            });
+            assert_eq!(client.sales_agent_response("hello", context).await?, "ok");
+            mock.assert_calls(1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_chat_and_vision_reject_missing_or_non_text_content() {
+        for (body, expected) in [
+            (json!({}), "response:"),
+            (
+                json!({"candidates":[{"content":{"role":"model","parts":[
+                    {"inline_data":{"mimeType":"image/png","data":"QQ=="}}
+                ]}}]}),
+                "Empty response from Gemini",
+            ),
+        ] {
+            let server = MockServer::start_async().await;
+            server.mock(|when, then| {
+                when.method(POST);
+                then.status(200).json_body(body);
+            });
+            let client = client(&server);
+            for result in [
+                client.chat("hi").await,
+                client
+                    .analyze_image(b"image", "describe", "image/png")
+                    .await,
+            ] {
+                assert!(result.unwrap_err().to_string().contains(expected));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_and_vision_distinguish_bad_url_from_truncated_body() -> Result<()> {
+        let mut client = GeminiClient::new("test_key", "test_model")?;
+        for (url, expected) in [
+            ("invalid".to_owned(), "Gemini request failed"),
+            (truncated_endpoint(2).await?, "Failed to read response"),
+        ] {
+            client.base_url = url;
+            for result in [
+                client.chat("hi").await,
+                client
+                    .analyze_image(b"image", "describe", "image/png")
+                    .await,
+            ] {
+                assert!(result.unwrap_err().to_string().contains(expected));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -496,11 +556,9 @@ mod tests {
 
     #[test]
     fn gemini_client_stores_base_url() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard::set(
-            "GEMINI_BASE_URL",
-            "https://generativelanguage.googleapis.com/v1beta",
-        );
+        if !isolated(&[("GEMINI_BASE_URL", None)]) {
+            return;
+        }
         let client = GeminiClient::new("key", "model").unwrap();
         assert_eq!(
             client.base_url,

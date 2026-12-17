@@ -58,57 +58,34 @@ pub async fn run(args: LinearArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::isolated;
     use httpmock::prelude::*;
-
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, original }
-        }
-
-        fn remove(key: &'static str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(val) => std::env::set_var(self.key, val),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
+    use serde_json::json;
 
     #[tokio::test]
     async fn run_clamps_priority_and_trims_labels() {
         let server = MockServer::start_async().await;
-        let _url_guard = EnvGuard::set("LINEAR_API_URL", &server.url("/graphql"));
 
         let team_mock = server.mock(|when, then| {
-            when.method(POST).path("/graphql").is_true(|req| {
-                let body = String::from_utf8_lossy(req.body().as_ref());
-                body.contains("query TeamId")
-            });
-            then.status(200).json_body(serde_json::json!({
+            when.method(POST)
+                .path("/graphql")
+                .header("Authorization", "test-key")
+                .json_body_includes(r#"{"variables":{"key":"APP"}}"#);
+            then.status(200).json_body(json!({
                 "data": { "team": { "id": "team-123", "key": "APP" } }
             }));
         });
 
         let issue_mock = server.mock(|when, then| {
             when.method(POST).path("/graphql").is_true(|req| {
-                let body = String::from_utf8_lossy(req.body().as_ref());
-                body.contains("mutation IssueCreate")
+                let body: serde_json::Value = serde_json::from_slice(req.body().as_ref()).unwrap();
+                body["variables"]["input"]
+                    == json!({
+                        "teamId": "team-123", "title": "Title", "description": "desc",
+                        "priority": 4, "labelIds": ["l1"], "projectId": "project-1"
+                    })
             });
-            then.status(200).json_body(serde_json::json!({
+            then.status(200).json_body(json!({
                 "data": {
                     "issueCreate": {
                         "success": true,
@@ -123,9 +100,19 @@ mod tests {
             }));
         });
 
+        if !isolated(&[
+            ("LINEAR_API_URL", Some(&server.url("/graphql"))),
+            ("LINEAR_TEAM_KEY", Some("APP")),
+            ("LINEAR_PROJECT_ID", Some("project-1")),
+        ]) {
+            team_mock.assert_calls(1);
+            issue_mock.assert_calls(1);
+            return;
+        }
+
         run(LinearArgs {
             api_key: Some("test-key".into()),
-            team: Some("APP".into()),
+            team: None,
             title: "Title".into(),
             description: Some("desc   ".into()),
             project: None,
@@ -135,14 +122,16 @@ mod tests {
         })
         .await
         .expect("run");
-
-        team_mock.assert_calls(1);
-        issue_mock.assert_calls(1);
     }
 
     #[tokio::test]
     async fn run_errors_when_team_missing() {
-        let _team_guard = EnvGuard::remove("LINEAR_TEAM_KEY");
+        if !isolated(&[
+            ("LINEAR_TEAM_KEY", None),
+            ("LINEAR_API_URL", Some("invalid")),
+        ]) {
+            return;
+        }
 
         let err = run(LinearArgs {
             api_key: Some("key".into()),

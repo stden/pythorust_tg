@@ -7,6 +7,54 @@
 | Sales Bot (Rust) | `src/bin/bots/sales_bot.rs` | Rust bot with MySQL logging and A/B prompt variants |
 | Credit Expert Bot (Rust) | `src/bin/bots/credit_expert_bot.rs` | Rust bot with MySQL dialog storage |
 
+## Python coverage
+
+Run the offline suite from the repository root with the locked dependencies.
+
+```bash
+uv sync --frozen --no-install-project --dev
+uv run --no-sync python -m pytest --cov --cov-report=term-missing -q
+```
+
+The check requires 100% statement and branch coverage across the Python application, including the root scripts, `chat_analysis`, `integrations` and the package shim under `python/telegram_reader`. It exercises the script entry points and missing dependencies. Tests replace external services and the missing legacy Telegram helpers with local fixtures. The Rust suite exercises the native PyO3 module.
+
+## Rust library coverage
+
+Run a single pass over the library for local development. The PyO3 tests embed Python, so the build needs Python 3.11 or newer and its development library. Maturin enables the extension-module feature separately when building wheels.
+
+```bash
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked
+cargo llvm-cov --locked --lib
+```
+
+The command tests use in-memory Telegram dialogs, temporary SQLite sessions and local HTTP mocks. They require no Telegram account or provider keys. Tests that change the working directory or service settings run in a subprocess so parallel tests can keep their own configuration.
+
+The following database tests are optional. If their prerequisites are missing, the tests return early and the coverage report will be lower.
+
+| Database | How to enable the tests |
+|---|---|
+| MariaDB | On Linux, put `mariadbd` and `mariadb-install-db` on `PATH`. Each fixture starts a new server on a private Unix socket with TCP disabled. Set `TEST_MARIADB=0` to skip these fixtures. |
+| Neo4j | Set `TEST_NEO4J_URI` to a disposable local Bolt server such as `bolt://127.0.0.1:7687`. The client uses `neo4j` and password `test`. |
+| Qdrant | Set `TEST_QDRANT_URL` to a disposable local gRPC endpoint such as `http://127.0.0.1:6334`. Start with no `telegram_messages` collection. |
+
+Use fresh, dedicated Neo4j and Qdrant instances bound to loopback. The tests create schema objects, insert fixture data and delete fixture records or collections. Run one suite at a time against the same instances.
+
+### Full coverage check
+
+The CI coverage job starts disposable Neo4j and Qdrant services and installs the MariaDB tools. It runs the same script shown below.
+
+With all three prerequisites above available, run the Linux coverage check from the repository root. Replace the example ports with those of your disposable servers.
+
+```bash
+export TEST_NEO4J_URI=bolt://127.0.0.1:7687
+export TEST_QDRANT_URL=http://127.0.0.1:6334
+./scripts/coverage.sh
+cargo llvm-cov report --html
+```
+
+The script starts a fresh library profile without database fixtures, runs the Qdrant search test without Neo4j, then runs the full library suite with all databases. The final report combines those runs and fails if any lines or functions are uncovered. LLVM also reports region coverage separately. This check covers the Rust library, including the PyO3 bindings and instrumented test code. It does not measure standalone binaries or Python scripts.
+
 ## Dialog sources for testing
 ```
 chats/

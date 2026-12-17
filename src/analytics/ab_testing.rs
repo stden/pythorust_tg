@@ -134,23 +134,26 @@ impl ABTestManager {
     /// Choose a variant using weighted random selection.
     fn choose_variant(&self) -> &PromptVariant {
         let total_weight: f64 = self.variants.iter().map(|v| v.weight).sum();
-        let mut pick = rand::rng().random_range(0.0..total_weight);
+        self.variant_at_weight(rand::rng().random_range(0.0..total_weight))
+    }
 
-        for variant in &self.variants {
+    fn variant_at_weight(&self, mut pick: f64) -> &PromptVariant {
+        // The last variant receives the remainder, including any rounding error.
+        let (last, preceding) = self.variants.split_last().expect("variants not empty");
+        for variant in preceding {
             pick -= variant.weight;
             if pick <= 0.0 {
                 return variant;
             }
         }
-
-        self.variants.last().expect("variants not empty")
+        last
     }
 
     /// Fetch saved variant name for a session/user if present.
     async fn fetch_assigned_variant(
         &self,
         session_id: Option<i64>,
-        user_id: Option<i64>,
+        user_id: i64,
     ) -> Result<Option<String>> {
         let mut conn = self.pool.get_conn().await?;
 
@@ -166,11 +169,8 @@ impl ABTestManager {
             sql.push_str(" AND session_id = ?");
             params.push(sid.into());
         }
-        if let Some(uid) = user_id {
-            sql.push_str(" AND user_id = ?");
-            params.push(uid.into());
-        }
-        sql.push_str(" ORDER BY assigned_at DESC LIMIT 1");
+        sql.push_str(" AND user_id = ? ORDER BY assigned_at DESC LIMIT 1");
+        params.push(user_id.into());
 
         let result: Option<String> = conn.exec_first(&sql, params).await?;
         Ok(result)
@@ -191,10 +191,7 @@ impl ABTestManager {
         session_id: Option<i64>,
     ) -> Result<PromptVariant> {
         // Check existing assignment
-        if let Some(existing) = self
-            .fetch_assigned_variant(session_id, Some(user_id))
-            .await?
-        {
+        if let Some(existing) = self.fetch_assigned_variant(session_id, user_id).await? {
             return Ok(self.variant_by_name(&existing)?.clone());
         }
 
@@ -414,11 +411,8 @@ pub async fn fetch_ab_metrics(
         .into_iter()
         .map(|(variant, sessions, conversions, value_sum, with_value)| {
             let conversions = conversions.unwrap_or(0);
-            let conversion_rate = if sessions > 0 {
-                (conversions as f64 / sessions as f64) * 100.0
-            } else {
-                0.0
-            };
+            // COUNT(*) is positive for every variant returned by GROUP BY.
+            let conversion_rate = (conversions as f64 / sessions as f64) * 100.0;
             let avg_conversion_value = with_value.and_then(|wv| {
                 if wv > 0 {
                     value_sum.map(|vs| vs as f64 / wv as f64)
@@ -525,96 +519,94 @@ mod tests {
         assert!(variant.description.is_empty());
     }
 
-    #[test]
-    fn test_detect_conversion_phone() {
-        let phone_regex = Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").unwrap();
-
-        // Simple struct for testing
-        struct TestManager {
-            phone_regex: Regex,
+    // Build directly because the public constructor initializes the database schema.
+    fn offline_manager() -> ABTestManager {
+        ABTestManager {
+            pool: Pool::new(mysql_async::Opts::default()),
+            bot_name: "sales".into(),
+            experiment_name: "greeting".into(),
+            variants: vec![
+                PromptVariant::new("control", "Hello"),
+                PromptVariant::new("paused", "Hi").with_weight(0.0),
+            ],
+            phone_regex: Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").unwrap(),
         }
+    }
 
-        impl TestManager {
-            fn detect_conversion(&self, text: &str) -> Option<&'static str> {
-                if self.phone_regex.is_match(text) {
-                    return Some("phone_shared");
-                }
-                None
-            }
-        }
-
-        let tm = TestManager { phone_regex };
-        assert_eq!(
-            tm.detect_conversion("+0 000 000 00 00"),
-            Some("phone_shared")
-        );
-        assert_eq!(tm.detect_conversion("00000000000"), Some("phone_shared"));
-        assert_eq!(tm.detect_conversion("hello"), None);
+    #[tokio::test]
+    async fn test_new_rejects_empty_variants_before_schema_setup() {
+        let pool = Pool::new(mysql_async::Opts::default());
+        let result = ABTestManager::new(pool, "sales", "greeting", vec![]).await;
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
     }
 
     #[test]
-    fn test_detect_conversion_purchase_intent() {
-        let phone_regex = Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").unwrap();
+    fn test_variant_weight_boundaries_skip_paused_variants() {
+        let mut manager = offline_manager();
+        manager
+            .variants
+            .push(PromptVariant::new("new", "Welcome").with_weight(2.0));
+        assert_eq!(manager.variant_at_weight(0.0).name, "control");
+        assert_eq!(manager.variant_at_weight(1.0).name, "control");
+        assert_eq!(manager.variant_at_weight(1.0 + f64::EPSILON).name, "new");
+        assert_eq!(manager.variant_at_weight(2.5).name, "new");
+    }
 
-        struct TestManager {
-            phone_regex: Regex,
+    #[test]
+    fn test_variant_selection_keeps_paused_variants_available_for_existing_sessions() {
+        let manager = offline_manager();
+        assert_eq!(manager.choose_variant().name, "control");
+        assert_eq!(manager.variant_by_name("paused").unwrap().prompt, "Hi");
+        assert!(matches!(
+            manager.variant_by_name("removed"),
+            Err(Error::InvalidArgument(message)) if message.contains("removed")
+        ));
+    }
+
+    #[test]
+    fn test_detect_conversion_prefers_phone_then_purchase_over_checkout() {
+        let manager = offline_manager();
+        for (text, reason) in [
+            ("00000000000", "phone_shared"),
+            ("Беру, звоните +0 (000) 000-00-00", "phone_shared"),
+            ("Покупаю это", "purchase_intent"),
+            ("ГОТОВ КУПИТЬ!", "purchase_intent"),
+            ("Давайте оформим, адрес пришлю", "purchase_intent"),
+            ("Давай самовывоз", "checkout_details"),
+            ("Как оформить? Доставка есть?", "checkout_details"),
+        ] {
+            assert_eq!(manager.detect_conversion(text), Some(reason), "{text}");
         }
+    }
 
-        impl TestManager {
-            fn detect_conversion(&self, text: &str) -> Option<&'static str> {
-                if text.is_empty() {
-                    return None;
-                }
-
-                if self.phone_regex.is_match(text) {
-                    return Some("phone_shared");
-                }
-
-                let normalized = text.to_lowercase();
-                let intent_keywords = ["беру", "покупаю", "оформляем", "оплачиваю", "готов купить"];
-
-                for kw in &intent_keywords {
-                    if normalized.contains(kw) {
-                        return Some("purchase_intent");
-                    }
-                }
-
-                None
-            }
+    #[test]
+    fn test_detect_conversion_ignores_short_numbers_and_incomplete_intents() {
+        let manager = offline_manager();
+        for text in [
+            "",
+            "привет",
+            "Заказ 123456789",
+            "Доставка есть?",
+            "Давай обсудим",
+        ] {
+            assert_eq!(manager.detect_conversion(text), None, "{text}");
         }
+    }
 
-        let tm = TestManager { phone_regex };
-        assert_eq!(tm.detect_conversion("Беру"), Some("purchase_intent"));
-        assert_eq!(tm.detect_conversion("покупаю это"), Some("purchase_intent"));
+    #[tokio::test]
+    async fn test_detect_and_mark_conversion_without_session_still_returns_reason() -> Result<()> {
+        let manager = offline_manager();
         assert_eq!(
-            tm.detect_conversion("Готов купить!"),
+            manager.detect_and_mark_conversion(None, "Беру").await?,
             Some("purchase_intent")
         );
-        assert_eq!(tm.detect_conversion("привет"), None);
-    }
-
-    #[test]
-    fn test_detect_conversion_empty_text() {
-        let phone_regex = Regex::new(r"(?:\+?\d[\d\s\-\(\)]{8,}\d)").unwrap();
-
-        struct TestManager {
-            phone_regex: Regex,
-        }
-
-        impl TestManager {
-            fn detect_conversion(&self, text: &str) -> Option<&'static str> {
-                if text.is_empty() {
-                    return None;
-                }
-                if self.phone_regex.is_match(text) {
-                    return Some("phone_shared");
-                }
-                None
-            }
-        }
-
-        let tm = TestManager { phone_regex };
-        assert_eq!(tm.detect_conversion(""), None);
+        assert_eq!(
+            manager
+                .detect_and_mark_conversion(Some(42), "привет")
+                .await?,
+            None
+        );
+        manager.close_assignment(None).await
     }
 
     #[test]

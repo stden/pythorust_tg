@@ -129,10 +129,20 @@ mod tests {
     }
 
     #[test]
-    fn test_prompts_dir_returns_path() {
-        let dir = prompts_dir();
-        // Should return some path, even if fallback
-        assert!(!dir.as_os_str().is_empty());
+    fn test_prompts_dir_fallback_and_nearest_directory_precedence() -> Result<()> {
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        std::fs::create_dir_all("project/src/bin")?;
+        std::env::set_current_dir("project/src/bin")?;
+        assert_eq!(prompts_dir(), PathBuf::from("prompts"));
+        assert!(Prompt::Calculator.load().is_err());
+        for dir in ["../../prompts", "../prompts", "prompts"] {
+            std::fs::create_dir(dir)?;
+            std::fs::write(PathBuf::from(dir).join("calculator.md"), dir)?;
+            assert_eq!(Prompt::Calculator.load()?, dir);
+        }
+        Ok(())
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //!
 //! Equivalent to Python's autoanswer.py
 
+use super::delivery::Delivery;
 use crate::error::{Error, Result};
+use crate::history::ChatHistory;
 use crate::session::{get_client, SessionLock};
 use async_openai::{
     config::OpenAIConfig,
@@ -35,7 +37,16 @@ pub async fn run(model: &str) -> Result<()> {
 
     // Connect to Telegram
     let client = get_client().await?;
+    run_until(&client, &openai_client, model, signal::ctrl_c()).await
+}
 
+async fn run_until(
+    client: &grammers_client::Client,
+    openai_client: &OpenAIClient<OpenAIConfig>,
+    model: &str,
+    shutdown: impl std::future::Future,
+) -> Result<()> {
+    tokio::pin!(shutdown);
     println!("Бот запущен. Ожидаю сообщения...");
     println!("Нажмите Ctrl+C для остановки.");
 
@@ -48,71 +59,63 @@ pub async fn run(model: &str) -> Result<()> {
 
     loop {
         tokio::select! {
-            _ = signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 println!("\nОстанавливаю бота...");
                 break;
             }
             _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
-                // Poll for new messages in all dialogs
-                // This is a simplified approach - real implementation would use update streaming
-                let mut dialogs = client.iter_dialogs();
-
-                while let Some(dialog) = dialogs.next().await.transpose() {
-                    if let Ok(dialog) = dialog {
-                        let chat = &dialog.peer;
-                        let reference = match crate::chat::peer_ref(chat).await {
-                            Ok(reference) => reference,
-                            Err(error) => {
-                                eprintln!("Не удалось получить ссылку на чат {:?}: {}", chat.id(), error);
-                                continue;
-                            }
-                        };
-                        let mut messages = client.iter_messages(reference);
-
-                        if let Some(Ok(msg)) = messages.next().await.transpose() {
-                            // Check if this is a new message we haven't seen
-                            let msg_id = msg.id();
-                            if let Some(last_id) = last_seen_id {
-                                if msg_id <= last_id {
-                                    continue;
-                                }
-                            }
-
-                            // Skip outgoing messages
-                            if msg.outgoing() {
-                                last_seen_id = Some(msg_id);
-                                continue;
-                            }
-
-                            let user_message = msg.text().trim().to_string();
-                            if user_message.is_empty() {
-                                last_seen_id = Some(msg_id);
-                                continue;
-                            }
-
-                            println!("Получено сообщение: {}", user_message);
-                            last_seen_id = Some(msg_id);
-
-                            // Generate AI response
-                            match generate_response(&openai_client, model, &user_message).await {
-                                Ok(response) => {
-                                    if let Err(e) = msg.reply(response).await {
-                                        eprintln!("Ошибка при отправке ответа: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("Ошибка при генерации ответа: {}", e);
-                                }
-                            }
-                            break; // Process one message per cycle
-                        }
-                    }
-                }
+                poll_reply(client, openai_client, model, &mut last_seen_id).await;
             }
         }
     }
 
     Ok(())
+}
+
+// Handle at most one incoming text per polling cycle.
+async fn poll_reply(
+    client: &grammers_client::Client,
+    openai_client: &OpenAIClient<OpenAIConfig>,
+    model: &str,
+    last_seen_id: &mut Option<i32>,
+) {
+    let mut dialogs = client.dialog_history();
+    while let Some(dialog) = dialogs.next().await.transpose() {
+        let Ok(dialog) = dialog else { continue };
+        let reference = match crate::chat::peer_ref(&dialog.peer).await {
+            Ok(reference) => reference,
+            Err(error) => {
+                eprintln!(
+                    "Не удалось получить ссылку на чат {:?}: {}",
+                    dialog.peer.id(),
+                    error
+                );
+                continue;
+            }
+        };
+        let mut messages = client.message_history(reference);
+        let Ok(Some(msg)) = messages.next().await else {
+            continue;
+        };
+        if last_seen_id.is_some_and(|last| msg.id() <= last) {
+            continue;
+        }
+        *last_seen_id = Some(msg.id());
+        let text = msg.text().trim();
+        if msg.outgoing() || text.is_empty() {
+            continue;
+        }
+        println!("Получено сообщение: {}", text);
+        match generate_response(openai_client, model, text).await {
+            Ok(response) => {
+                if let Err(e) = Delivery::Reply(&msg, &response).send(client).await {
+                    eprintln!("Ошибка при отправке ответа: {}", e);
+                }
+            }
+            Err(e) => eprintln!("Ошибка при генерации ответа: {}", e),
+        }
+        break;
+    }
 }
 
 fn build_chat_completion_request(model: &str, user_message: &str) -> CreateChatCompletionRequest {
@@ -161,6 +164,166 @@ async fn generate_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{commands::delivery::capture_replies, history::fixture, test_support::isolated};
+    use httpmock::prelude::*;
+    use serde_json::json;
+
+    fn openai(server: &MockServer) -> OpenAIClient<OpenAIConfig> {
+        OpenAIClient::with_config(
+            OpenAIConfig::new()
+                .with_api_base(server.base_url())
+                .with_api_key("test-key")
+                .with_org_id("")
+                .with_project_id(""),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_run_requires_api_key() {
+        if isolated(&[("OPENAI_API_KEY", None)]) {
+            assert!(
+                matches!(run("test").await, Err(Error::InvalidArgument(s)) if s.contains("OPENAI_API_KEY"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_requires_telegram_session() {
+        if isolated(&[
+            ("OPENAI_API_KEY", Some("test")),
+            ("TELEGRAM_LOCK_FILE", None),
+        ]) {
+            assert!(matches!(run("test").await, Err(Error::SessionNotFound(_))));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cancelling_the_bot_releases_the_session_lock() -> Result<()> {
+        if let Some(output) = crate::test_support::isolated_output(&[
+            ("OPENAI_API_KEY", Some("test")),
+            ("OPENAI_BASE_URL", Some("http://127.0.0.1:0")),
+        ]) {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Бот запущен"));
+            return Ok(());
+        }
+        drop(crate::session::create_session().await?);
+        let mut history = fixture::sample().await;
+        history.dialogs.clear();
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture::with_history(history, run("test")),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        let _lock = SessionLock::acquire()?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_polling_stops_cleanly_without_requesting_answers_to_own_messages() -> Result<()> {
+        let server = MockServer::start();
+        let requests = server.mock(|when, then| {
+            when.method(POST);
+            then.status(400);
+        });
+        let mut history = fixture::sample().await;
+        history.messages.retain(|msg| msg.outgoing());
+        let client = history.client.clone();
+        let ai = openai(&server);
+        let stop = tokio::time::sleep(std::time::Duration::from_secs(5));
+        fixture::with_history(history, run_until(&client, &ai, "test", stop)).await?;
+        requests.assert_calls(0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_poll_reply_trims_answer_and_skips_messages_already_seen() {
+        let mut history = fixture::sample().await;
+        let client = history.client.clone();
+        history.dialogs.insert(0, fixture::uncached_dialog(&client));
+        let server = MockServer::start_async().await;
+        let completion = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .header("Authorization", "Bearer test-key")
+                .json_body_includes(
+                    json!({
+                        "model": "test",
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+                            {"role": "user", "content": history.messages[0].text()}
+                        ]
+                    })
+                    .to_string(),
+                );
+            then.status(200).json_body(json!({
+                "id": "test-1", "model": "test", "created": 1, "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role":"assistant", "content":"  Answer  "}}]
+            }));
+        });
+        let empty = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("Release notes");
+            then.status(200).json_body(json!({
+                "id": "test-2", "model": "test", "created": 2, "object": "chat.completion",
+                "choices": []
+            }));
+        });
+        let ai = openai(&server);
+        // A failed reply to message 6 must not block processing of message 7.
+        let replies = fixture::with_history(
+            history,
+            capture_replies(Some(6), async {
+                let mut last = None;
+                poll_reply(&client, &ai, "test", &mut last).await;
+                assert_eq!(last, Some(6));
+                poll_reply(&client, &ai, "test", &mut last).await;
+                assert_eq!(last, Some(7));
+                poll_reply(&client, &ai, "test", &mut last).await;
+            }),
+        )
+        .await;
+        assert_eq!(
+            replies,
+            [
+                (6, "Answer".to_string()),
+                (7, "Не удалось сгенерировать ответ.".to_string())
+            ]
+        );
+        completion.assert_calls(1);
+        empty.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn test_poll_reply_skips_outgoing_and_media_only_messages_and_handles_api_errors() {
+        let mut history = fixture::sample().await;
+        history.dialogs.swap(0, 1);
+        history.messages.retain(|m| matches!(m.id(), 2 | 5 | 7));
+        let client = history.client.clone();
+        let server = MockServer::start_async().await;
+        let rejected = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("Release notes");
+            then.status(400).json_body(
+                json!({"error":{"message":"bad request","type":"invalid_request_error"}}),
+            );
+        });
+        let ai = openai(&server);
+        let replies = fixture::with_history(
+            history,
+            capture_replies(None, async {
+                let mut last = None;
+                poll_reply(&client, &ai, "test", &mut last).await;
+                assert_eq!(last, Some(7));
+                poll_reply(&client, &ai, "test", &mut last).await;
+            }),
+        )
+        .await;
+        assert!(replies.is_empty());
+        rejected.assert_calls(1);
+    }
 
     #[test]
     fn build_chat_completion_request_includes_system_and_user_messages() {
@@ -168,26 +331,12 @@ mod tests {
 
         assert_eq!(request.model, "gpt-4o-mini");
         assert_eq!(request.temperature, Some(0.7));
-        assert_eq!(request.messages.len(), 2);
-
-        match &request.messages[0] {
-            ChatCompletionRequestMessage::System(message) => {
-                let ChatCompletionRequestSystemMessageContent::Text(text) = &message.content else {
-                    panic!("expected system text content");
-                };
-                assert_eq!(text, SYSTEM_INSTRUCTIONS);
-            }
-            _ => panic!("expected system message"),
-        }
-
-        match &request.messages[1] {
-            ChatCompletionRequestMessage::User(message) => {
-                let ChatCompletionRequestUserMessageContent::Text(text) = &message.content else {
-                    panic!("expected user text content");
-                };
-                assert_eq!(text, "Hello");
-            }
-            _ => panic!("expected user message"),
-        }
+        assert_eq!(
+            serde_json::to_value(request.messages).unwrap(),
+            json!([
+                {"role":"system", "content":SYSTEM_INSTRUCTIONS},
+                {"role":"user", "content":"Hello"}
+            ])
+        );
     }
 }

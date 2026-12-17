@@ -84,15 +84,13 @@ impl EntityExtractor {
         }
 
         // Build simple co-occurrence relations between neighboring entities
-        for pair in entities.windows(2) {
-            if let [a, b] = pair {
-                relations.push(Relation {
-                    from: a.normalized.clone(),
-                    to: b.normalized.clone(),
-                    relation_type: "co_occurs".to_string(),
-                    weight: 1.0,
-                });
-            }
+        for [a, b] in entities.array_windows() {
+            relations.push(Relation {
+                from: a.normalized.clone(),
+                to: b.normalized.clone(),
+                relation_type: "co_occurs".to_string(),
+                weight: 1.0,
+            });
         }
 
         (entities, relations)
@@ -187,11 +185,13 @@ mod tests {
     fn ignores_short_tokens() {
         let extractor = EntityExtractor::new();
         let chunk = Chunk::new("A B C ab AB is OK".to_string(), 0, 7, "test");
-        let (entities, _) = extractor.extract(&chunk);
-
-        // Tokens shorter than 3 chars should be ignored
-        assert!(!entities.iter().any(|e| e.name == "A"));
-        assert!(!entities.iter().any(|e| e.name == "AB"));
+        let (entities, relations) = extractor.extract(&chunk);
+        assert!(entities.is_empty());
+        assert!(relations.is_empty());
+        let mixed = Chunk::new("A AB ABC".to_string(), 0, 3, "test");
+        let (entities, _) = extractor.extract(&mixed);
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].name, "ABC");
     }
 
     #[test]

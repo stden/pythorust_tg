@@ -57,6 +57,10 @@ pub fn mode_from_str(value: &str) -> RetrievalMode {
 /// Load messages from MySQL with the same filters as the Python script.
 pub async fn load_messages(limit: usize) -> Result<Vec<RagMessage>> {
     let pool = mysql_pool_from_env()?;
+    load_messages_from_pool(&pool, limit).await
+}
+
+async fn load_messages_from_pool(pool: &Pool, limit: usize) -> Result<Vec<RagMessage>> {
     let mut conn = pool
         .get_conn()
         .await
@@ -287,33 +291,12 @@ fn mysql_pool_from_env() -> Result<Pool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::test_support::isolated;
 
     fn naive_timestamp(secs: i64) -> NaiveDateTime {
         chrono::DateTime::from_timestamp(secs, 0)
             .expect("invalid timestamp")
             .naive_utc()
-    }
-
-    struct OpenAiKeyGuard {
-        original: Option<String>,
-    }
-
-    impl OpenAiKeyGuard {
-        fn clear() -> Self {
-            let original = env::var("OPENAI_API_KEY").ok();
-            env::remove_var("OPENAI_API_KEY");
-            Self { original }
-        }
-    }
-
-    impl Drop for OpenAiKeyGuard {
-        fn drop(&mut self) {
-            match self.original.take() {
-                Some(val) => env::set_var("OPENAI_API_KEY", val),
-                None => env::remove_var("OPENAI_API_KEY"),
-            }
-        }
     }
 
     #[test]
@@ -449,7 +432,9 @@ mod tests {
 
     #[tokio::test]
     async fn build_retriever_indexes_messages_and_allows_retrieval() {
-        let _guard = OpenAiKeyGuard::clear();
+        if !isolated(&[("OPENAI_API_KEY", None)]) {
+            return;
+        }
 
         let messages = vec![
             sample_message(
@@ -464,8 +449,10 @@ mod tests {
             ),
         ];
 
+        let logs = crate::test_support::capture_logs();
         let retriever = build_retriever(&messages, 1).await.unwrap();
         assert!(retriever.len() >= 2);
+        assert!(logs.text().contains("Indexed batch 2 (1 docs)"));
 
         let results = retriever
             .retrieve("Rust bots", 2, RetrievalMode::VectorOnly)
@@ -477,8 +464,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_retriever_continues_after_provider_returns_no_embeddings() -> Result<()> {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        if !isolated(&[("OPENAI_API_KEY", Some("test"))]) {
+            return Ok(());
+        }
+        let server = MockServer::start_async().await;
+        std::env::set_var("OPENAI_BASE_URL", server.url("/v1"));
+        let mock_batch = |input: &str, data: serde_json::Value| {
+            server.mock(|when, then| {
+                when.method(POST)
+                    .path("/v1/embeddings")
+                    .body_includes(input);
+                then.status(200).json_body(json!({
+                    "model": "text-embedding-3-small", "object": "list", "data": data,
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1}
+                }));
+            })
+        };
+        let empty = mock_batch("First document", json!([]));
+        let valid = mock_batch(
+            "Second document",
+            json!([{"object": "embedding", "index": 0, "embedding": [0.1, 0.9]}]),
+        );
+        let messages = [
+            sample_message(1, "Alice", "First document"),
+            sample_message(2, "Bob", "Second document"),
+        ];
+        let logs = crate::test_support::capture_logs();
+        let retriever = build_retriever(&messages, 1).await?;
+        empty.assert_calls(1);
+        valid.assert_calls(1);
+        assert_eq!(retriever.len(), 1);
+        assert!(logs.text().contains("Batch 1 added no new chunks"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn build_retriever_returns_empty_for_no_messages() {
-        let _guard = OpenAiKeyGuard::clear();
+        if !isolated(&[("OPENAI_API_KEY", None)]) {
+            return;
+        }
 
         let retriever = build_retriever(&[], 4).await.unwrap();
         assert_eq!(retriever.len(), 0);
@@ -488,5 +516,91 @@ mod tests {
             .await
             .unwrap();
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_load_messages_requires_mysql_credentials_before_connecting() {
+        if !isolated(&[
+            ("MYSQL_PORT", None),
+            ("MYSQL_USER", None),
+            ("MYSQL_PASSWORD", None),
+        ]) {
+            return;
+        }
+        let err = load_messages(1).await.unwrap_err();
+        assert_eq!(err.to_string(), "MYSQL_USER not set");
+    }
+
+    #[tokio::test]
+    async fn test_mysql_pool_accepts_credentials_with_default_host_and_port() -> Result<()> {
+        if isolated(&[
+            ("MYSQL_HOST", None),
+            ("MYSQL_PORT", None),
+            ("MYSQL_DATABASE", None),
+            ("MYSQL_USER", Some("reader")),
+            ("MYSQL_PASSWORD", Some("fake")),
+        ]) {
+            mysql_pool_from_env()?.disconnect().await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_load_messages_orders_filters_and_decodes_mariadb_rows() -> Result<()> {
+        use crate::analytics::database_tests::Database;
+
+        if !Database::available() {
+            return Ok(());
+        }
+        let (_db, pool) = Database::start().await?;
+        let err = load_messages_from_pool(&pool, 1).await.unwrap_err();
+        assert_eq!(err.to_string(), "failed to fetch messages from MySQL");
+
+        let mut conn = pool.get_conn().await?;
+        conn.query_drop(
+            r#"CREATE TABLE telegram_chats (id BIGINT PRIMARY KEY, title VARCHAR(255));
+            CREATE TABLE telegram_messages (
+                id BIGINT, chat_id BIGINT, sender_name VARCHAR(255), message_text TEXT,
+                date DATETIME, reactions_count INT, reactions_json TEXT,
+                views INT, forwards INT, reply_to_msg_id BIGINT
+            );
+            INSERT INTO telegram_chats VALUES (11, 'Rust group');
+            INSERT INTO telegram_messages VALUES
+              (1, 11, 'Ada', '  A question about Telegram  ', '2025-01-02', 8, '[1]', 9, 3, 5),
+              (2, 11, NULL, 'An older post with equal reactions', '2025-01-01', 8, NULL, -1, NULL, NULL),
+              (3, 11, 'Bo', 'A recent post with fewer reactions', '2025-01-03', 4, NULL, 3, 0, NULL);
+            INSERT INTO telegram_messages (id, chat_id, message_text, date, reactions_count) VALUES
+              (4, 11, '12345678901234567890', '2025-01-01', 100),
+              (5, 11, 'https://example.com/long-url', '2025-01-01', 100),
+              (6, 11, NULL, '2025-01-01', 100),
+              (7, 99, 'This chat does not exist', '2025-01-01', 100),
+              (8, 11, REPEAT(' ', 25), '2025-01-01', 1),
+              (9, 11, 'Malformed row with no timestamp', NULL, 1)"#
+        ).await?;
+        drop(conn);
+
+        let top = load_messages_from_pool(&pool, 1).await?;
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].message_id, 1);
+        let messages = load_messages_from_pool(&pool, 20).await?;
+        assert_eq!(
+            messages.iter().map(|m| m.message_id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        let first = &messages[0];
+        assert_eq!(first.chat_title, "Rust group");
+        assert_eq!(first.sender_name.as_deref(), Some("Ada"));
+        assert_eq!(first.message_text, "A question about Telegram");
+        assert_eq!(first.reactions_raw.as_deref(), Some("[1]"));
+        assert_eq!(first.reply_to_msg_id, Some(5));
+        assert_eq!(
+            (first.reactions_count, first.views, first.forwards),
+            (Some(8), Some(9), Some(3))
+        );
+        assert_eq!(messages[1].views, None);
+        assert!(format_source(&messages[1]).contains("Аноним"));
+        pool.disconnect().await?;
+        Ok(())
     }
 }

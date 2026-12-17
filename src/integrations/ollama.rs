@@ -277,6 +277,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_invalid_endpoint_reports_transport_errors() {
+        let client = OllamaClient::with_url("invalid");
+        assert!(!client.is_running().await);
+        for err in [
+            client.list_models().await.unwrap_err(),
+            client
+                .generate("hi", "model", None, 0.0, 10)
+                .await
+                .unwrap_err(),
+            client.chat(vec![], "model", 0.0).await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("Ollama request failed"), "{err}");
+        }
+        let err = client.pull_model("model").await.unwrap_err();
+        assert!(err.to_string().contains("Ollama pull failed"));
+    }
+
+    #[tokio::test]
+    async fn test_chat_rejects_missing_assistant_content() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/api/chat");
+            then.status(200)
+                .json_body(json!({"message":{"role":"assistant"}}));
+        });
+        let err = client(&server)
+            .chat(vec![], "model", 0.0)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid response"));
+    }
+
+    #[tokio::test]
     async fn list_models_returns_names() {
         let server = MockServer::start_async().await;
 

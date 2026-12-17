@@ -2,19 +2,24 @@
 //!
 //! Equivalent to Python's read.py
 
+use super::delivery::Delivery;
+use crate::history::ChatHistory;
 use std::collections::HashSet;
 
 use crate::chat::resolve_chat;
 use crate::config::ChatEntity;
-use crate::config::{Config, MEDIA_REACTION_THRESHOLD};
+use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::export::{create_media_dir, ExportWriter};
-use crate::session::{get_client, SessionLock, TelegramClient};
+use crate::export::{ExportMode, ExportWriter};
+use crate::session::{get_client, SessionLock};
 use grammers_client::client::UpdatesConfiguration;
 use grammers_client::message::Message;
 use grammers_client::update::Update;
+use grammers_client::Client;
 use grammers_session::types::PeerId;
+use grammers_session::updates::UpdatesLike;
 use tokio::signal;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::info;
 
 pub async fn run(
@@ -54,10 +59,9 @@ pub async fn run(
 
     // Collect messages
     let mut messages: Vec<Message> = Vec::new();
-    let mut iter = client.iter_messages(crate::chat::peer_ref(&chat).await?);
+    let mut iter = client.message_history(crate::chat::peer_ref(&chat).await?);
 
-    while let Some(msg) = iter.next().await.transpose() {
-        let msg = msg.map_err(|e| crate::error::Error::TelegramError(e.to_string()))?;
+    while let Some(msg) = iter.next().await? {
         messages.push(msg);
         if messages.len() >= limit {
             break;
@@ -87,7 +91,7 @@ pub async fn run(
         let sender_id = extract_sender_id(msg);
         let sender_name = writer.get_sender_name(sender_id, msg);
         let text = msg.text().to_string();
-        // Note: reactions are not directly accessible in grammers 0.8
+        // The CLI does not currently load engagement data for exports.
         let (reactions, emojis) = (0i32, String::new());
         last_seen_id = last_seen_id.max(msg.id());
 
@@ -98,8 +102,8 @@ pub async fn run(
                 "!!!DEL-ZOOM!!! {} {}: {} {}",
                 timestamp, sender_name, text, reactions
             );
-            if let Err(e) = client
-                .delete_messages(crate::chat::peer_ref(&chat).await?, &[msg.id()])
+            if let Err(e) = Delivery::Delete(crate::chat::peer_ref(&chat).await?, msg.id())
+                .send(&client)
                 .await
             {
                 eprintln!("Failed to delete message: {}", e);
@@ -120,8 +124,8 @@ pub async fn run(
                 "! Неинтересное сообщение, удаляю: {} {}: {}",
                 timestamp, sender_name, text
             );
-            if let Err(e) = client
-                .delete_messages(crate::chat::peer_ref(&chat).await?, &[msg.id()])
+            if let Err(e) = Delivery::Delete(crate::chat::peer_ref(&chat).await?, msg.id())
+                .send(&client)
                 .await
             {
                 eprintln!("Failed to delete message: {}", e);
@@ -131,34 +135,30 @@ pub async fn run(
             continue;
         }
 
-        // Handle media
         if msg.media().is_some() {
-            if reactions >= MEDIA_REACTION_THRESHOLD && !Config::is_github_actions() {
-                create_media_dir(chat_name)?;
-                // Download media
-                let file_path = format!("{}/media_{}.bin", chat_name, msg.id());
-                // Note: actual download would need grammers download implementation
-                writer.write_message(
-                    &sender_name,
-                    &text,
-                    &emojis,
-                    Some(msg.date()),
-                    Some(&file_path),
-                )?;
-            }
-            // Skip low-engagement media
+            writer.write_media(
+                chat_name,
+                &sender_name,
+                msg,
+                reactions,
+                &emojis,
+                ExportMode::Read,
+            )
         } else {
-            writer.write_message(&sender_name, &text, &emojis, None, None)?;
-        }
+            writer.write_message(&sender_name, &text, &emojis, None, None)
+        }?;
     }
 
     if watch {
+        let updates = client.take_updates();
         watch_chat(
-            &mut client,
+            &client,
+            updates,
             target_peer_id,
             chat_name,
             &mut writer,
             last_seen_id,
+            signal::ctrl_c(),
         )
         .await?;
     }
@@ -181,13 +181,7 @@ fn extract_sender_id(msg: &Message) -> i64 {
     msg.sender()
         .map(|s| match s {
             grammers_client::peer::Peer::User(u) => u.raw.id(),
-            grammers_client::peer::Peer::Group(g) => match &g.raw {
-                grammers_tl_types::enums::Chat::Empty(c) => c.id,
-                grammers_tl_types::enums::Chat::Chat(c) => c.id,
-                grammers_tl_types::enums::Chat::Forbidden(c) => c.id,
-                grammers_tl_types::enums::Chat::Channel(c) => c.id,
-                grammers_tl_types::enums::Chat::ChannelForbidden(c) => c.id,
-            },
+            grammers_client::peer::Peer::Group(g) => g.raw.id(),
             grammers_client::peer::Peer::Channel(c) => c.raw.id,
         })
         .unwrap_or(0)
@@ -198,14 +192,21 @@ fn is_own_zoom_link(sender_id: i64, my_user_id: i64, text: &str) -> bool {
     sender_id == my_user_id && text.contains(&pattern)
 }
 
+fn session_error(error: Box<dyn std::error::Error + Send + Sync>) -> Error {
+    Error::TelegramError(error.to_string())
+}
+
 async fn watch_chat(
-    client: &mut TelegramClient,
+    client: &Client,
+    updates_rx: Option<UnboundedReceiver<UpdatesLike>>,
     target_peer_id: PeerId,
     chat_name: &str,
     writer: &mut ExportWriter,
     mut last_seen_id: i32,
+    shutdown: impl std::future::Future,
 ) -> Result<()> {
-    let updates_rx = match client.take_updates() {
+    tokio::pin!(shutdown);
+    let updates_rx = match updates_rx {
         Some(rx) => rx,
         None => {
             println!("⚠️ Watch режим недоступен: не удалось получить канал обновлений. Попробуйте перезапустить команду.");
@@ -222,7 +223,7 @@ async fn watch_chat(
             },
         )
         .await
-        .map_err(|error| Error::TelegramError(error.to_string()))?;
+        .map_err(session_error)?;
 
     println!(
         "👀 Watch режим включен для '{}'. Нажмите Ctrl+C для остановки.",
@@ -231,7 +232,7 @@ async fn watch_chat(
 
     loop {
         tokio::select! {
-            _ = signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 println!("\nОстанавливаю watch режим...");
                 break;
             }
@@ -275,11 +276,7 @@ async fn watch_chat(
         }
     }
 
-    updates
-        .sync_update_state()
-        .await
-        .map_err(|error| Error::TelegramError(error.to_string()))?;
-    Ok(())
+    updates.sync_update_state().await.map_err(session_error)
 }
 
 /// Resolve chat input into a ChatEntity and optional fallback.
@@ -302,31 +299,13 @@ fn parse_chat_entity(chat_input: &str, config: &Config) -> (ChatEntity, Option<C
 mod tests {
     use super::*;
 
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
+    use crate::test_support::isolated;
 
     #[test]
     fn own_zoom_link_uses_env_pattern() {
-        let _guard = EnvGuard::set("ZOOM_URL_PATTERN", "custom.zoom.example");
+        if !isolated(&[("ZOOM_URL_PATTERN", Some("custom.zoom.example"))]) {
+            return;
+        }
 
         assert!(is_own_zoom_link(
             10,
@@ -372,5 +351,157 @@ mod tests {
 
         assert!(matches!(entity, ChatEntity::Username(ref s) if s == "user"));
         assert!(fallback.is_none());
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use crate::history::fixture::sample;
+    use grammers_tl_types as tl;
+    use std::{fs, time::Duration};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn test_watch_writes_only_new_messages_from_the_selected_peer() -> anyhow::Result<()> {
+        let data = sample().await;
+        let target = data.dialogs[1].peer.id();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("watch");
+        let mut writer = ExportWriter::new(path.to_str().unwrap())?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // Another chat, an old message, a media message, a duplicate, and text.
+        let mut updates: Vec<tl::enums::Update> = [0, 5, 4, 4, 3]
+            .iter()
+            .enumerate()
+            .map(|(i, &index)| {
+                tl::types::UpdateNewMessage {
+                    message: data.messages[index].raw.clone(),
+                    pts: i as i32 + 1,
+                    pts_count: 1,
+                }
+                .into()
+            })
+            .collect();
+        updates.push(
+            tl::types::UpdateUserStatus {
+                user_id: 11,
+                status: tl::enums::UserStatus::Empty,
+            }
+            .into(),
+        );
+        tx.send(UpdatesLike::Updates(
+            tl::types::Updates {
+                updates,
+                users: vec![],
+                chats: vec![],
+                date: chrono::Utc::now().timestamp() as i32,
+                seq: 0,
+            }
+            .into(),
+        ))
+        .unwrap();
+        drop(tx);
+        // Keep shutdown pending so the closed updates channel ends the watch.
+        let (_stop, shutdown) = oneshot::channel::<()>();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            watch_chat(
+                &data.client,
+                Some(rx),
+                target,
+                "team",
+                &mut writer,
+                1,
+                shutdown,
+            ),
+        )
+        .await??;
+        writer.finish()?;
+        let output = fs::read_to_string(path.with_extension("md"))?;
+        assert_eq!(output.lines().count(), 2, "{output}");
+        assert_eq!(output.matches("[Media]").count(), 1);
+        assert!(output.contains("Работа с Rust"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watch_reports_session_errors_on_start_and_shutdown() -> anyhow::Result<()> {
+        use grammers_mtsender::SenderPool;
+        use grammers_session::storages::SqliteSession;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("watch.session");
+        let session = SqliteSession::open(&path).await?;
+        let client = Client::new(SenderPool::new(Arc::new(session), 1).handle);
+        let db = libsql::Builder::new_local(&path).build().await?.connect()?;
+        let target = crate::history::fixture::uncached_dialog(&client).peer;
+        let mut writer = ExportWriter::new(dir.path().join("chat").to_str().expect("UTF-8 path"))?;
+
+        // First allow catch-up but reject the checkpoint on shutdown. Then
+        // simulate an incomplete session schema on the next startup.
+        for (sql, cause) in [
+            (
+                "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON update_state
+              BEGIN SELECT RAISE(ABORT, 'checkpoint rejected'); END",
+                "checkpoint rejected",
+            ),
+            ("DROP TABLE update_state", "no such table: update_state"),
+        ] {
+            db.execute(sql, ()).await?;
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stop, shutdown) = oneshot::channel();
+            stop.send(()).expect("watcher waiting for shutdown");
+            let result = watch_chat(
+                &client,
+                Some(rx),
+                target.id(),
+                "chat",
+                &mut writer,
+                0,
+                shutdown,
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(Error::TelegramError(e)) if e.contains(cause)),
+                "{result:?}"
+            );
+        }
+
+        // An unavailable cache must be distinguishable from an unknown peer.
+        db.execute("DROP TABLE peer_info", ()).await?;
+        let result = crate::chat::peer_ref(&target).await;
+        assert!(
+            matches!(&result, Err(Error::TelegramError(e)) if e.contains("no such table: peer_info")),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_watch_handles_missing_receiver_and_shutdown() -> anyhow::Result<()> {
+        let data = sample().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stop");
+        let mut writer = ExportWriter::new(path.to_str().unwrap())?;
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for updates in [None, Some(rx)] {
+            let (stop, shutdown) = oneshot::channel();
+            stop.send(()).expect("watcher waiting for shutdown");
+            watch_chat(
+                &data.client,
+                updates,
+                data.dialogs[0].peer.id(),
+                "ada",
+                &mut writer,
+                0,
+                shutdown,
+            )
+            .await?;
+        }
+        writer.finish()?;
+        assert!(fs::read(path.with_extension("md"))?.is_empty());
+        Ok(())
     }
 }

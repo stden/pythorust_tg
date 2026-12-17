@@ -27,8 +27,7 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            qdrant_url: std::env::var("QDRANT_URL")
-                .unwrap_or_else(|_| "http://localhost:6333".to_string()),
+            qdrant_url: crate::config::qdrant_url(),
             limit: 10,
             chat_id: None,
             sender_id: None,
@@ -127,10 +126,7 @@ pub struct ContactResult {
 
 /// Get database statistics
 pub async fn get_stats() -> Result<Stats> {
-    let qdrant_url =
-        std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6333".to_string());
-
-    let vector_store = VectorStore::new(&qdrant_url).await?;
+    let vector_store = VectorStore::new(&crate::config::qdrant_url()).await?;
     let vector_stats = vector_store.stats().await?;
 
     let graph_stats = match GraphStore::from_env().await {
@@ -162,6 +158,62 @@ pub struct Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::index::search_similar;
+    use crate::test_support::isolated;
+
+    #[tokio::test]
+    async fn test_search_reports_missing_credentials_before_connecting() {
+        if !isolated(&[("OPENAI_API_KEY", None), ("NEO4J_PASSWORD", None)]) {
+            return;
+        }
+        for error in [
+            search_messages("meeting", &SearchConfig::default())
+                .await
+                .unwrap_err(),
+            search_similar("meeting", 5).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("OPENAI_API_KEY"));
+        }
+        for error in [
+            find_conversation("message", 2).await.unwrap_err(),
+            find_contacts(42, 5).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("NEO4J_PASSWORD"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_search_propagates_embedding_rejection() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        if !isolated(&[
+            ("OPENAI_API_KEY", Some("test")),
+            ("QDRANT_URL", Some("invalid")),
+        ]) {
+            return;
+        }
+        let server = MockServer::start_async().await;
+        std::env::set_var("OPENAI_BASE_URL", server.url("/v1"));
+        let rejected = server.mock(|when, then| {
+            when.method(POST).path("/v1/embeddings");
+            then.status(401).json_body(json!({
+                "error": {"message": "embedding access denied", "type": "invalid_request_error"}
+            }));
+        });
+        for error in [
+            search_messages("meeting", &SearchConfig::default())
+                .await
+                .unwrap_err(),
+            search_similar("meeting", 5).await.unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("embedding access denied"),
+                "{error}"
+            );
+        }
+        rejected.assert_calls(2);
+    }
 
     #[test]
     fn test_search_config_default() {

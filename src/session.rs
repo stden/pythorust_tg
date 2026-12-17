@@ -143,6 +143,12 @@ impl TelegramClient {
         } = pool;
 
         // Spawn the runner in background
+        #[cfg(test)]
+        if crate::history::fixture::HISTORY.try_with(|_| ()).is_ok() {
+            // Fail closed on RPCs other than the reads provided by the fixture.
+            handle.quit();
+        }
+
         let runner_handle = tokio::spawn(async move {
             runner.run().await;
         });
@@ -202,7 +208,7 @@ mod tests {
     use crate::config::{LOCK_FILE, SESSION_NAME};
     use std::env;
     use std::path::PathBuf;
-    use std::process::{self, Command};
+    use std::process::Command;
     use std::sync::{LazyLock, Mutex};
     use tempfile::tempdir;
 
@@ -232,56 +238,69 @@ mod tests {
         let temp = tempdir().expect("tempdir");
         let _guard = DirGuard::change_to(temp.path());
 
-        let result = SessionLock::acquire();
-        if let Ok(mut lock) = result {
-            lock.release();
-        }
+        let mut lock = SessionLock::acquire().expect("lock the session");
+        lock.release();
     }
 
     #[test]
-    #[ignore] // Flaky in CI - depends on child process timing
-    fn session_lock_blocks_second_acquire() {
-        let _lock = WORKDIR_LOCK.lock().unwrap();
-        let temp = tempdir().expect("tempdir");
-        let _guard = DirGuard::change_to(temp.path());
-
-        let mut first = SessionLock::acquire().expect("first lock");
-
-        let status = Command::new(env::current_exe().expect("current exe"))
+    fn test_session_lock_blocks_second_acquire() -> anyhow::Result<()> {
+        if !crate::test_support::isolated(&[]) {
+            return Ok(());
+        }
+        let first = SessionLock::acquire()?;
+        // Wait for the second process to finish while the first still holds
+        // the lock. Only the child should run the assertion below.
+        let output = Command::new(env::current_exe()?)
             .env("SESSION_LOCK_CHILD", "1")
-            .env("SESSION_LOCK_DIR", temp.path())
-            .arg("--")
-            .arg("session::tests::session_lock_child_runner")
-            .status()
-            .expect("child status");
-
-        assert!(status.success(), "child process unexpectedly acquired lock");
-
-        first.release();
-
-        let third = SessionLock::acquire();
-        assert!(third.is_ok());
+            .args(["--exact", "session::tests::test_session_lock_child"])
+            .output()
+            .expect("start the competing session process");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        drop(first);
+        let _next = SessionLock::acquire()?;
+        Ok(())
     }
 
     #[test]
-    fn session_lock_child_runner() {
-        if env::var("SESSION_LOCK_CHILD").is_err() {
-            return;
+    fn test_session_lock_child() {
+        if env::var_os("SESSION_LOCK_CHILD").is_some() {
+            assert!(matches!(SessionLock::acquire(), Err(Error::SessionLocked)));
         }
+    }
 
-        if let Ok(dir) = env::var("SESSION_LOCK_DIR") {
-            let _ = env::set_current_dir(&dir);
-        }
+    #[tokio::test]
+    async fn test_idle_client_shuts_down_and_closes_updates() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let session = SqliteSession::open(dir.path().join("idle.session")).await?;
+        let mut client = TelegramClient::connect(Arc::new(session)).await?;
+        let mut updates = client.take_updates().expect("initial update stream");
+        client.handle.quit();
+        tokio::time::timeout(std::time::Duration::from_secs(3), client._runner_handle).await??;
+        assert!(updates.recv().await.is_none());
+        Ok(())
+    }
 
-        let result = SessionLock::acquire();
-        match result {
-            Err(Error::SessionLocked) => process::exit(0),
-            Ok(mut lock) => {
-                lock.release();
-                process::exit(2);
-            }
-            Err(_) => process::exit(1),
+    #[tokio::test]
+    async fn test_session_rejects_directory_paths() -> anyhow::Result<()> {
+        if !crate::test_support::isolated(&[("TELEGRAM_LOCK_FILE", Some("."))]) {
+            return Ok(());
         }
+        assert!(matches!(SessionLock::acquire(), Err(Error::LockError(_))));
+        std::fs::create_dir(session_file_path())?;
+        assert!(matches!(
+            load_session().await,
+            Err(Error::SessionNotFound(_))
+        ));
+        assert!(matches!(
+            create_session().await,
+            Err(Error::SessionNotFound(_))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -371,14 +390,9 @@ mod tests {
         let temp = tempdir().expect("tempdir");
         let _guard = DirGuard::change_to(temp.path());
 
-        let result = check_session_exists();
-        assert!(result.is_err());
-
-        if let Err(Error::SessionNotFound(path)) = result {
-            assert!(path.contains(".session"));
-        } else {
-            panic!("Expected SessionNotFound error");
-        }
+        assert!(
+            matches!(check_session_exists(), Err(Error::SessionNotFound(path)) if path.ends_with(".session"))
+        );
     }
 
     #[test]

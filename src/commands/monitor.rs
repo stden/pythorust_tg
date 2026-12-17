@@ -224,26 +224,57 @@ pub fn detect_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use httpmock::prelude::*;
 
     #[tokio::test]
-    async fn test_check_url_success() {
-        use httpmock::prelude::*;
+    async fn test_check_sites_preserves_config_order_and_alerts_only_on_failures() -> Result<()> {
         let server = MockServer::start_async().await;
-
-        let _mock = server.mock(|when, then| {
-            when.method(GET).path("/status/200");
-            then.status(200);
+        server.mock(|when, then| {
+            when.method(GET).path("/ready");
+            then.status(200).body("ready");
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/offline");
+            then.status(503);
         });
 
-        let url = server.url("/status/200");
+        let ready = server.url("/ready");
+        let offline = server.url("/offline");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sites.yml");
+        let yaml = format!("sites:\n  - url: {ready}\n    timeout_secs: 10\n  - url: {offline}\n");
+        fs::write(&path, yaml).await?;
+        let config = load_config(&path).await?;
+        let results = check_sites(&config.sites).await;
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].url, ready);
+        assert_eq!(results[0].status, Some(200));
+        assert!(results[0].is_healthy);
+        assert!(results[0].content_hash.is_some());
+        assert_eq!(results[1].url, offline);
+        assert_eq!(results[1].status, Some(503));
+        assert!(!results[1].is_healthy);
+        assert!(format_telegram_alert(&results[..1]).is_none());
+        let alert = format_telegram_alert(&results).expect("outage notification");
+        assert!(alert.contains(&offline));
+        assert!(alert.contains("HTTP 503"));
+        assert!(!alert.contains(&ready));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_url_drops_hash_for_truncated_body() -> Result<()> {
+        let url = crate::test_support::truncated_endpoint(1).await?;
         let result = check_url(&url, 10).await;
-        assert!(result.is_healthy);
         assert_eq!(result.status, Some(200));
+        assert!(result.is_healthy);
+        assert_eq!(result.content_hash, None);
+        Ok(())
     }
 
     #[tokio::test]
     async fn test_check_url_timeout() {
-        use httpmock::prelude::*;
         use std::time::Duration;
 
         let server = MockServer::start_async().await;
@@ -257,6 +288,77 @@ mod tests {
         let result = check_url(&url, 1).await;
         assert!(!result.is_healthy);
         assert!(result.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_history_distinguishes_first_run_from_corrupt_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.json");
+        assert!(load_history(&path).await?.is_empty());
+
+        let result = check_url("invalid url", 1).await;
+        assert!(!result.is_healthy);
+        assert!(result.error.is_some());
+        save_history(std::slice::from_ref(&result), &path).await?;
+        let history = load_history(&path).await?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].url, result.url);
+        assert_eq!(history[0].timestamp, result.timestamp);
+        assert_eq!(history[0].error, result.error);
+        assert_eq!(history[0].status, None);
+        assert!(format_result(&history[0]).contains("N/A"));
+
+        fs::write(&path, "[").await?;
+        assert!(load_history(&path).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_detect_changes_reports_status_and_content_transitions() {
+        let healthy = CheckResult {
+            url: "https://example.com".into(),
+            status: Some(200),
+            response_time_ms: 20,
+            content_hash: Some("old".into()),
+            error: None,
+            timestamp: Utc::now(),
+            is_healthy: true,
+        };
+        let offline = CheckResult {
+            status: None,
+            content_hash: None,
+            error: Some("timeout".into()),
+            is_healthy: false,
+            ..healthy.clone()
+        };
+        let changed = CheckResult {
+            content_hash: Some("new".into()),
+            ..healthy.clone()
+        };
+        let previous = HashMap::from([(healthy.url.clone(), healthy.clone())]);
+        let outage = HashMap::from([(offline.url.clone(), offline.clone())]);
+
+        let check = |result: &CheckResult, history: &HashMap<_, _>| {
+            detect_changes(std::slice::from_ref(result), history)
+        };
+        assert_eq!(
+            check(&healthy, &HashMap::new()),
+            ["✅ https://example.com добавлен в мониторинг"]
+        );
+        assert!(check(&healthy, &previous).is_empty());
+        assert_eq!(
+            check(&changed, &previous),
+            ["📝 https://example.com контент изменился"]
+        );
+        assert_eq!(
+            check(&offline, &previous),
+            ["❌ https://example.com недоступен: timeout"]
+        );
+        assert!(check(&offline, &outage).is_empty());
+        assert_eq!(
+            check(&healthy, &outage),
+            ["✅ https://example.com восстановлен"]
+        );
     }
 
     #[test]

@@ -178,18 +178,27 @@ pub async fn check_health(config: &N8nMonitorConfig) -> HealthCheckResult {
     }
 }
 
+// Unit tests must explicitly provide a local endpoint for each alert.
+#[cfg(test)]
+tokio::task_local! {
+    static TELEGRAM_API: String;
+}
+
 /// Send Telegram alert via Bot API
 pub async fn send_telegram_alert(bot_token: &str, chat_id: &str, message: &str) -> Result<()> {
+    #[cfg(not(test))]
+    let base = "https://api.telegram.org";
+    #[cfg(test)]
+    let base = TELEGRAM_API.with(Clone::clone);
+    let url = format!("{}/bot{}/sendMessage", base, bot_token);
     let client = Client::new();
-    let url = format!("https://api.telegram.org/bot{}/sendMessage", bot_token);
-
     let timestamp = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let full_message = format!("N8N Monitor Alert\n\n{}\n\nTime: {}", message, timestamp);
 
     let params = [("chat_id", chat_id), ("text", &full_message)];
 
     client
-        .post(&url)
+        .post(url)
         .form(&params)
         .send()
         .await
@@ -199,16 +208,19 @@ pub async fn send_telegram_alert(bot_token: &str, chat_id: &str, message: &str) 
     Ok(())
 }
 
+impl N8nMonitorConfig {
+    async fn notify(&self, message: &str) {
+        if let (Some(token), Some(chat_id)) = (&self.telegram_bot_token, &self.telegram_chat_id) {
+            let _ = send_telegram_alert(token, chat_id, message).await;
+        }
+    }
+}
+
 /// Restart N8N service
 pub async fn restart_n8n(config: &N8nMonitorConfig) -> Result<bool> {
     info!("Attempting to restart N8N...");
 
-    // Send alert before restart
-    if let (Some(ref token), Some(ref chat_id)) =
-        (&config.telegram_bot_token, &config.telegram_chat_id)
-    {
-        let _ = send_telegram_alert(token, chat_id, "Restarting N8N...").await;
-    }
+    config.notify("Restarting N8N...").await;
 
     // Execute restart command
     let output = Command::new("sh")
@@ -226,35 +238,19 @@ pub async fn restart_n8n(config: &N8nMonitorConfig) -> Result<bool> {
         // Check if healthy
         let health = check_health(config).await;
         if health.is_healthy {
-            if let (Some(ref token), Some(ref chat_id)) =
-                (&config.telegram_bot_token, &config.telegram_chat_id)
-            {
-                let _ = send_telegram_alert(token, chat_id, "N8N restarted successfully").await;
-            }
+            config.notify("N8N restarted successfully").await;
             Ok(true)
         } else {
             error!("N8N still unhealthy after restart");
-            if let (Some(ref token), Some(ref chat_id)) =
-                (&config.telegram_bot_token, &config.telegram_chat_id)
-            {
-                let _ =
-                    send_telegram_alert(token, chat_id, "N8N restarted but still unhealthy").await;
-            }
+            config.notify("N8N restarted but still unhealthy").await;
             Ok(false)
         }
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         error!("Failed to restart N8N: {}", stderr);
-        if let (Some(ref token), Some(ref chat_id)) =
-            (&config.telegram_bot_token, &config.telegram_chat_id)
-        {
-            let _ = send_telegram_alert(
-                token,
-                chat_id,
-                &format!("Failed to restart N8N: {}", stderr),
-            )
+        config
+            .notify(&format!("Failed to restart N8N: {}", stderr))
             .await;
-        }
         Ok(false)
     }
 }
@@ -265,12 +261,7 @@ pub async fn run_monitor(config: N8nMonitorConfig) -> Result<()> {
     info!("Check interval: {}s", config.check_interval_secs);
     info!("Restart command: {}", config.restart_command);
 
-    // Send startup alert
-    if let (Some(ref token), Some(ref chat_id)) =
-        (&config.telegram_bot_token, &config.telegram_chat_id)
-    {
-        let _ = send_telegram_alert(token, chat_id, "N8N Monitor started").await;
-    }
+    config.notify("N8N Monitor started").await;
 
     let mut consecutive_failures: u32 = 0;
     let mut last_restart: Option<DateTime<Utc>> = None;
@@ -281,16 +272,12 @@ pub async fn run_monitor(config: N8nMonitorConfig) -> Result<()> {
         if result.is_healthy {
             if consecutive_failures > 0 {
                 info!("N8N recovered after {} failures", consecutive_failures);
-                if let (Some(ref token), Some(ref chat_id)) =
-                    (&config.telegram_bot_token, &config.telegram_chat_id)
-                {
-                    let _ = send_telegram_alert(
-                        token,
-                        chat_id,
-                        &format!("N8N recovered after {} failures", consecutive_failures),
-                    )
+                config
+                    .notify(&format!(
+                        "N8N recovered after {} failures",
+                        consecutive_failures
+                    ))
                     .await;
-                }
             }
             consecutive_failures = 0;
         } else {
@@ -539,17 +526,15 @@ pub async fn cleanup_backups(config: &N8nBackupConfig) -> Result<(u32, u32)> {
     });
 
     // Remove by count (oldest first)
-    while backups.len() > config.max_backups as usize {
-        if let Some((path, _, _)) = backups.pop() {
-            if let Err(e) = std::fs::remove_file(&path) {
-                error!("Failed to remove {:?}: {}", path, e);
-            } else {
-                info!(
-                    "Removed excess backup: {}",
-                    path.file_name().unwrap().to_string_lossy()
-                );
-                removed_by_count += 1;
-            }
+    for (path, _, _) in backups.into_iter().skip(config.max_backups as usize).rev() {
+        if let Err(e) = std::fs::remove_file(&path) {
+            error!("Failed to remove {:?}: {}", path, e);
+        } else {
+            info!(
+                "Removed excess backup: {}",
+                path.file_name().unwrap().to_string_lossy()
+            );
+            removed_by_count += 1;
         }
     }
 
@@ -678,6 +663,10 @@ pub async fn run_backup_cli(action: &str, file: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::isolated;
+    use httpmock::prelude::{MockServer, GET, POST};
+    use serde_json::json;
+    use tempfile::tempdir;
 
     #[test]
     fn test_default_monitor_config() {
@@ -712,28 +701,483 @@ mod tests {
         assert!(!config.backup_dir.as_os_str().is_empty());
     }
 
-    #[test]
-    fn test_health_check_result_healthy() {
-        let result = HealthCheckResult {
-            is_healthy: true,
-            status_code: Some(200),
-            response_time_ms: 50,
-            error: None,
+    #[tokio::test]
+    async fn test_check_health_sends_api_key_and_accepts_no_content() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/healthz")
+                .header("X-N8N-API-KEY", "test-key");
+            then.status(204);
+        });
+        let config = N8nMonitorConfig {
+            n8n_url: server.base_url(),
+            api_key: Some("test-key".into()),
+            timeout_secs: 10,
+            ..Default::default()
         };
+
+        let result = check_health(&config).await;
         assert!(result.is_healthy);
-        assert_eq!(result.status_code, Some(200));
+        assert_eq!(result.status_code, Some(204));
+        assert!(result.error.is_none());
     }
 
-    #[test]
-    fn test_health_check_result_unhealthy() {
-        let result = HealthCheckResult {
-            is_healthy: false,
-            status_code: Some(500),
-            response_time_ms: 100,
-            error: Some("Internal Server Error".to_string()),
+    #[tokio::test]
+    async fn test_check_health_distinguishes_http_and_request_errors() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/healthz")
+                .header_missing("X-N8N-API-KEY");
+            then.status(503);
+        });
+        let mut config = N8nMonitorConfig {
+            n8n_url: server.base_url(),
+            api_key: None,
+            timeout_secs: 10,
+            ..Default::default()
         };
+
+        let result = check_health(&config).await;
         assert!(!result.is_healthy);
+        assert_eq!(result.status_code, Some(503));
+        assert!(result.error.unwrap().contains("503"));
+
+        config.n8n_url = "invalid url".into();
+        let result = check_health(&config).await;
+        assert!(!result.is_healthy);
+        assert_eq!(result.status_code, None);
         assert!(result.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_alert_sends_formatted_message_and_reports_request_errors() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let alert = server.mock(|when, then| {
+            when.method(POST)
+                .path("/botfake/sendMessage")
+                .form_urlencoded_tuple("chat_id", "-21")
+                .form_urlencoded_tuple_prefix("text", "N8N Monitor Alert\n\nA & B\n\nTime: ");
+            then.status(200);
+        });
+        let config = N8nMonitorConfig {
+            telegram_bot_token: Some("fake".into()),
+            telegram_chat_id: Some("-21".into()),
+            ..Default::default()
+        };
+        TELEGRAM_API
+            .scope(server.base_url(), config.notify("A & B"))
+            .await;
+        alert.assert_calls(1);
+        let error = TELEGRAM_API
+            .scope(
+                "invalid url".into(),
+                send_telegram_alert("fake", "-21", "test"),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Failed to send Telegram alert"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_restart_requires_healthy_service_after_command() -> Result<()> {
+        let server = MockServer::start();
+        let probe = server.mock(|when, then| {
+            when.method(GET).path("/healthz");
+            then.status(200);
+        });
+        let mut config = N8nMonitorConfig {
+            restart_command: "exit 0".into(),
+            n8n_url: "invalid url".into(),
+            api_key: None,
+            telegram_bot_token: None,
+            telegram_chat_id: None,
+            timeout_secs: 10,
+            ..Default::default()
+        };
+        assert!(!restart_n8n(&config).await?);
+        config.n8n_url = server.base_url();
+        let restart = restart_n8n(&config);
+        tokio::pin!(restart);
+        assert!(futures::poll!(&mut restart).is_pending());
+        probe.assert_calls(0);
+        // Skip the startup delay, then give the HTTP request its real clock.
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::time::resume();
+        assert!(restart.await?);
+        probe.assert_calls(1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_monitor_cli_reports_missing_shell() {
+        if !isolated(&[
+            ("PATH", Some("")),
+            ("N8N_URL", Some("invalid url")),
+            ("N8N_API_KEY", None),
+            ("TELEGRAM_BOT_TOKEN", None),
+            ("TELEGRAM_CHAT_ID", None),
+            ("N8N_RESTART_COMMAND", Some("exit 1")),
+            ("MAX_RETRIES", Some("1")),
+        ]) {
+            return;
+        }
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), run_monitor_cli())
+            .await
+            .expect("restart error should stop monitoring")
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Failed to execute restart command"));
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_monitor_cli_limits_restart_attempts_during_cooldown() -> Result<()> {
+        if !isolated(&[
+            ("N8N_URL", Some("invalid url")),
+            ("N8N_API_KEY", None),
+            ("TELEGRAM_BOT_TOKEN", None),
+            ("TELEGRAM_CHAT_ID", None),
+            ("CHECK_INTERVAL", Some("10")),
+            ("MAX_RETRIES", Some("2")),
+            ("TIMEOUT", Some("5")),
+            ("N8N_RESTART_COMMAND", Some("printf . >> attempts; exit 1")),
+        ]) {
+            return Ok(());
+        }
+        let wait = std::time::Duration::from_secs(31);
+        let logs = crate::test_support::capture_logs();
+        let result = tokio::time::timeout(wait, run_monitor_cli()).await;
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string("attempts").await?, ".");
+        assert!(logs
+            .text()
+            .contains("Skipping restart - cooldown period not elapsed"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_successful_restart_resets_failure_count_before_cooldown() -> Result<()> {
+        use httpmock::prelude::HttpMockResponse;
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        let server = MockServer::start_async().await;
+        let requests = AtomicUsize::new(0);
+        server.mock(|when, then| {
+            when.method(GET).path("/healthz");
+            then.respond_with(move |_| {
+                // Initial failure, successful restart check, then a new failure.
+                let second = requests.fetch_add(1, Ordering::Relaxed) == 1;
+                HttpMockResponse::builder()
+                    .status(if second { 200 } else { 503 })
+                    .build()
+            });
+        });
+        let config = N8nMonitorConfig {
+            n8n_url: server.base_url(),
+            api_key: None,
+            telegram_bot_token: None,
+            telegram_chat_id: None,
+            restart_command: "exit 0".into(),
+            check_interval_secs: 0,
+            timeout_secs: 10,
+            max_retries: 1,
+        };
+        let logs = crate::test_support::capture_logs();
+        let monitor = run_monitor(config);
+        tokio::pin!(monitor);
+        for event in [
+            "restart command executed successfully",
+            "Skipping restart - cooldown",
+        ] {
+            tokio::select! {
+                result=&mut monitor=>panic!("monitor stopped unexpectedly: {result:?}"),
+                _=tokio::time::sleep(Duration::from_secs(20))=>panic!("missing {event}: {}",logs.text()),
+                _=async {while !logs.text().contains(event) {tokio::task::yield_now().await;}}=>{}
+            }
+            if event.starts_with("restart") {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(11)).await;
+                tokio::time::resume();
+            }
+        }
+        let output = logs.text();
+        assert_eq!(
+            output
+                .matches("restart command executed successfully")
+                .count(),
+            1
+        );
+        assert!(output.matches("Consecutive failures: 1/1").count() >= 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_monitor_recovery_resets_consecutive_failures() {
+        use httpmock::prelude::HttpMockResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start_async().await;
+        let requests = AtomicUsize::new(0);
+        let probe = server.mock(|when, then| {
+            when.method(GET).path("/healthz");
+            then.respond_with(move |_| {
+                let i = requests.fetch_add(1, Ordering::Relaxed);
+                let status = if matches!(i, 0 | 2) { 200 } else { 503 };
+                HttpMockResponse::builder().status(status).build()
+            });
+        });
+        let config = N8nMonitorConfig {
+            n8n_url: server.base_url(),
+            api_key: None,
+            telegram_bot_token: None,
+            telegram_chat_id: None,
+            check_interval_secs: 0,
+            max_retries: 2,
+            timeout_secs: 10,
+            // A NUL byte stops execution at the OS argument boundary.
+            restart_command: "invalid\0command".into(),
+        };
+        let err = tokio::time::timeout(std::time::Duration::from_secs(15), run_monitor(config))
+            .await
+            .expect("monitor should attempt a restart")
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Failed to execute restart command"));
+        probe.assert_calls(5);
+    }
+
+    #[tokio::test]
+    async fn test_backup_cli_handles_denied_api_access_and_validates_actions() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let denied = server.mock(|when, then| {
+            when.method(GET).header_missing("X-N8N-API-KEY");
+            then.status(403);
+        });
+        if !isolated(&[
+            ("N8N_URL", Some(&server.base_url())),
+            ("N8N_API_KEY", None),
+            ("BACKUP_DIR", Some("backups")),
+            ("RETENTION_DAYS", Some("14")),
+            ("MAX_BACKUPS", Some("2")),
+        ]) {
+            denied.assert_calls(2);
+            return Ok(());
+        }
+        let config = N8nBackupConfig::default();
+        assert_eq!(config.retention_days, 14);
+        assert_eq!(config.max_backups, 2);
+        run_backup_cli("backup", None).await?;
+        run_backup_cli("list", None).await?;
+        run_backup_cli("cleanup", None).await?;
+        let backups = list_backups(&config).await?;
+        assert_eq!(backups.len(), 1);
+        run_backup_cli("restore", Some(&backups[0].0)).await?;
+        assert!(!config.backup_dir.join("restore_temp").exists());
+        let missing = run_backup_cli("restore", None).await.unwrap_err();
+        assert!(missing.to_string().contains("--file"));
+        let invalid = run_backup_cli("invalid", None).await.unwrap_err();
+        assert!(invalid.to_string().contains("Unknown action"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_backup_requires_workflows_connection_but_tolerates_missing_credentials() {
+        let config = N8nBackupConfig {
+            n8n_url: "invalid url".into(),
+            api_key: None,
+            ..Default::default()
+        };
+        let err = get_workflows(&config).await.unwrap_err();
+        assert!(err.to_string().contains("Failed to connect to N8N API"));
+        assert!(get_credentials(&config).await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_backup_reports_tar_failure_and_retains_source_files() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !isolated(&[("PATH", Some("."))]) {
+            return Ok(());
+        }
+        fs::write("tar", b"#!/bin/sh\necho 'disk full' >&2\nexit 1\n").await?;
+        fs::set_permissions("tar", std::fs::Permissions::from_mode(0o700)).await?;
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(GET);
+            then.status(200).json_body(json!({"data": []}));
+        });
+        let config = N8nBackupConfig {
+            n8n_url: server.base_url(),
+            api_key: None,
+            backup_dir: PathBuf::from("backups"),
+            ..Default::default()
+        };
+        let logs = crate::test_support::capture_logs();
+        let err = create_backup(&config).await.unwrap_err();
+        assert_eq!(err.to_string(), "Failed to create tar archive");
+        assert!(logs.text().contains("disk full"));
+        let mut files = fs::read_dir(&config.backup_dir).await?;
+        let source = files.next_entry().await?.expect("backup source");
+        assert!(source.path().join("backup_info.json").is_file());
+        assert!(files.next_entry().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_backup_preserves_workflows_and_credentials_and_extracts_cleanly() -> Result<()> {
+        let logs = crate::test_support::capture_logs();
+        let server = MockServer::start_async().await;
+        let workflows = json!([{
+            "id": "w1", "name": "Sync", "active": true,
+            "nodes": [{"type": "webhook"}], "connections": {}
+        }]);
+        let metadata = json!([{"id": "c1", "name": "Calendar"}, {"id": "c2", "name": "Email"}]);
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/workflows")
+                .header("X-N8N-API-KEY", "test-key");
+            then.status(200).json_body(json!({"data": workflows}));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/credentials")
+                .header("X-N8N-API-KEY", "test-key");
+            then.status(200).json_body(json!({"data": metadata}));
+        });
+        let dir = tempdir()?;
+        let config = N8nBackupConfig {
+            n8n_url: server.base_url(),
+            api_key: Some("test-key".into()),
+            backup_dir: dir.path().join("backups"),
+            ..Default::default()
+        };
+
+        let archive = create_backup(&config).await?;
+        let name = archive
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".tar.gz"))
+            .context("Expected a .tar.gz archive")?;
+        assert!(!config.backup_dir.join(name).exists());
+        let status = Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.path())
+            .status()?;
+        assert!(status.success());
+        let extracted = dir.path().join(name);
+        let read_json = |file: &str| -> Result<serde_json::Value> {
+            let contents = std::fs::read(extracted.join(file))?;
+            Ok(serde_json::from_slice(&contents)?)
+        };
+        assert_eq!(read_json("workflows.json")?, workflows);
+        assert_eq!(read_json("credentials_meta.json")?, metadata);
+        let info: BackupInfo = serde_json::from_value(read_json("backup_info.json")?)?;
+        assert_eq!(info.n8n_url, config.n8n_url);
+        assert_eq!(name, format!("n8n_backup_{}", info.timestamp));
+        assert_eq!(info.workflows_count, 1);
+        assert_eq!(info.credentials_count, 2);
+
+        assert!(restore_backup(&config, &archive).await?);
+        assert!(!config.backup_dir.join("restore_temp").exists());
+        let output = logs.text();
+        assert!(output.contains("Retrieved 2 credentials (metadata only)"));
+        assert!(output.contains("Found 1 workflows in backup"));
+        assert!(!output.contains("test-key"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_restore_backup_rejects_missing_or_corrupt_archive() -> Result<()> {
+        let dir = tempdir()?;
+        let config = N8nBackupConfig {
+            backup_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let archive = dir.path().join("n8n_backup_bad.tar.gz");
+        assert!(!restore_backup(&config, &archive).await?);
+        fs::write(&archive, b"not an archive").await?;
+        assert!(!restore_backup(&config, &archive).await?);
+        assert!(!dir.path().join("restore_temp").exists());
+        fs::create_dir(dir.path().join("other")).await?;
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.path())
+            .arg("other")
+            .status()?;
+        assert!(status.success());
+        assert!(!restore_backup(&config, &archive).await?);
+        assert!(!dir.path().join("restore_temp").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn test_cleanup_does_not_count_failed_removals() -> Result<()> {
+        let dir = tempdir()?;
+        let mut config = N8nBackupConfig {
+            backup_dir: dir.path().to_owned(),
+            retention_days: 0,
+            max_backups: 0,
+            ..Default::default()
+        };
+        let folder = dir.path().join("n8n_backup_folder.tar.gz");
+        fs::create_dir(&folder).await?;
+        // A directory matching the archive pattern cannot be removed as a file.
+        assert_eq!(cleanup_backups(&config).await?, (0, 0));
+        assert!(folder.is_dir());
+        config.max_backups = 1;
+        std::fs::File::open(&folder)?.set_modified(std::time::UNIX_EPOCH)?;
+        assert_eq!(cleanup_backups(&config).await?, (0, 0));
+        assert!(folder.is_dir());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_backups_expires_by_age_then_limits_count() -> Result<()> {
+        let logs = crate::test_support::capture_logs();
+        let dir = tempdir()?;
+        let config = N8nBackupConfig {
+            backup_dir: dir.path().join("backups"),
+            retention_days: 7,
+            max_backups: 2,
+            ..Default::default()
+        };
+        assert!(list_backups(&config).await?.is_empty());
+        fs::create_dir(&config.backup_dir).await?;
+        assert!(list_backups(&config).await?.is_empty());
+        // Keep modification times well away from day boundaries.
+        let half_day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(12 * 3600);
+        let backup = |days| config.backup_dir.join(format!("n8n_backup_{days}.tar.gz"));
+        for days in [7, 1, 10, 3] {
+            let file = std::fs::File::create(backup(days))?;
+            file.set_modified(half_day_ago - std::time::Duration::from_secs(days * 86_400))?;
+        }
+        let unrelated = config.backup_dir.join("other.tar.gz");
+        fs::write(&unrelated, b"keep").await?;
+
+        assert_eq!(cleanup_backups(&config).await?, (1, 1));
+        assert!(backup(1).exists() && backup(3).exists());
+        assert!(!backup(7).exists() && !backup(10).exists());
+        assert!(unrelated.exists());
+        assert_eq!(cleanup_backups(&config).await?, (0, 0));
+        assert!(logs.text().contains("removed 1 by age, 1 by count"));
+        Ok(())
     }
 
     #[test]
