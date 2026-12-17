@@ -1,41 +1,28 @@
-//! Tests for init_session command
+use super::run_cli;
 
-#[test]
-fn test_init_session_confirmation_yes() {
-    let input = "YES";
-    assert_eq!(input.trim(), "YES");
+fn assert_cancelled(input: &str) {
+    let (_, output) = run_cli(&["init-session"], input);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Отменено"), "{stdout}");
 }
 
 #[test]
-fn test_init_session_confirmation_no() {
-    let input = "no";
-    assert_ne!(input.trim(), "YES");
+fn init_session_cancels_on_end_of_input() {
+    assert_cancelled("");
 }
 
 #[test]
-fn test_init_session_confirmation_case_sensitive() {
-    let input = "yes";
-    assert_ne!(input.trim(), "YES");
-
-    let input = "Yes";
-    assert_ne!(input.trim(), "YES");
+fn init_session_cancels_on_refusal() {
+    assert_cancelled("no\n");
 }
 
 #[test]
-fn test_init_session_trimming() {
-    let input = " YES ";
-    assert_eq!(input.trim(), "YES");
-
-    let input = "YES\n";
-    assert_eq!(input.trim(), "YES");
-}
-
-#[tokio::test]
-#[ignore] // Requires user interaction
-async fn test_init_session_run() {
-    use telegram_reader::commands::init_session;
-
-    // This test requires manual interaction
-    // Just verify it compiles
-    let _ = init_session::run().await;
+fn init_session_requires_uppercase_confirmation() {
+    assert_cancelled("yes\n");
+    assert_cancelled("Yes\n");
 }

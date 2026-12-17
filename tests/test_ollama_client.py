@@ -1,9 +1,12 @@
 """Tests for integrations/ollama_client.py module."""
 
 import json
+import runpy
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -264,3 +267,31 @@ class TestPullModel:
             mock_post.return_value = mock_response
 
             assert pull_model("qwen2.5:3b") is True
+
+
+def test_ollama_example_reports_unavailable_server(capsys, monkeypatch):
+    monkeypatch.setattr("builtins.exit", sys.exit)  # Keep the test runner's stdin open.
+    with patch("requests.get", return_value=MagicMock(status_code=503)), pytest.raises(SystemExit) as exc:
+        runpy.run_module("integrations.ollama_client", run_name="__main__")
+    assert exc.value.code == 1
+    assert "ollama serve" in capsys.readouterr().out
+
+
+def test_ollama_example_uses_installed_model_for_both_examples(capsys):
+    with patch("requests.get") as get, patch("requests.post") as post:
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"models": [{"name": "local"}]}
+        post.return_value.json.return_value = {"response": "ready"}
+        runpy.run_module("integrations.ollama_client", run_name="__main__")
+    assert [request.kwargs["json"]["model"] for request in post.call_args_list] == ["local", "local"]
+    assert "Продавец: ready" in capsys.readouterr().out
+
+
+def test_ollama_example_rechecks_after_pull_and_skips_missing_model():
+    with patch("requests.get") as get, patch("requests.post") as post:
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"models": []}
+        runpy.run_module("integrations.ollama_client", run_name="__main__")
+    assert get.return_value.json.call_count == 2
+    post.assert_called_once()
+    assert post.call_args.args[0].endswith("/api/pull")

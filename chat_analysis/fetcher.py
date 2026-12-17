@@ -118,7 +118,7 @@ class MessageFetcher:
         Returns:
             True if message passes filters
         """
-        # Skip empty messages
+        # Media captions follow the same text and length rules as plain messages.
         if not message.message:
             return False
 
@@ -129,12 +129,6 @@ class MessageFetcher:
         # Check if sender is bot
         if self.config.exclude_bots and message.sender:
             if isinstance(message.sender, User) and message.sender.bot:
-                return False
-
-        # Check media inclusion
-        if not self.config.include_media and message.media:
-            # Still include if there's text content
-            if not message.message or len(message.message) < self.config.min_message_length:
                 return False
 
         return True

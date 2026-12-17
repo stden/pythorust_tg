@@ -572,3 +572,48 @@ impl Drop for WithoutOpenAiKey {
         }
     }
 }
+
+use std::{env, process::Command, thread};
+/// Re-run just this test in a scratch directory with its own environment.
+/// The parent checks the child's result and returns false. Only the child
+/// should run the part of the test that needs isolation.
+pub(crate) fn isolated(vars: &[(&str, Option<&str>)]) -> bool {
+    isolated_output(vars).is_none()
+}
+
+/// Return the isolated test's terminal output to the parent for assertions.
+pub(crate) fn isolated_output(vars: &[(&str, Option<&str>)]) -> Option<std::process::Output> {
+    const MARKER: &str = "TELEGRAM_READER_ISOLATED_TEST";
+    let thread = thread::current();
+    let name = thread.name().expect("run on the Rust test thread");
+    if env::var(MARKER).as_deref() == Ok(name) {
+        return None;
+    }
+
+    let dir = tempfile::tempdir().expect("test directory");
+    let mut command = Command::new(env::current_exe().expect("test binary"));
+    command
+        .args(["--exact", name, "--nocapture"])
+        .env(MARKER, name)
+        .env_remove("TELEGRAM_LOCK_FILE")
+        .env(
+            "TELEGRAM_SESSION_FILE",
+            dir.path().join("telegram_session.session"),
+        )
+        .current_dir(dir.path());
+    for (key, value) in vars {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let output = command.output().expect("launch isolated test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated {name} failed ({})\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(output)
+}

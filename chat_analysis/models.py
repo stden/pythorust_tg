@@ -78,15 +78,12 @@ class ChatAnalysisResult:
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
-        result = {}
-
-        for key, value in asdict(self).items():
+        result = asdict(self)
+        for key, value in result.items():
             if isinstance(value, datetime):
                 result[key] = value.isoformat()
-            elif value is None:
-                result[key] = None
-            else:
-                result[key] = value
+        for discussion in result["discussions"]:
+            discussion["date"] = discussion["date"].isoformat()
 
         return result
 

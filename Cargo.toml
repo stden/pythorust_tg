@@ -29,6 +29,7 @@ telegram-core = { path = "crates/telegram-core" }
 telegram-queue = { path = "crates/telegram-queue" }
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 sha2 = "0.11.3"
+subtle = "2.6.1"
 httpdate = "1.0.3"
 
 # Telegram MTProto client

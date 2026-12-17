@@ -67,38 +67,11 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["integrations"]
+source = ["integrations", "chat_analysis", "ab_testing", "voice_utils"]
 branch = true
-omit = [
-    "tests/*",
-    "*/__pycache__/*",
-    "*/site-packages/*",
-    ".venv/*",
-    "venv/*",
-    "rust_telegram/*",
-    "codev/*",
-    ".claude/*",
-    "integrations/lightrag_setup.py",
-    "integrations/aws_client.py",
-    "integrations/kurigram_client.py",
-    "integrations/openai_client.py",
-    "integrations/claude_client.py",
-    "integrations/gemini_client.py",
-    "integrations/yandex_tts.py",
-]
 
 [tool.coverage.report]
-exclude_lines = [
-    "pragma: no cover",
-    "def __repr__",
-    "raise AssertionError",
-    "raise NotImplementedError",
-    "if __name__ == .__main__.:",
-    "if TYPE_CHECKING:",
-    "class .*\\bProtocol\\):",
-    "@(abc\\.)?abstractmethod",
-    "except ImportError",
-]
+exclude_also = ["@abstractmethod"]
 show_missing = true
 precision = 2
 fail_under = 90

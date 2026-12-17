@@ -1,6 +1,9 @@
-import pytest
 import json
+from datetime import datetime
 from unittest.mock import MagicMock, patch
+
+import pytest
+
 from chat_analysis.llm_analyzer import LLMAnalyzer, AnalyzerConfig
 
 
@@ -90,3 +93,39 @@ async def test_analyze_integration(llm_analyzer):
         result = llm_analyzer.analyze(messages_text, metadata, "Chat")
         assert result.category == "Test"
         assert result.summary == "S"
+
+
+def test_load_default_prompt(llm_analyzer, monkeypatch, tmp_path):
+    monkeypatch.setenv("PROMPTS_DIR", str(tmp_path))
+    assert "JSON format" in llm_analyzer._load_default_prompt()
+    (tmp_path / "chat_categorizer.md").write_text("Classify café chats", encoding="utf-8")
+    assert llm_analyzer._load_default_prompt() == "Classify café chats"
+
+
+def test_parse_response_plain_fence_and_quiet_failure(llm_analyzer, capsys):
+    llm_analyzer.config.verbose = False
+    assert llm_analyzer._parse_response('```\n{"summary":"Welcome"}\n```') == {"summary": "Welcome"}
+    assert llm_analyzer._parse_response("invalid")["category"] == "Unknown"
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "date_range",
+    [{"end": "2025-01-03"}, {"start": "yesterday"}, {"start": "2025-01-03", "end": "2025-01-02"}],
+)
+def test_create_result_invalid_dates(llm_analyzer, date_range):
+    analysis = {"discussions": [{"date": "invalid", "title": "Welcome"}]}
+    metadata = {"total_messages": 5, "date_range": date_range}
+    start = datetime.now()
+    result = llm_analyzer._create_result(analysis, "Chat", metadata)
+    assert start <= result.discussions[0].date <= result.analyzed_at
+    assert result.activity_metrics.messages_per_day == 0
+    assert result.activity_metrics.total_messages == 5
+
+
+def test_reject_unsupported_provider(llm_analyzer):
+    llm_analyzer.config.llm_provider = "unknown"
+    with pytest.raises(ValueError, match="Unsupported provider: unknown"):
+        llm_analyzer._call_llm("hello")
+    with pytest.raises(ValueError, match="Unsupported LLM provider: unknown"):
+        LLMAnalyzer(llm_analyzer.config)

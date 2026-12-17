@@ -76,9 +76,22 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+impl From<serde_yaml::Error> for Error {
+    fn from(err: serde_yaml::Error) -> Self {
+        Error::SerializationError(err.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_yaml_error_preserves_serialization_details() {
+        let error = serde_yaml::from_str::<serde_yaml::Value>("invalid: [").unwrap_err();
+        let details = error.to_string();
+        assert!(matches!(Error::from(error), Error::SerializationError(s) if s == details));
+    }
 
     #[test]
     fn test_error_display_session_not_found() {
@@ -233,6 +246,10 @@ mod tests {
         // `#[from]` exposes the wrapped io::Error as the source
         let source = err.source().expect("IoError has a source");
         assert_eq!(source.to_string(), "test");
+        assert_eq!(
+            source.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[test]

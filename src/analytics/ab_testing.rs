@@ -128,9 +128,14 @@ impl ABTestManager {
     /// Choose a variant using weighted random selection.
     fn choose_variant(&self) -> &PromptVariant {
         let total_weight: f64 = self.variants.iter().map(|v| v.weight).sum();
-        let mut pick = rand::rng().random_range(0.0..total_weight);
+        self.variant_at_weight(rand::rng().random_range(0.0..total_weight))
+    }
 
+    fn variant_at_weight(&self, mut pick: f64) -> &PromptVariant {
         for variant in &self.variants {
+            if variant.weight == 0.0 {
+                continue;
+            }
             pick -= variant.weight;
             if pick <= 0.0 {
                 return variant;
@@ -684,10 +689,24 @@ mod tests {
             PromptVariant::new("b", "B"),
         ]);
 
-        // "a" could only win if the draw from [0, 1) were exactly 0.0 (p = 2^-52 per draw).
+        assert_eq!(m.variant_at_weight(0.0).name, "b");
         for _ in 0..100 {
             assert_eq!(m.choose_variant().name, "b");
         }
+    }
+
+    #[test]
+    fn test_variant_weight_boundaries_preserve_paused_assignments() {
+        let m = manager(vec![
+            PromptVariant::new("control", "Hello"),
+            PromptVariant::new("paused", "Hi").with_weight(0.0),
+            PromptVariant::new("new", "Welcome").with_weight(2.0),
+        ]);
+        assert_eq!(m.variant_at_weight(0.0).name, "control");
+        assert_eq!(m.variant_at_weight(1.0).name, "control");
+        assert_eq!(m.variant_at_weight(1.0 + f64::EPSILON).name, "new");
+        assert_eq!(m.variant_at_weight(2.5).name, "new");
+        assert_eq!(m.variant_by_name("paused").unwrap().prompt, "Hi");
     }
 
     #[test]

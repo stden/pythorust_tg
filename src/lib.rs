@@ -17,8 +17,11 @@ pub mod analytics;
 pub mod bot_api;
 pub mod chat;
 pub mod config;
+pub mod date_utils;
+pub mod env_file;
 pub mod error;
 pub mod export;
+pub mod file_utils;
 pub mod history;
 pub mod integrations;
 pub mod lightrag;
@@ -30,10 +33,15 @@ pub use telegram_queue as queue;
 pub mod prompts;
 #[cfg(feature = "python")]
 pub mod python;
+pub mod rate_limit;
 pub mod reactions;
+pub mod retry;
 pub mod runtime;
+pub mod secrets;
 pub mod session;
 pub mod text_limits;
+pub mod text_utils;
+pub mod timecode;
 
 // Re-export common types
 pub use config::{ChatEntity, Config, KNOWN_SENDERS};

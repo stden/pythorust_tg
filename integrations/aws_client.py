@@ -159,13 +159,7 @@ class AWSClient:
             params["ResourceTypeFilters"] = resource_type_filters
 
         resources: List[Dict[str, Any]] = []
-        token: Optional[str] = None
         while True:
-            if token:
-                params["PaginationToken"] = token
-            elif "PaginationToken" in params:
-                params.pop("PaginationToken")
-
             response = tagging.get_resources(**params)
             for item in response.get("ResourceTagMappingList", []):
                 resources.append(
@@ -180,6 +174,7 @@ class AWSClient:
             token = response.get("PaginationToken")
             if not token:
                 break
+            params["PaginationToken"] = token
 
         return resources
 

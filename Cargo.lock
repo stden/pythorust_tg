@@ -4966,6 +4966,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.11.3",
+ "subtle",
  "telegram-core",
  "telegram-queue",
  "teloxide",

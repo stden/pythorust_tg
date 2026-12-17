@@ -793,6 +793,254 @@ pub fn telegram_reader(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::wrap_pymodule;
+
+    fn run_script(py: Python<'_>, globals: &Bound<'_, PyDict>, script: &str) -> PyResult<()> {
+        globals.set_item("script", script)?;
+        py.run(
+            c"from textwrap import dedent\nexec(dedent(script))",
+            Some(globals),
+            None,
+        )
+    }
+
+    fn run_reader(script: &str) -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("reader", wrap_pymodule!(telegram_reader)(py))?;
+            run_script(py, &globals, script)
+        })
+    }
+
+    // Rust can hold an exclusive borrow while Python calls back into an object.
+    // The binding must raise a Python exception instead of exposing partial data.
+    fn assert_reads_blocked<T: pyo3::PyClass<Frozen = pyo3::pyclass::boolean_struct::False>>(
+        object: &Bound<'_, T>,
+        methods: &[&str],
+    ) {
+        let _writer = object.borrow_mut();
+        for &method in methods {
+            let err = object.as_any().call_method0(method).unwrap_err();
+            assert!(err.is_instance_of::<PyRuntimeError>(object.py()), "{err}");
+            assert!(err.to_string().contains("borrowed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_python_rejects_invalid_constructors() -> PyResult<()> {
+        run_reader(
+            r#"
+                for cls in reader.ChatTarget, reader.Message, reader.SendResult:
+                    try:
+                        cls()
+                    except TypeError:
+                        pass
+                    else:
+                        raise AssertionError(f"{cls} requires a Telegram result")
+
+                for cls, args, kwargs in [
+                    (reader.SessionMetrics, (1,), {}),
+                    (reader.SessionMetrics, (1, 2, 'bot', 'now'), {'unknown': 1}),
+                    (reader.RetentionMetrics, ('ten', 1), {}),
+                    (reader.RetentionMetrics, (10,), {'total_users': 2}),
+                ]:
+                    try:
+                        cls(*args, **kwargs)
+                    except TypeError:
+                        pass
+                    else:
+                        raise AssertionError((cls, args, kwargs))
+            "#,
+        )
+    }
+
+    #[test]
+    fn test_python_datetime_preserves_offsets_and_rejects_invalid_dates() -> PyResult<()> {
+        run_reader(
+            r#"
+                for suffix, normalized in [('Z', '+00:00'), ('-05:30', '-05:30'), ('', '')]:
+                    date = '2024-02-29T01:03:05'
+                    assert reader.parse_iso_datetime(date + suffix) == {
+                        'year': '2024', 'month': '02', 'day': '29',
+                        'hour': '01', 'minute': '03', 'second': '05',
+                        'iso': date + normalized,
+                    }
+                assert reader.parse_iso_datetime('2023-02-29T01:03:05Z') is None
+            "#,
+        )
+    }
+
+    #[test]
+    fn test_python_reactions_preserve_order_and_default_invalid_fields() -> PyResult<()> {
+        run_reader(
+            r#"
+                reactions = [
+                    {'emoji': '👍', 'count': 4},
+                    {'emoji': '🔥', 'count': 'bad'},
+                    {'emoji': None, 'count': 2},
+                    {},
+                ]
+                assert reader.parse_reactions(reactions) == {
+                    'total': 6, 'emojis': '👍🔥',
+                    'breakdown': [
+                        {'emoji': '👍', 'count': 4}, {'emoji': '🔥', 'count': 0},
+                        {'emoji': '', 'count': 2}, {'emoji': '', 'count': 0},
+                    ],
+                }
+                assert reader.parse_reactions([]) == {'total': 0, 'emojis': '', 'breakdown': []}
+            "#,
+        )
+    }
+
+    #[test]
+    fn test_python_analytics_constructors_and_mutable_fields() -> PyResult<()> {
+        run_reader(
+            r#"
+                session = reader.SessionMetrics(12, 34, bot_name='store', session_start='09:00')
+                session.attach_message('/start', 'incoming')
+                assert not session.is_engaged()
+                session.attach_message('Need help', 'incoming')
+                session.attach_message('How can we help?', 'outgoing')
+                assert session.is_engaged() and not session.is_multi_turn()
+                assert session.total_messages() == 3
+                assert repr(session) == "SessionMetrics(session_id=12, user_id=34, bot='store', in=2, out=1)"
+
+                retention = reader.RetentionMetrics(total_users=10, d1_base=8)
+                assert retention.d7_rate() == 0
+                retention.d1_returned = 6
+                retention.d7_base = 4
+                retention.d7_returned = 1
+                assert (retention.d1_rate(), retention.d7_rate()) == (75, 25)
+                assert repr(retention) == 'RetentionMetrics(total=10, d1=75.0%, d7=25.0%)'
+            "#,
+        )
+    }
+
+    #[test]
+    fn test_python_analytics_cannot_read_during_rust_updates() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let session = Bound::new(py, SessionMetrics::new(1, 2, "bot".into(), "now".into()))?;
+            let retention = Bound::new(py, RetentionMetrics::new(10, 5))?;
+            assert_reads_blocked(
+                &session,
+                &["__repr__", "total_messages", "is_engaged", "is_multi_turn"],
+            );
+            assert_reads_blocked(&retention, &["__repr__", "d1_rate", "d7_rate"]);
+            assert_eq!(session.call_method0("total_messages")?.extract::<i32>()?, 0);
+            assert_eq!(retention.call_method0("d1_rate")?.extract::<f64>()?, 0.0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_python_export_dictionaries_preserve_optional_fields_and_reactions() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut channel = ChatTarget::from(("updates", &ChatEntity::Channel(42)));
+            channel.title = Some("News".into());
+            let target = Py::new(py, channel)?;
+            let message = Py::new(
+                py,
+                Message {
+                    id: 8,
+                    sender_id: None,
+                    sender: "Ann".into(),
+                    date: "2024-05-01".into(),
+                    text: "Hello!".into(),
+                    reply_to: Some(5),
+                    views: Some(12),
+                    forwards: None,
+                    reactions: HashMap::from([("🔥".into(), 2), ("👍".into(), 3)]),
+                    has_media: true,
+                },
+            )?;
+            let sent = Py::new(
+                py,
+                SendResult {
+                    message_id: 8,
+                    date: "2024-05-01".into(),
+                    chat_name: "updates".into(),
+                },
+            )?;
+            let locals = PyDict::new(py);
+            let methods = ["__repr__", "to_dict"];
+            assert_reads_blocked(target.bind(py), &methods);
+            assert_reads_blocked(message.bind(py), &methods);
+            assert_reads_blocked(sent.bind(py), &methods);
+            locals.set_item("target", &target)?;
+            locals.set_item("message", &message)?;
+            locals.set_item("sent", &sent)?;
+            run_script(
+                py,
+                &locals,
+                r#"
+                assert repr(target) == "ChatTarget(name='updates', kind='channel', id=Some(42), username=None)"
+                assert repr(message) == "Message(id=8, sender='Ann', text='Hello!')"
+                assert repr(sent) == "SendResult(message_id=8, chat='updates', date='2024-05-01')"
+                assert target.to_dict() == {
+                    'name': 'updates', 'type': 'channel', 'id': 42, 'title': 'News'
+                }
+                assert message.to_dict() == {
+                    'id': 8, 'sender_id': None, 'sender': 'Ann', 'date': '2024-05-01',
+                    'text': 'Hello!', 'reply_to': 5, 'views': 12, 'forwards': None,
+                    'reactions': {'👍': 3, '🔥': 2}, 'has_media': True,
+                }
+                assert sent.to_dict() == {'message_id': 8, 'date': '2024-05-01', 'chat': 'updates'}
+            "#,
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_python_chat_resolution_and_session() -> PyResult<()> {
+        if !crate::test_support::isolated(&[("TELEGRAM_SESSION_FILE", Some("fixture.session"))]) {
+            return Ok(());
+        }
+        std::fs::write("config.yml", "chats: {}")?;
+        run_reader(
+            r#"
+                assert reader.check_session() is False
+                assert reader.list_configured_chats() == []
+                assert reader.resolve_chat(' @helper ').to_dict() == {
+                    'name': '@helper', 'type': 'username', 'username': 'helper',
+                }
+                assert reader.resolve_chat('5000000000').id == 5000000000
+                for name, reason in [('  ', 'required'), ('missing', 'no chats configured')]:
+                    try:
+                        reader.resolve_chat(name)
+                    except RuntimeError as err:
+                        assert reason in str(err)
+                    else:
+                        raise AssertionError(name)
+            "#,
+        )?;
+
+        std::fs::write("fixture.session", [])?;
+        std::fs::write(
+            "config.yml",
+            "chats:\n  team: {type: group, id: 13}\n  contact: {type: user, id: 14}\n",
+        )?;
+        run_reader(
+            r#"
+                assert reader.check_session() is True
+                chats = {c.name: c.to_dict() for c in reader.list_configured_chats()}
+                assert chats == {
+                    'team': {'type': 'group', 'name': 'team', 'id': 13},
+                    'contact': {'type': 'user', 'name': 'contact', 'id': 14},
+                }
+                assert reader.resolve_chat(' team ').to_dict() == chats['team']
+                try:
+                    reader.resolve_chat('missing')
+                except RuntimeError as err:
+                    assert 'team' in str(err) and 'contact' in str(err)
+                else:
+                    raise AssertionError('missing chat resolved')
+            "#,
+        )
+    }
 
     #[test]
     fn test_chat_target_from_channel() {
