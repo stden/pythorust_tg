@@ -54,6 +54,7 @@ pub struct Queue {
     conn: Arc<Mutex<Connection>>,
     scope: String,
     drain: Duration,
+    worker_timeout: Duration,
 }
 pub struct Job {
     queue: Queue,
@@ -110,10 +111,15 @@ impl Queue {
             conn: Arc::new(Mutex::new(conn)),
             scope: scope.into(),
             drain: Duration::from_secs(20),
+            worker_timeout: Duration::from_secs(120),
         })
     }
     pub fn with_drain_timeout(mut self, deadline: Duration) -> Self {
         self.drain = deadline;
+        self
+    }
+    pub fn with_worker_timeout(mut self, deadline: Duration) -> Self {
+        self.worker_timeout = deadline;
         self
     }
     pub async fn cursor(&self, chat: i64) -> Result<Option<i64>> {
@@ -211,7 +217,7 @@ impl Queue {
     }
     async fn measure(&self) -> Result<()> {
         let conn = self.conn.lock().await;
-        if let Some(row) = conn
+        let row = conn
             .query(
                 "SELECT count(*),coalesce(unixepoch()-min(created),0) FROM jobs
             WHERE scope=? AND state NOT IN ('completed','skipped','failed')",
@@ -220,10 +226,9 @@ impl Queue {
             .await?
             .next()
             .await?
-        {
-            for (i, key) in ["depth", "oldest_seconds"].into_iter().enumerate() {
-                QUEUE.with_label_values(&[key]).set(row.get(i as i32)?);
-            }
+            .context("missing queue metrics row")?;
+        for (i, key) in ["depth", "oldest_seconds"].into_iter().enumerate() {
+            QUEUE.with_label_values(&[key]).set(row.get(i as i32)?);
         }
         Ok(())
     }
@@ -267,8 +272,9 @@ impl Queue {
                             Err(err) => break 'workers Err(err),
                         };
                         let work = handle(job.clone());
+                        let worker_timeout = self.worker_timeout;
                         pending.push(async move {
-                            let outcome = timeout(Duration::from_secs(120), work)
+                            let outcome = timeout(worker_timeout, work)
                                 .await.unwrap_or_else(|e| Err(e.into()));
                             job.finish(outcome, now()).await
                         });

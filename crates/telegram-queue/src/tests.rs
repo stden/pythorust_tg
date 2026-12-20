@@ -432,3 +432,142 @@ async fn test_exhausted_retry_budget_unblocks_next_event_in_order() -> Result<()
     assert_eq!(q.claim(at).await?.unwrap().message, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_ingest_clean_exit_reports_unexpected_transport_stop() -> Result<()> {
+    let q = Queue::open(":memory:", "bot").await?;
+    let err = q
+        .run(
+            async { Ok(()) },
+            |_| async { Ok(()) },
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("transport stopped unexpectedly"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_worker_finish_error_stops_supervisor_loop() -> Result<()> {
+    let q = Queue::open(":memory:", "bot").await?;
+    accept(&q, 1, 1, "new").await?;
+    let err = q
+        .run(
+            std::future::pending(),
+            |job| async move {
+                job.queue
+                    .conn
+                    .lock()
+                    .await
+                    .execute("UPDATE jobs SET owner=NULL WHERE id=?", [job.id])
+                    .await?;
+                Ok(())
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lost job lease"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_measure_failure_stops_supervisor_loop() -> Result<()> {
+    let q = Queue::open(":memory:", "bot").await?;
+    q.conn.lock().await.execute("DROP TABLE jobs", ()).await?;
+    let err = q
+        .run(
+            std::future::pending(),
+            |_| async { Ok(()) },
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no such table"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_worker_timeout_marks_job_for_retry() -> Result<()> {
+    let q = Queue::open(":memory:", "bot")
+        .await?
+        .with_worker_timeout(Duration::from_millis(20));
+    accept(&q, 1, 1, "new").await?;
+    let started = tokio::sync::Notify::new();
+    let stop = async {
+        started.notified().await;
+        for _ in 0..50 {
+            if status(&q).await? == "retry" {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("job did not transition to retry")
+    };
+    q.run(
+        std::future::pending(),
+        |_| {
+            let started = &started;
+            async move {
+                started.notify_one();
+                std::future::pending::<Result<()>>().await
+            }
+        },
+        stop,
+    )
+    .await?;
+    let conn = q.conn.lock().await;
+    let row = conn
+        .query("SELECT state,reason FROM jobs", ())
+        .await?
+        .next()
+        .await?
+        .unwrap();
+    assert_eq!(row.get::<String>(0)?, "retry");
+    assert!(row.get::<String>(1)?.contains("deadline has elapsed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_drain_preserves_first_worker_error_across_multiple_jobs() -> Result<()> {
+    let q = Queue::open(":memory:", "bot").await?;
+    accept(&q, 1, 1, "new").await?;
+    accept(&q, 2, 2, "new").await?;
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let both_started = tokio::sync::Notify::new();
+    let err = q
+        .run(
+            std::future::pending(),
+            |job| {
+                let started = &started;
+                let both_started = &both_started;
+                async move {
+                    if started.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                        both_started.notify_one();
+                    }
+                    if job.chat == 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        job.queue
+                            .conn
+                            .lock()
+                            .await
+                            .execute("UPDATE jobs SET owner=NULL WHERE id=?", [job.id])
+                            .await?;
+                        Ok(())
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(())
+                    }
+                }
+            },
+            async {
+                both_started.notified().await;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lost job lease"));
+    Ok(())
+}
