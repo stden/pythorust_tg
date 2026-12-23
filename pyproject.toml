@@ -14,7 +14,7 @@ dependencies = [
     "httpx>=0.29.0",
     "pymysql>=1.2.4",
     "aiohttp>=3.14.5",
-    "boto3>=1.44.23",
+    "boto3>=1.45.4",
     "mysql-connector-python>=26.10.0",
     "cryptography>=51.0.1",
 ]
