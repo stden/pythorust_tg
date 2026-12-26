@@ -164,4 +164,118 @@ mod tests {
             assert!(!permanent(StatusCode::from_u16(n).unwrap()));
         }
     }
+
+    #[test]
+    fn worker_error_requested_wait_and_openai_sdk_branches() {
+        assert!(openai_sdk(async_openai::config::OpenAIConfig::new()).is_ok());
+
+        let rate = worker_error(Error::RateLimited(Duration::from_secs(7)));
+        assert_eq!(
+            rate.downcast_ref::<crate::queue::RetryAfter>().unwrap().0,
+            Duration::from_secs(7)
+        );
+        let rejected = worker_error(Error::ProviderRejected("bad".into()));
+        assert!(rejected.is::<Permanent>());
+        let invalid = worker_error(Error::InvalidArgument("missing".into()));
+        assert!(invalid.is::<Permanent>());
+        let conn = worker_error(Error::ConnectionError("down".into()));
+        assert!(!conn.is::<Permanent>());
+
+        let future = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(5));
+        assert!(requested_wait(Some(&future)).is_some());
+        assert_eq!(requested_wait(Some("Thu, 01 Jan 1970 00:00:00 GMT")), None);
+        assert_eq!(requested_wait(Some("not-a-date")), None);
+    }
+
+    #[tokio::test]
+    async fn provider_execute_retries_transient_and_respects_no_retry() {
+        let server = httpmock::MockServer::start_async().await;
+        let first_503 = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/flaky");
+            then.status(503).header("Retry-After", "0");
+        });
+        let client = builder().build().unwrap();
+        let provider = Provider::new("Test", 1);
+
+        let resp = provider
+            .execute(
+                "Op",
+                client.get(format!("{}/flaky", server.base_url())),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(first_503.calls(), 3);
+
+        let no_retry_429 = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/limited");
+            then.status(429).header("Retry-After", "3");
+        });
+        let err = provider
+            .execute(
+                "Op",
+                client.get(format!("{}/limited", server.base_url())),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RateLimited(d) if d == Duration::from_secs(3)));
+        no_retry_429.assert_calls(1);
+
+        let no_header_429 = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/limited-plain");
+            then.status(429);
+        });
+        let plain_resp = provider
+            .execute(
+                "Op",
+                client.get(format!("{}/limited-plain", server.base_url())),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        no_header_429.assert_calls(1);
+
+        let err_conn = provider
+            .request(client.get(format!("{}/down", crate::test_support::unreachable_url())))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_conn, Error::ConnectionError(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_capacity_timeout() {
+        let provider = Provider::new("CapTest", 1);
+        let held = provider.slots.acquire().await.unwrap();
+        let client = builder().build().unwrap();
+        let err = provider
+            .execute("Op", client.get("http://127.0.0.1:9/noop"), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::ConnectionError(ref msg) if msg.contains("capacity timeout")));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn provider_retry_deadline_skips_long_retry() {
+        let client = builder().build().unwrap();
+        let provider = Provider::new("CapTest", 1);
+        let server = httpmock::MockServer::start_async().await;
+        let retry_long = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/slow-retry");
+            then.status(503).header("Retry-After", "120");
+        });
+        let resp = provider
+            .execute(
+                "Op",
+                client.get(format!("{}/slow-retry", server.base_url())),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        retry_long.assert_calls(1);
+    }
 }

@@ -275,4 +275,51 @@ mod tests {
         ack.assert_calls(1);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_accept_covers_error_unsupported_bot_command_and_poll_retry_after() -> Result<()> {
+        let q = Queue::open(":memory:", "bot-edge").await?;
+
+        let err_update: Update = serde_json::from_str(r#"{"update_id":1}"#)?;
+        assert!(accept(&q, 1, &err_update).await.is_err());
+
+        let callback_update: Update = serde_json::from_str(
+            r#"{"update_id":2,"callback_query":{"id":"cb1","from":{"id":7,"is_bot":false,"first_name":"A"},"chat_instance":"ci"}}"#,
+        )?;
+        assert!(accept(&q, 1, &callback_update).await?);
+        assert!(!accept(&q, 1, &callback_update).await?);
+
+        let bot_msg: Update = serde_json::from_str(
+            r#"{"update_id":3,"message":{"message_id":30,"date":1000,"text":"hi","from":{"id":8,"is_bot":true,"first_name":"B"},"chat":{"type":"private","id":43,"first_name":"test"}}}"#,
+        )?;
+        assert!(accept(&q, 1, &bot_msg).await?);
+
+        let cmd_msg = update(4, "message", "/help");
+        assert!(accept(&q, 1, &cmd_msg).await?);
+
+        let empty_msg: Update = serde_json::from_str(
+            r#"{"update_id":5,"message":{"message_id":31,"date":1000,"chat":{"type":"private","id":43,"first_name":"test"}}}"#,
+        )?;
+        assert!(accept(&q, 1, &empty_msg).await?);
+
+        let server = MockServer::start_async().await;
+        let retry_mock = server.mock(|when, then| {
+            when.method(POST);
+            then.status(429).json_body(json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry later",
+                "parameters": {"retry_after": 0}
+            }));
+        });
+        let bot = Bot::new("100:test").set_api_url(server.base_url().parse()?);
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            poll(&bot, |_| async { Ok(true) }),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert!(retry_mock.calls() >= 1);
+        Ok(())
+    }
 }

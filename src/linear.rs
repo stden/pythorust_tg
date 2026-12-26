@@ -902,4 +902,31 @@ mod tests {
 
         assert!(err.to_string().contains("Не удалось обновить кеш команд"));
     }
+
+    #[test]
+    fn env_guard_restores_existing_value_on_drop() {
+        if crate::test_support::isolated(&[("LINEAR_TEST_GUARD", Some("before"))]) {
+            {
+                let _g = EnvGuard::set("LINEAR_TEST_GUARD", "after");
+                assert_eq!(env::var("LINEAR_TEST_GUARD").as_deref(), Ok("after"));
+            }
+            assert_eq!(env::var("LINEAR_TEST_GUARD").as_deref(), Ok("before"));
+
+            {
+                let _g = EnvGuard::clear("LINEAR_TEST_GUARD");
+                assert!(env::var("LINEAR_TEST_GUARD").is_err());
+            }
+            assert_eq!(env::var("LINEAR_TEST_GUARD").as_deref(), Ok("before"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_linear_truncated_body_and_env_restore() {
+        let url = crate::test_support::spawn_truncated_http_server().await;
+        let client = LinearClient::with_base_url("test-key", url).expect("client");
+        let err = client.get_team_id("APP").await.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Не удалось прочитать ответ Linear"));
+    }
 }

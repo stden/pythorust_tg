@@ -417,4 +417,19 @@ mod tests {
         assert_eq!(idle.read(&mut [0u8]).await?, 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn malformed_http_request_logs_connection_error_without_panicking() -> anyhow::Result<()>
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (stream, peer) = listener.accept().await?;
+        client.write_all(b"NOT VALID HTTP\r\n\r\n").await?;
+        client.shutdown().await?;
+        serve_connection(stream, peer).await;
+        let _ = client.read(&mut [0u8]).await?;
+        Ok(())
+    }
 }

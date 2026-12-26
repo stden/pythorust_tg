@@ -707,4 +707,43 @@ mod tests {
         assert_eq!(reply, "ok");
         mock.assert_calls(1);
     }
+
+    #[tokio::test]
+    async fn test_truncated_response_and_env_restore() {
+        {
+            let _lock = ENV_LOCK.lock().unwrap();
+            let _outer = EnvGuard::set("ANTHROPIC_BASE_URL", "https://first.test");
+            {
+                let _inner = EnvGuard::set("ANTHROPIC_BASE_URL", "https://second.test");
+                assert_eq!(
+                    env::var("ANTHROPIC_BASE_URL").as_deref(),
+                    Ok("https://second.test")
+                );
+            }
+            assert_eq!(
+                env::var("ANTHROPIC_BASE_URL").as_deref(),
+                Ok("https://first.test")
+            );
+        }
+
+        let url = crate::test_support::spawn_truncated_http_server().await;
+        let client = ClaudeClient {
+            http: super::super::http::builder().build().unwrap(),
+            api_key: "key".to_string(),
+            base_url: url,
+            model: "claude".to_string(),
+        };
+        assert!(client
+            .chat("hi")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read response"));
+        assert!(client
+            .analyze_image("https://example.com/a.png", "desc")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read response"));
+    }
 }

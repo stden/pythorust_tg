@@ -853,4 +853,38 @@ mod tests {
         .await?;
         assert_reaped(dir.path())
     }
+
+    #[test]
+    fn test_allowed_users_load_state_directory_and_stderr_detail() -> Result<()> {
+        if crate::test_support::isolated(&[
+            ("OPS_TEST_ALLOWED_USERS", Some("42, 43")),
+            ("OPS_STATE_DIR", None),
+            ("HOME", Some("/tmp/ops-test-home")),
+        ]) {
+            let users = AllowedUsers::load(&[1], "OPS_TEST_ALLOWED_USERS")?;
+            assert!(users.allows(Some(1)));
+            assert!(users.allows(Some(42)));
+            assert!(!users.allows(None));
+            assert_eq!(
+                state_directory()?,
+                PathBuf::from("/tmp/ops-test-home/.local/state/telegram-reader/ops")
+            );
+        }
+
+        let stderr_only = CommandResult {
+            code: 2,
+            stdout: "  \n".to_string(),
+            stderr: "  boom  \n".to_string(),
+        };
+        assert_eq!(stderr_only.detail(), "boom");
+        Ok(())
+    }
+
+    #[test]
+    fn test_state_directory_prefers_ops_state_dir_when_set() -> Result<()> {
+        if crate::test_support::isolated(&[("OPS_STATE_DIR", Some("/tmp/custom-ops-state"))]) {
+            assert_eq!(state_directory()?, PathBuf::from("/tmp/custom-ops-state"));
+        }
+        Ok(())
+    }
 }

@@ -1033,6 +1033,107 @@ mod contract {
         }
     }
 
+    fn dense_vectors_output(data: Vec<f32>) -> qdrant_client::qdrant::VectorsOutput {
+        use qdrant_client::qdrant::{
+            vectors_output::VectorsOptions, DenseVector, VectorOutput, VectorsOutput,
+        };
+        VectorsOutput {
+            vectors_options: Some(VectorsOptions::Vector(VectorOutput {
+                vector: Some(vector_output::Vector::Dense(DenseVector { data })),
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[test]
+    fn test_message_payload_and_prepare_update_offline() -> Result<()> {
+        let mut msg = AnalyzedMessage::new(
+            7,
+            -99,
+            "Eng".into(),
+            12,
+            "Alice".into(),
+            "Hello vector".into(),
+            chrono::Utc::now(),
+        )
+        .for_account(3);
+        msg.reactions_observed = true;
+        msg.reaction_count = 2;
+        msg.reactions = vec!["👍".into()];
+        msg.reply_to_id = Some(5);
+        msg.reply_chat_id = Some(-99);
+        msg.sentiment = Some(0.75);
+
+        assert!(message_point(&msg).is_none());
+        msg.embedding = Some(vec![]);
+        assert!(message_point(&msg).is_none());
+
+        msg.embedding = Some(vec![0.5, 0.25, 0.0, 1.0]);
+        let pt = message_point(&msg).expect("point with non-empty embedding");
+        assert!(pt.payload.contains_key("reply_to_id"));
+        assert!(pt.payload.contains_key("reply_chat_id"));
+        assert!(pt.payload.contains_key("sentiment"));
+        assert!(pt.payload.contains_key("reaction_count"));
+
+        let stored_same = RetrievedPoint {
+            id: Some(msg.id.to_string().into()),
+            payload: message_payload(&msg, 4),
+            vectors: Some(dense_vectors_output(vec![0.5, 0.25, 0.0, 1.0])),
+            ..Default::default()
+        };
+        assert!(prepare_update(&msg, stored_same, 4)?.is_none());
+
+        let mut newer_payload = message_payload(&msg, 4);
+        newer_payload.insert("source_version".into(), (msg.source_version + 5).into());
+        let stored_newer = RetrievedPoint {
+            payload: newer_payload,
+            ..Default::default()
+        };
+        assert!(prepare_update(&msg, stored_newer, 4)?.is_none());
+
+        let mut wrong_vec = RetrievedPoint {
+            payload: message_payload(&msg, 4),
+            vectors: Some(dense_vectors_output(vec![1.0, 2.0])),
+            ..Default::default()
+        };
+        assert!(prepare_update(&msg, wrong_vec.clone(), 4).is_err());
+
+        wrong_vec.vectors = Some(dense_vectors_output(vec![0.5, 0.25, 0.0, 1.0]));
+        let mut msg_without_reactions = msg.clone();
+        msg_without_reactions.reactions_observed = false;
+        msg_without_reactions.reaction_count = 0;
+        msg_without_reactions.reactions.clear();
+        msg_without_reactions.embedding = None;
+        let unchanged_with_preserved_reactions =
+            prepare_update(&msg_without_reactions, wrong_vec, 4)?;
+        assert!(unchanged_with_preserved_reactions.is_none());
+
+        let mut changed_meta = msg.clone();
+        changed_meta.embedding = None;
+        changed_meta.sender_name = "Alice B.".into();
+        let stored_old_meta = RetrievedPoint {
+            payload: message_payload(&msg, 4),
+            vectors: Some(dense_vectors_output(vec![0.5, 0.25, 0.0, 1.0])),
+            ..Default::default()
+        };
+        let reused = prepare_update(&changed_meta, stored_old_meta, 4)?
+            .expect("metadata change should keep vector");
+        assert_eq!(reused.embedding, Some(vec![0.5, 0.25, 0.0, 1.0]));
+
+        let mut changed_text = msg;
+        changed_text.embedding = None;
+        changed_text.text = "Completely new body".into();
+        let stored_for_hash_miss = RetrievedPoint {
+            payload: message_payload(&changed_meta, 4),
+            vectors: Some(dense_vectors_output(vec![0.5, 0.25, 0.0, 1.0])),
+            ..Default::default()
+        };
+        let reembed = prepare_update(&changed_text, stored_for_hash_miss, 4)?
+            .expect("text change requires re-embedding");
+        assert!(reembed.embedding.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires a fresh disposable TEST_INDEX_QDRANT_URL"]
     async fn test_qdrant_deduplicates_edits_and_reuses_vectors() -> Result<()> {

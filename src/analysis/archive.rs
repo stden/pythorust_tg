@@ -184,6 +184,105 @@ mod tests {
             reactions(&message_from_raw(&client, observed(7))),
             Some(vec![("paid".into(), 7)])
         );
+
+        let mut mixed = observed(1);
+        if let Some(tl::enums::MessageReactions::Reactions(ref mut mr)) = mixed.reactions {
+            mr.results = vec![
+                tl::types::ReactionCount {
+                    chosen_order: None,
+                    count: 2,
+                    reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                        emoticon: "🔥".into(),
+                    }),
+                }
+                .into(),
+                tl::types::ReactionCount {
+                    chosen_order: None,
+                    count: 3,
+                    reaction: tl::enums::Reaction::CustomEmoji(tl::types::ReactionCustomEmoji {
+                        document_id: 999,
+                    }),
+                }
+                .into(),
+                tl::types::ReactionCount {
+                    chosen_order: None,
+                    count: 1,
+                    reaction: tl::enums::Reaction::Empty,
+                }
+                .into(),
+            ];
+        }
+        assert_eq!(
+            reactions(&message_from_raw(&client, mixed)),
+            Some(vec![
+                ("🔥".into(), 2),
+                ("custom:999".into(), 3),
+                ("empty".into(), 1),
+            ])
+        );
+
+        let service = message_from_raw(
+            &client,
+            tl::types::MessageService {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                reactions_are_possible: false,
+                silent: false,
+                post: false,
+                legacy: false,
+                id: 5,
+                from_id: None,
+                peer_id: tl::types::PeerUser { user_id: 1 }.into(),
+                saved_peer_id: None,
+                reply_to: None,
+                date: 0,
+                action: tl::enums::MessageAction::Empty,
+                reactions: None,
+                ttl_period: None,
+            },
+        );
+        assert_eq!(reactions(&service), None);
+    }
+
+    #[test]
+    fn test_pool_builds_from_database_url() {
+        if crate::test_support::isolated(&[("DATABASE_URL", Some("mysql://u:p@127.0.0.1:3306/db"))])
+        {
+            assert!(pool().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_pool_builds_from_mysql_env() {
+        if crate::test_support::isolated(&[
+            ("DATABASE_URL", None),
+            ("MYSQL_HOST", Some("127.0.0.1")),
+            ("MYSQL_PORT", Some("3307")),
+            ("MYSQL_DATABASE", Some("db")),
+            ("MYSQL_USER", Some("user")),
+            ("MYSQL_PASSWORD", Some("pass")),
+        ]) {
+            assert!(pool().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_pool_rejects_invalid_mysql_port() {
+        if crate::test_support::isolated(&[
+            ("DATABASE_URL", None),
+            ("MYSQL_PORT", Some("bad-port")),
+            ("MYSQL_PASSWORD", Some("pass")),
+        ]) {
+            assert!(pool().is_err());
+        }
+    }
+
+    #[test]
+    fn test_pool_requires_mysql_password() {
+        if crate::test_support::isolated(&[("DATABASE_URL", None), ("MYSQL_PASSWORD", None)]) {
+            assert!(pool().is_err());
+        }
     }
 
     #[tokio::test]

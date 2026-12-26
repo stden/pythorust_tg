@@ -1719,4 +1719,30 @@ mod tests {
         assert!(restored);
         assert!(!tmp.path().join("restore_temp").exists());
     }
+
+    #[tokio::test]
+    async fn test_cleanup_and_restore_with_captured_logs_and_workflows() {
+        let _logs = crate::test_support::LogCapture::start();
+        let server = MockServer::start_async().await;
+        let tmp = tempdir().expect("tempdir");
+        mock_n8n_api(
+            &server,
+            json!([{ "id": "w1", "name": "Flow", "active": true }]),
+            json!([]),
+        );
+        let mut config = backup_config(&server.base_url(), tmp.path());
+        config.retention_days = 1;
+        config.max_backups = 1;
+
+        let archive = create_backup(&config).await.expect("backup");
+        assert!(restore_backup(&config, &archive).await.expect("restore"));
+
+        std::fs::write(tmp.path().join("n8n_backup_old.tar.gz"), b"x").expect("write");
+        let old = tmp.path().join("n8n_backup_old.tar.gz");
+        let _ = old;
+        let list = list_backups(&config).await.expect("list");
+        assert!(!list.is_empty());
+        let (_, removed_by_count) = cleanup_backups(&config).await.expect("cleanup");
+        assert_eq!(removed_by_count, 1);
+    }
 }

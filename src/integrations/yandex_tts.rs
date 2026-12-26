@@ -835,4 +835,37 @@ mod tests {
         assert!(err.to_string().contains("Yandex TTS error 400"));
         assert!(err.to_string().contains("bad ssml"));
     }
+
+    #[tokio::test]
+    async fn test_truncated_bodies_and_list_voices() {
+        list_voices();
+
+        let dir = tempdir().expect("tempdir");
+        let audio = dir.path().join("in.ogg");
+        fs::write(&audio, b"OggS").await.expect("write audio");
+        let out = dir.path().join("out.mp3");
+        let url = crate::test_support::spawn_truncated_http_server().await;
+        let client = YandexTTSClient::new(Some("key".into()), None, "folder".into())
+            .unwrap()
+            .with_urls(&url, &url);
+
+        assert!(client
+            .text_to_speech("hi", &out, "alena", Emotion::Neutral, 1.0, AudioFormat::Mp3)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read audio"));
+        assert!(client
+            .speech_to_text(&audio, "ru-RU", STTTopic::General)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read response"));
+        assert!(client
+            .text_to_speech_ssml("<speak>hi</speak>", &out, "alena")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read audio"));
+    }
 }

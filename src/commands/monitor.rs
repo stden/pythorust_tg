@@ -540,4 +540,13 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn test_check_url_handles_truncated_body_gracefully() {
+        let url = crate::test_support::spawn_truncated_http_server().await;
+        let res = check_url(&url, 2).await;
+        assert_eq!(res.status, Some(200));
+        assert!(res.is_healthy);
+        assert_eq!(res.content_hash, None);
+    }
 }

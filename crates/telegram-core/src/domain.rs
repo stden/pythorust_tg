@@ -40,6 +40,8 @@ pub struct Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
     #[test]
     fn test_peer_namespace_and_edit_identity() {
         let key = MessageKey::new(1, -2, 3);
@@ -51,5 +53,53 @@ mod tests {
             key.event("new").action("linear"),
             key.event("new").action("reply")
         );
+    }
+
+    #[test]
+    fn test_message_key_uniqueness_and_extreme_ids() {
+        let mut keys = HashSet::new();
+        for account in [1, 2] {
+            for dialog in [-1001234567890, -42, 42] {
+                for message in [1, 2] {
+                    assert!(keys.insert(MessageKey::new(account, dialog, message)));
+                }
+            }
+        }
+        assert_eq!(keys.len(), 12);
+
+        let min_key = MessageKey::new(i64::MIN, i64::MIN, i64::MIN);
+        let max_key = MessageKey::new(i64::MAX, i64::MAX, i64::MAX);
+        assert_eq!(
+            min_key.to_string(),
+            format!("tg:{}:{}:{}", i64::MIN, i64::MIN, i64::MIN)
+        );
+        assert_eq!(
+            max_key.to_string(),
+            format!("tg:{}:{}:{}", i64::MAX, i64::MAX, i64::MAX)
+        );
+        assert_ne!(min_key, max_key);
+    }
+
+    #[test]
+    fn test_conversation_copy_eq_and_event_actions() {
+        let c1 = Conversation {
+            account: 7,
+            chat: -100,
+            user: 99,
+        };
+        let c2 = c1;
+        assert_eq!(c1, c2);
+        assert_ne!(
+            c1,
+            Conversation {
+                account: 7,
+                chat: -101,
+                user: 99,
+            }
+        );
+
+        let ev = MessageKey::new(7, -100, 12).event("edit:3");
+        assert_eq!(ev.action("reply"), "tg:7:-100:12:edit:3:reply");
+        assert_eq!(ev.action("linear"), "tg:7:-100:12:edit:3:linear");
     }
 }

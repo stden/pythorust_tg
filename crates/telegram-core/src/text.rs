@@ -59,4 +59,34 @@ mod tests {
         assert_eq!(parts.concat(), s);
         assert_eq!(telegram_chunks("").count(), 0);
     }
+
+    #[test]
+    fn test_utf16_boundary_and_prefix_suffix_extremes() {
+        // 2048 emojis == 4096 UTF-16 units exactly; 2049 must split cleanly.
+        let exact = "😁".repeat(2048);
+        assert_eq!(
+            telegram_chunks(&exact).collect::<Vec<_>>(),
+            vec![exact.as_str()]
+        );
+
+        let over = "😁".repeat(2049);
+        let split: Vec<_> = telegram_chunks(&over).collect();
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].encode_utf16().count(), 4096);
+        assert_eq!(split[1], "😁");
+
+        let mixed = "Hello Привет 你好 😁!".repeat(350);
+        let parts: Vec<_> = telegram_chunks(&mixed).collect();
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= 4096));
+        assert_eq!(parts.concat(), mixed);
+
+        let sample = "aя😁";
+        assert_eq!(prefix_bytes(sample, 0), "");
+        assert_eq!(suffix_bytes(sample, 0), "");
+        assert_eq!(prefix_bytes(sample, 100), sample);
+        assert_eq!(suffix_bytes(sample, 100), sample);
+        assert_eq!(prefix_chars(sample, 0), "");
+        assert_eq!(prefix_chars(sample, 100), sample);
+    }
 }

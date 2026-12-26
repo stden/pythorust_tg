@@ -492,4 +492,47 @@ mod tests {
 
         assert!(matches!(result, Err(Error::MySqlError(_))));
     }
+
+    #[test]
+    fn test_dialog_evaluator_new_uses_openai_api_key_from_env() -> Result<()> {
+        if crate::test_support::isolated(&[("OPENAI_API_KEY", Some("env-eval-key"))]) {
+            let evaluator = DialogEvaluator::new(crate::test_support::unreachable_mysql_pool())?;
+            assert_eq!(evaluator.model, "gpt-4o");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_evaluate_session_succeeds_with_mock_openai_and_logs() -> Result<()> {
+        let _logs = crate::test_support::LogCapture::start();
+        let server = httpmock::MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/chat/completions");
+            then.status(200).json_body(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "Общая оценка: 9/10" } }]
+            }));
+        });
+
+        let client = OpenAIClient::new("test-key")?.with_base_url(server.base_url());
+        let evaluator =
+            DialogEvaluator::with_client(crate::test_support::unreachable_mysql_pool(), client);
+        assert!(evaluator.evaluate_session(1, &[]).await.is_err());
+
+        let result = evaluator
+            .evaluate_session(
+                7,
+                &[DialogMessage {
+                    direction: MessageDirection::Incoming,
+                    message_text: "Здравствуйте".to_string(),
+                }],
+            )
+            .await?;
+
+        assert_eq!(result.session_id, 7);
+        assert_eq!(result.message_count, 1);
+        assert_eq!(result.evaluation, "Общая оценка: 9/10");
+        mock.assert_calls(1);
+        Ok(())
+    }
 }

@@ -714,4 +714,39 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].message_text, "keep me");
     }
+
+    #[tokio::test]
+    async fn test_index_messages_duplicate_key_records_batch_error_context() {
+        let mut rag = LightRAGRetriever::with_local(LightRAGConfig::default());
+        let msg = sample_message(11, "Alice", "Duplicate batch trigger message");
+
+        let err = index_messages(&mut rag, &[msg.clone(), msg], 2)
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("LightRAG batch failed after 0 confirmed messages"));
+    }
+
+    #[test]
+    fn test_mysql_pool_from_env_uses_database_url_or_mysql_vars() {
+        if crate::test_support::isolated(&[("DATABASE_URL", Some("mysql://u:p@127.0.0.1:3306/db"))])
+        {
+            assert!(mysql_pool_from_env().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_mysql_pool_from_env_falls_back_to_mysql_vars() {
+        if crate::test_support::isolated(&[
+            ("DATABASE_URL", None),
+            ("MYSQL_HOST", Some("127.0.0.1")),
+            ("MYSQL_PORT", Some("3306")),
+            ("MYSQL_DATABASE", Some("db")),
+            ("MYSQL_USER", Some("reader")),
+            ("MYSQL_PASSWORD", Some("pw")),
+        ]) {
+            assert!(mysql_pool_from_env().is_ok());
+        }
+    }
 }

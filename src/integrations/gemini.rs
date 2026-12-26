@@ -740,4 +740,43 @@ mod tests {
         assert_eq!(reply, "ok");
         mock.assert_calls(1);
     }
+
+    #[tokio::test]
+    async fn test_truncated_response_and_env_restore() {
+        {
+            let _lock = ENV_LOCK.lock().unwrap();
+            let _outer = EnvGuard::set("GEMINI_BASE_URL", "https://first.test");
+            {
+                let _inner = EnvGuard::set("GEMINI_BASE_URL", "https://second.test");
+                assert_eq!(
+                    env::var("GEMINI_BASE_URL").as_deref(),
+                    Ok("https://second.test")
+                );
+            }
+            assert_eq!(
+                env::var("GEMINI_BASE_URL").as_deref(),
+                Ok("https://first.test")
+            );
+        }
+
+        let url = crate::test_support::spawn_truncated_http_server().await;
+        let client = GeminiClient {
+            http: super::super::http::builder().build().unwrap(),
+            api_key: "key".to_string(),
+            base_url: url,
+            model: "gemini-2.0-flash".to_string(),
+        };
+        assert!(client
+            .chat("hi")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read response"));
+        assert!(client
+            .analyze_image(b"png", "desc", "image/png")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read response"));
+    }
 }

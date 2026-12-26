@@ -371,4 +371,94 @@ mod tests {
         assert_eq!(ids.into_inner().unwrap(), [90, 91, 92, 93]);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_ingestion_service_skip_and_delivery_errors() -> Result<()> {
+        let client = offline_telegram_client();
+        let service = message_from_raw(
+            &client,
+            grammers_tl_types::types::MessageService {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                reactions_are_possible: false,
+                silent: false,
+                post: false,
+                legacy: false,
+                id: 99,
+                from_id: None,
+                peer_id: grammers_tl_types::types::PeerUser { user_id: 1 }.into(),
+                saved_peer_id: None,
+                reply_to: None,
+                date: 0,
+                action: grammers_tl_types::enums::MessageAction::Empty,
+                reactions: None,
+                ttl_period: None,
+            },
+        );
+        assert_eq!(skip(&service, &|_, _| true), Some("service"));
+
+        let q = Queue::open(":memory:", "ing-skip").await?;
+        let peer = PeerId::from_bot_api_dialog_id(123)
+            .unwrap()
+            .to_ambient_ref();
+        let mut iter = [Ok(Some(service))].into_iter();
+        record_history(&q, 1, peer, &|_, _| true, async || {
+            iter.next().unwrap_or(Ok(None))
+        })
+        .await?;
+        assert_eq!(q.cursor(123).await?, Some(99));
+
+        q.ingest(123, 200, "ev:bad", "{bad-json", None, None)
+            .await?;
+        q.ingest(0, 201, "ev:bad-peer", "", None, None).await?;
+        let valid_payload = serde_json::to_string(&Incoming {
+            text: "hi".into(),
+            sender: 1,
+            auth: 0,
+        })?;
+        q.ingest(123, 202, "ev:ok", &valid_payload, None, None)
+            .await?;
+
+        let done = tokio::sync::Notify::new();
+        let seen = std::sync::Mutex::new(Vec::new());
+        q.run(
+            std::future::pending(),
+            |job| {
+                let (client, done, seen) = (&client, &done, &seen);
+                async move {
+                    match job.message {
+                        200 => assert!(Incoming::from_job(&job).is_err()),
+                        201 => {
+                            let inc = Incoming {
+                                text: "hi".into(),
+                                sender: 1,
+                                auth: 0,
+                            };
+                            assert!(matches!(
+                                inc.reply(client, &job, "hi".into()).await,
+                                Err(DeliveryError::Rejected(_))
+                            ));
+                        }
+                        202 => {
+                            let inc = Incoming::from_job(&job)?;
+                            assert!(deliver(client, &job, &inc, "   ").await.is_err());
+                            assert!(inc.reply(client, &job, "hi".into()).await.is_err());
+                            done.notify_one();
+                        }
+                        _ => {}
+                    }
+                    seen.lock().unwrap().push(job.message);
+                    Ok(())
+                }
+            },
+            async {
+                tokio::time::timeout(Duration::from_secs(3), done.notified()).await?;
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(seen.into_inner().unwrap().len(), 3);
+        Ok(())
+    }
 }

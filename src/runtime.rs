@@ -67,3 +67,74 @@ pub async fn with_metrics_addr<T>(
         result=&mut work=>result,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::isolated;
+
+    #[test]
+    fn drain_timeout_default_is_20s() {
+        if isolated(&[("TELEGRAM_DRAIN_SECONDS", None)]) {
+            assert_eq!(drain_timeout().unwrap(), std::time::Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn drain_timeout_accepts_custom_seconds() {
+        if isolated(&[("TELEGRAM_DRAIN_SECONDS", Some("5"))]) {
+            assert_eq!(drain_timeout().unwrap(), std::time::Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn drain_timeout_rejects_zero() {
+        if isolated(&[("TELEGRAM_DRAIN_SECONDS", Some("0"))]) {
+            assert!(drain_timeout().is_err());
+        }
+    }
+
+    #[test]
+    fn drain_timeout_rejects_above_upper_bound() {
+        if isolated(&[("TELEGRAM_DRAIN_SECONDS", Some("121"))]) {
+            assert!(drain_timeout().is_err());
+        }
+    }
+
+    #[test]
+    fn drain_timeout_rejects_non_numeric() {
+        if isolated(&[("TELEGRAM_DRAIN_SECONDS", Some("not-a-number"))]) {
+            assert!(drain_timeout().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn open_queue_creates_queue_file_in_isolated_dir() -> Result<()> {
+        if isolated(&[
+            ("TELEGRAM_QUEUE_FILE", None),
+            ("TELEGRAM_DRAIN_SECONDS", Some("5")),
+        ]) {
+            let _q = open_queue("svc", 7).await?;
+            assert!(std::path::Path::new("telegram-jobs.sqlite3").exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn with_metrics_and_with_metrics_addr_cover_all_paths() -> Result<()> {
+        assert_eq!(with_metrics_addr(None, async { 11 }).await, 11);
+        assert_eq!(
+            with_metrics_addr(Some("invalid-addr"), async { 22 }).await,
+            22
+        );
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = occupied.local_addr()?.to_string();
+        assert_eq!(with_metrics_addr(Some(&addr), async { 33 }).await, 33);
+
+        if isolated(&[("METRICS_ADDR", None)]) {
+            assert_eq!(with_metrics(async { 44 }).await, 44);
+        }
+        Ok(())
+    }
+}

@@ -1150,6 +1150,33 @@ mod tests {
             assert_eq!(result.score, cloned.score);
         }
     }
+
+    #[tokio::test]
+    async fn open_rejects_already_open_or_non_empty_retriever_and_validates_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rag.sqlite3");
+        let rag = LightRAGRetriever::with_local(LightRAGConfig::default())
+            .open(&path, true)
+            .await
+            .unwrap();
+        assert!(rag
+            .backend
+            .validate_vector(&vec![0.0; rag.backend.dimension() - 1])
+            .is_err());
+        assert!(rag
+            .backend
+            .validate_vector(&vec![f32::NAN; rag.backend.dimension()])
+            .is_err());
+        let err = rag.open(&path, false).await.err().unwrap();
+        assert!(err.to_string().contains("open a fresh retriever"));
+
+        let mut non_empty = LightRAGRetriever::with_local(LightRAGConfig::default());
+        non_empty.ingest("doc", "hello world").await.unwrap();
+        assert!(non_empty
+            .open(dir.path().join("other.sqlite3"), true)
+            .await
+            .is_err());
+    }
 }
 
 #[cfg(test)]

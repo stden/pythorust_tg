@@ -6,9 +6,16 @@ use prometheus::{register_int_counter_vec, register_int_gauge_vec, IntCounterVec
 use std::{
     future::Future,
     path::Path,
+    pin::Pin,
     sync::{Arc, LazyLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+type RunFuture<'a> = Pin<&'a mut (dyn Future<Output = Result<()>> + 'a)>;
+type RunHandler<'a> = &'a (dyn Fn(Arc<Job>) -> BoxFuture<'a, Result<()>> + 'a);
+type PrepareFuture<'a> = Pin<&'a mut (dyn Future<Output = Result<String>> + 'a)>;
+type SendFn<'a> = Box<dyn FnOnce(String) -> BoxFuture<'a, Result<String, DeliveryError>> + 'a>;
 use tokio::{
     sync::Mutex,
     time::{interval, timeout},
@@ -98,6 +105,10 @@ impl std::error::Error for Permanent {}
 
 impl Queue {
     pub async fn open(path: impl AsRef<Path>, scope: &str) -> Result<Self> {
+        Self::open_path(path.as_ref(), scope).await
+    }
+
+    async fn open_path(path: &Path, scope: &str) -> Result<Self> {
         let db = Builder::new_local(path).build().await?;
         let conn = db.connect()?;
         conn.busy_timeout(Duration::from_secs(3))?;
@@ -242,11 +253,23 @@ impl Queue {
         F: Future<Output = Result<()>>,
         S: Future<Output = Result<()>>,
     {
+        let mut ingest = std::pin::pin!(ingest);
+        let mut stop = std::pin::pin!(stop);
+        let dispatch = |job: Arc<Job>| -> BoxFuture<'_, Result<()>> { Box::pin(handle(job)) };
+        self.run_inner(ingest.as_mut(), &dispatch, stop.as_mut())
+            .await
+    }
+
+    async fn run_inner(
+        &self,
+        mut ingest: RunFuture<'_>,
+        handle: RunHandler<'_>,
+        mut stop: RunFuture<'_>,
+    ) -> Result<()> {
         let mut pending = FuturesUnordered::new();
         let mut tick = interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut measure = interval(Duration::from_secs(10));
-        tokio::pin!(ingest, stop);
         let health = QUEUE.with_label_values(&["worker_up"]);
         let health_guard = HealthGuard(health);
         health_guard.0.set(1);
@@ -307,6 +330,17 @@ impl Job {
         S: FnOnce(String) -> F,
         F: Future<Output = Result<String, DeliveryError>>,
     {
+        let mut prepare = std::pin::pin!(prepare);
+        let send_fn: SendFn<'_> = Box::new(|text| Box::pin(send(text)));
+        self.effect_inner(kind, prepare.as_mut(), send_fn).await
+    }
+
+    async fn effect_inner(
+        &self,
+        kind: &str,
+        prepare: PrepareFuture<'_>,
+        send: SendFn<'_>,
+    ) -> Result<Receipt> {
         let previous = {
             let conn = self.queue.conn.lock().await;
             let mut rows = conn
@@ -445,6 +479,11 @@ impl Queue {
 impl Job {
     /// Persist the complete generated response before splitting it into actions.
     pub async fn prepare(&self, generate: impl Future<Output = Result<String>>) -> Result<String> {
+        let mut generate = std::pin::pin!(generate);
+        self.prepare_inner(generate.as_mut()).await
+    }
+
+    async fn prepare_inner(&self, generate: PrepareFuture<'_>) -> Result<String> {
         {
             let conn = self.queue.conn.lock().await;
             let mut rows = conn

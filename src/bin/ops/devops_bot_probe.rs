@@ -158,12 +158,18 @@ async fn main() -> Result<()> {
         });
     }
 
-    if args.json {
-        let json = serde_json::to_string_pretty(&results)
+    format_results(&results, args.json)?;
+
+    client.shutdown().await
+}
+
+fn format_results(results: &[CommandResult], as_json: bool) -> Result<()> {
+    if as_json {
+        let json = serde_json::to_string_pretty(results)
             .map_err(|e| Error::SerializationError(e.to_string()))?;
         println!("{json}");
     } else {
-        for result in &results {
+        for result in results {
             if let Some(err) = &result.error {
                 println!("{} -> error: {}", result.command, err);
                 continue;
@@ -184,6 +190,63 @@ async fn main() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
 
-    client.shutdown().await
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_args_parse_and_command_results_formatting() {
+        let args = Args::try_parse_from([
+            "devops_bot_probe",
+            "--bot",
+            "@my_bot",
+            "-c",
+            "/start,/ping",
+            "--timeout-seconds",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(args.bot, "@my_bot");
+        assert_eq!(args.commands, vec!["/start", "/ping"]);
+        assert_eq!(args.timeout_seconds, 10);
+        assert!(args.json);
+
+        let results = vec![
+            CommandResult {
+                command: "/start".to_string(),
+                response: Some("hi".to_string()),
+                duration_ms: 15,
+                timed_out: false,
+                error: None,
+            },
+            CommandResult {
+                command: "/slow".to_string(),
+                response: None,
+                duration_ms: 1000,
+                timed_out: true,
+                error: None,
+            },
+            CommandResult {
+                command: "/fail".to_string(),
+                response: None,
+                duration_ms: 5,
+                timed_out: false,
+                error: Some("send failed".to_string()),
+            },
+            CommandResult {
+                command: "/empty".to_string(),
+                response: None,
+                duration_ms: 2,
+                timed_out: false,
+                error: None,
+            },
+        ];
+
+        format_results(&results, true).unwrap();
+        format_results(&results, false).unwrap();
+    }
 }

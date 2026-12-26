@@ -871,4 +871,54 @@ mod tests {
         assert!(err.is::<crate::queue::Permanent>());
         send.assert_calls(1);
     }
+
+    #[tokio::test]
+    async fn test_truncated_bodies_with_base_url_from_env_and_restore() {
+        {
+            let _lock = ENV_LOCK.lock().unwrap();
+            let _outer = EnvGuard::set("OPENAI_BASE_URL", "https://first.openai.test/v1");
+            {
+                let _inner = EnvGuard::set("OPENAI_BASE_URL", "https://second.openai.test/v1");
+                assert_eq!(
+                    env::var("OPENAI_BASE_URL").as_deref(),
+                    Ok("https://second.openai.test/v1")
+                );
+            }
+            assert_eq!(
+                env::var("OPENAI_BASE_URL").as_deref(),
+                Ok("https://first.openai.test/v1")
+            );
+        }
+
+        if crate::test_support::isolated(&[("OPENAI_API_KEY", Some("env-key-1"))]) {
+            let from_env_client = OpenAIClient::from_env().unwrap();
+            assert_eq!(from_env_client.api_key, "env-key-1");
+        }
+
+        let tmp = tempdir().expect("tempdir");
+        let audio = tmp.path().join("voice.ogg");
+        std::fs::write(&audio, b"OggS").expect("write audio");
+        let out_mp3 = tmp.path().join("reply.mp3");
+        let url = crate::test_support::spawn_truncated_http_server().await;
+        let client = OpenAIClient::new("test_key").unwrap().with_base_url(url);
+
+        assert!(client
+            .chat_completion(vec![], "gpt-4o-mini", 0.0, 10)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read response"));
+        assert!(client
+            .transcribe_audio(&audio, "ru")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read response"));
+        assert!(client
+            .text_to_speech("hi", &out_mp3, "alloy")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to read audio"));
+    }
 }

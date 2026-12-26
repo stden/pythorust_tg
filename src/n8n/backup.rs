@@ -1074,4 +1074,48 @@ mod tests {
 
         assert!(!tmp.path().join("restore_temp").exists());
     }
+
+    #[tokio::test]
+    async fn test_logging_paths_and_env_guard_restore_original() {
+        let _logs = crate::test_support::LogCapture::start();
+        if crate::test_support::isolated(&[("N8N_TEST_BACKUP_GUARD", Some("before"))]) {
+            {
+                let _guard = EnvGuard::set("N8N_TEST_BACKUP_GUARD", "after");
+                assert_eq!(
+                    std::env::var("N8N_TEST_BACKUP_GUARD").as_deref(),
+                    Ok("after")
+                );
+            }
+            assert_eq!(
+                std::env::var("N8N_TEST_BACKUP_GUARD").as_deref(),
+                Ok("before")
+            );
+        }
+
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/credentials");
+            then.status(200)
+                .json_body(json!({ "data": [{ "id": "c1", "name": "Cred", "type": "http" }] }));
+        });
+        let tmp = tempdir().expect("tempdir");
+        let manager = backup_for(&server, tmp.path());
+        assert_eq!(manager.get_credentials().await.unwrap().len(), 1);
+
+        let expired = write_aged_file(tmp.path(), "n8n_backup_old.tar.gz", 1, 40);
+        let newest = write_aged_file(tmp.path(), "n8n_backup_newest.tar.gz", 1, 1);
+        let excess = write_aged_file(tmp.path(), "n8n_backup_middle.tar.gz", 1, 5);
+        let policy = N8NBackup::new(BackupConfig {
+            n8n_url: server.base_url(),
+            api_key: None,
+            backup_dir: tmp.path().to_path_buf(),
+            retention_days: 30,
+            max_backups: 1,
+        })
+        .unwrap();
+        policy.cleanup_old_backups().await.unwrap();
+        assert!(!expired.exists());
+        assert!(!excess.exists());
+        assert!(newest.exists());
+    }
 }

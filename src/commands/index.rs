@@ -926,4 +926,75 @@ mod tests {
         assert_eq!(result.vector_db_indexed, 0);
         assert!(checked(vec![result]).is_err());
     }
+
+    struct ErrChangesStore;
+    impl VectorIndex for ErrChangesStore {
+        async fn changes(&self, _batch: &[AnalyzedMessage]) -> Result<Vec<AnalyzedMessage>> {
+            anyhow::bail!("changes boom")
+        }
+        async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize> {
+            Ok(batch.len())
+        }
+    }
+
+    struct ShortAckStore;
+    impl VectorIndex for ShortAckStore {
+        async fn changes(&self, batch: &[AnalyzedMessage]) -> Result<Vec<AnalyzedMessage>> {
+            Ok(batch.to_vec())
+        }
+        async fn write(&self, batch: &[AnalyzedMessage]) -> Result<usize> {
+            Ok(batch.len().saturating_sub(1))
+        }
+    }
+
+    struct ErrGraphStore;
+    impl GraphIndex for ErrGraphStore {
+        async fn write(&self, _batch: &[AnalyzedMessage]) -> Result<usize> {
+            anyhow::bail!("graph boom")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_index_error_branches_and_short_ack() {
+        let mut cached = analyzed(1, "Ann", "cached");
+        cached.embedding = Some(vec![0.5]);
+        let uncached = analyzed(2, "Bob", "needs embed");
+
+        // changes() failure
+        let mut r1 = IndexResult::new("s1", std::slice::from_ref(&cached));
+        index_vectors(
+            std::slice::from_ref(&cached),
+            &ErrChangesStore,
+            None,
+            &mut r1,
+        )
+        .await;
+        assert_eq!(r1.failures[0].stage, "qdrant");
+        assert!(r1.failures[0].message.contains("changes boom"));
+
+        // Some(Err(e)) embedding service error
+        let emb_err: Result<EmbeddingService> = Err(anyhow::anyhow!("no key"));
+        let mut r2 = IndexResult::new("s2", std::slice::from_ref(&uncached));
+        index_vectors(
+            std::slice::from_ref(&uncached),
+            &ShortAckStore,
+            Some(&emb_err),
+            &mut r2,
+        )
+        .await;
+        assert_eq!(r2.failures[0].stage, "embedding");
+        assert!(r2.failures[0].message.contains("no key"));
+
+        // incomplete batch acknowledgement
+        let mut r3 = IndexResult::new("s3", std::slice::from_ref(&cached));
+        index_vectors(std::slice::from_ref(&cached), &ShortAckStore, None, &mut r3).await;
+        assert_eq!(r3.failures[0].stage, "qdrant");
+        assert!(r3.failures[0].message.contains("incomplete batch"));
+
+        // graph write failure
+        let mut r4 = IndexResult::new("s4", std::slice::from_ref(&cached));
+        index_graph(std::slice::from_ref(&cached), &ErrGraphStore, &mut r4).await;
+        assert_eq!(r4.failures[0].stage, "neo4j");
+        assert!(r4.failures[0].message.contains("graph boom"));
+    }
 }

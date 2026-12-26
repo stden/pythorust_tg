@@ -324,7 +324,9 @@ use telegram_reader::text_limits::ellipsize as truncate;
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::*;
+    use httpmock::prelude::*;
+    use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
     #[test]
     fn test_truncate_keeps_cyrillic_boundaries() {
@@ -332,5 +334,168 @@ mod tests {
         let out = truncate(&s, 10);
         assert_eq!(out, format!("a{}...", "я".repeat(6)));
         assert_eq!(out.chars().count(), 10);
+    }
+
+    #[test]
+    fn test_cli_parse_subcommands_and_format_age() {
+        assert!(Cli::try_parse_from(["k8s-dash", "pods", "-a"]).is_ok());
+        assert!(Cli::try_parse_from(["k8s-dash", "logs", "api-1", "-c", "app"]).is_ok());
+        assert!(Cli::try_parse_from(["k8s-dash", "namespaces"]).is_ok());
+        assert!(Cli::try_parse_from(["k8s-dash", "nodes"]).is_ok());
+        assert!(Cli::try_parse_from(["k8s-dash", "describe", "api-1", "-n", "prod"]).is_ok());
+        assert!(Cli::try_parse_from(["k8s-dash", "all", "-n", "prod"]).is_ok());
+
+        let now = Timestamp::now();
+        assert!(format_age(now - SignedDuration::from_secs(20)).ends_with('s'));
+        assert!(format_age(now - SignedDuration::from_secs(180)).ends_with('m'));
+        assert!(format_age(now - SignedDuration::from_secs(7_200)).ends_with('h'));
+        assert!(format_age(now - SignedDuration::from_secs(172_800)).ends_with('d'));
+    }
+
+    #[tokio::test]
+    async fn test_k8s_dash_api_calls_against_mock_server() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = MockServer::start();
+        let pod_json = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "api-1",
+                "namespace": "default",
+                "labels": {"app": "api"},
+                "creationTimestamp": "2026-01-01T00:00:00Z"
+            },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.0.0.5",
+                "nominatedNodeName": "node-1",
+                "containerStatuses": [{
+                    "name": "app",
+                    "image": "nginx:1.27",
+                    "imageID": "img-1",
+                    "ready": true,
+                    "restartCount": 2,
+                    "state": {}
+                }]
+            }
+        });
+        let pod_list = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "metadata": {},
+            "items": [pod_json]
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/pods");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(pod_list.to_string());
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/namespaces/prod/pods");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(pod_list.to_string());
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/namespaces/default/pods/api-1/log");
+            then.status(200)
+                .header("content-type", "text/plain")
+                .body("hello from pod\n");
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/namespaces/default/pods/api-1");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(pod_json.to_string());
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/namespaces");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "NamespaceList",
+                        "metadata": {},
+                        "items": [{
+                            "apiVersion": "v1",
+                            "kind": "Namespace",
+                            "metadata": {
+                                "name": "default",
+                                "creationTimestamp": "2026-01-01T00:00:00Z"
+                            },
+                            "status": {"phase": "Active"}
+                        }]
+                    })
+                    .to_string(),
+                );
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/nodes");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "NodeList",
+                        "metadata": {},
+                        "items": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Node",
+                                "metadata": {
+                                    "name": "node-1",
+                                    "creationTimestamp": "2026-01-01T00:00:00Z"
+                                },
+                                "status": {
+                                    "conditions": [{
+                                        "type": "Ready",
+                                        "status": "True"
+                                    }],
+                                    "nodeInfo": {
+                                        "architecture": "amd64",
+                                        "bootID": "b",
+                                        "containerRuntimeVersion": "containerd://1",
+                                        "kernelVersion": "6.0",
+                                        "kubeProxyVersion": "v1.31.0",
+                                        "kubeletVersion": "v1.31.0",
+                                        "machineID": "m",
+                                        "operatingSystem": "linux",
+                                        "osImage": "Ubuntu",
+                                        "systemUUID": "u"
+                                    }
+                                }
+                            },
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Node",
+                                "metadata": {"name": "node-2"},
+                                "status": {
+                                    "conditions": [{
+                                        "type": "Ready",
+                                        "status": "False"
+                                    }]
+                                }
+                            }
+                        ]
+                    })
+                    .to_string(),
+                );
+        });
+
+        let config = Config::new(server.base_url().parse().unwrap());
+        let client = Client::try_from(config).unwrap();
+
+        list_pods(&client, None).await.unwrap();
+        list_pods(&client, Some("prod")).await.unwrap();
+        get_logs(&client, "default", "api-1", Some("app"), 50)
+            .await
+            .unwrap();
+        list_namespaces(&client).await.unwrap();
+        list_nodes(&client).await.unwrap();
+        describe_pod(&client, "default", "api-1").await.unwrap();
     }
 }

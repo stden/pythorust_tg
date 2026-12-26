@@ -703,4 +703,32 @@ pub(super) mod tests {
         assert_eq!(monitor.consecutive_failures, 0);
         any_alert.assert_calls(0);
     }
+
+    #[tokio::test]
+    async fn test_restart_exception_and_tick_logging_with_captured_logs() {
+        let _logs = crate::test_support::LogCapture::start();
+        let n8n = MockServer::start_async().await;
+        healthz_mock(&n8n, 503);
+        let telegram = MockServer::start_async().await;
+        let restarting = alert_mock(&telegram, "Restarting N8N after 3 failed checks");
+        let exception = alert_mock(&telegram, "Exception during restart");
+        let mut monitor = alerting_to(monitor_for(&n8n, None), &telegram);
+        monitor.consecutive_failures = 2;
+        monitor.config.max_retries = 3;
+
+        if let MonitorOperations::Temporary(ref dir) = monitor.operations {
+            let service_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"n8n");
+            std::fs::write(dir.path().join(format!("{service_id}.pending")), b"pending")
+                .expect("write pending marker");
+        }
+
+        monitor.tick().await;
+        assert_eq!(monitor.consecutive_failures, 3);
+        assert!(monitor.last_restart.is_none());
+        restarting.assert_calls(1);
+        exception.assert_calls(1);
+
+        monitor.last_restart = Some(Utc::now());
+        assert!(!monitor.restart().await);
+    }
 }

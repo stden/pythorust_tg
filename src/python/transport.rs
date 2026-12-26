@@ -196,5 +196,67 @@ mod tests {
                 entity
             );
         }
+
+        let bad_kind = ChatTarget {
+            kind: "unknown".into(),
+            id: None,
+            username: None,
+            name: "Bad".into(),
+            title: None,
+        };
+        assert!(bad_kind.entity().is_err());
+        let empty_at = ChatTarget {
+            kind: "username".into(),
+            id: None,
+            username: Some("@@@".into()),
+            name: "Bad".into(),
+            title: None,
+        };
+        assert!(empty_at.entity().is_err());
+    }
+
+    #[test]
+    fn test_message_conversion_handles_emoji_custom_emoji_and_empty_reactions() {
+        let client = offline_telegram_client();
+        let mut raw = tl_message(20);
+        raw.id = 74;
+        raw.reactions = Some(
+            tl::types::MessageReactions {
+                min: false,
+                can_see_list: false,
+                reactions_as_tags: false,
+                results: vec![
+                    tl::types::ReactionCount {
+                        chosen_order: None,
+                        reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                            emoticon: "🔥".into(),
+                        }),
+                        count: 2,
+                    }
+                    .into(),
+                    tl::types::ReactionCount {
+                        chosen_order: None,
+                        reaction: tl::enums::Reaction::CustomEmoji(
+                            tl::types::ReactionCustomEmoji { document_id: 555 },
+                        ),
+                        count: 3,
+                    }
+                    .into(),
+                    tl::types::ReactionCount {
+                        chosen_order: None,
+                        reaction: tl::enums::Reaction::Empty,
+                        count: 1,
+                    }
+                    .into(),
+                ],
+                recent_reactions: None,
+                top_reactors: None,
+            }
+            .into(),
+        );
+        let msg = Message::from(&message_from_raw(&client, raw));
+        assert_eq!(msg.reactions.get("🔥"), Some(&2));
+        assert_eq!(msg.reactions.get("CustomEmoji(555)"), Some(&3));
+        assert_eq!(msg.reactions.len(), 2);
     }
 }

@@ -460,12 +460,23 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap();
         let config = Config::defaults();
         let original = std::env::var("GITHUB_ACTIONS").ok();
+        std::env::set_var("GITHUB_ACTIONS", "preset");
+        let saved = std::env::var("GITHUB_ACTIONS").ok();
 
         std::env::set_var("GITHUB_ACTIONS", "true");
         assert_eq!(config.get_limit(), CI_LIMIT);
 
         std::env::set_var("GITHUB_ACTIONS", "false");
         assert_eq!(config.get_limit(), DEFAULT_LIMIT);
+
+        match saved {
+            Some(value) => std::env::set_var("GITHUB_ACTIONS", value),
+            None => std::env::remove_var("GITHUB_ACTIONS"),
+        }
+        assert_eq!(
+            std::env::var("GITHUB_ACTIONS").ok().as_deref(),
+            Some("preset")
+        );
 
         match original {
             Some(value) => std::env::set_var("GITHUB_ACTIONS", value),

@@ -985,4 +985,120 @@ mod tests {
 
         assert_eq!(bot_name(), "EnvCommunityBot");
     }
+
+    #[test]
+    fn pure_game_lifecycle_and_helpers_cover_all_branches() {
+        let mut state = AppState {
+            db: MySqlLogger {
+                pool: Pool::new(mysql_async::OptsBuilder::default().ip_or_hostname("127.0.0.1")),
+                bot_name: "test".into(),
+            },
+            games: HashMap::new(),
+            round_duration: Duration::from_secs(10),
+            vote_duration: Duration::from_secs(10),
+            allowed_users: HashSet::new(),
+        };
+        let chat = ChatId(42);
+
+        // Before game starts
+        assert!(join_game(&mut state, chat, 2, "Bob").contains("/vibe_game"));
+        assert!(stop_game(&mut state, chat, 1).contains("не запущена"));
+        assert!(show_scores(&state, chat).contains("/vibe_game"));
+        assert!(start_round(&mut state, chat, 1, "p".into(), "r1".into()).contains("/vibe_game"));
+        assert!(submit_vibe(&mut state, chat, 2, "Bob", "hi").contains("/vibe_game"));
+
+        // Start game & join
+        assert!(start_game(&mut state, chat, 1, "Alice").contains("Alice"));
+        assert!(join_game(&mut state, chat, 2, "Bob").contains("Bob"));
+        assert!(show_scores(&state, chat).contains("0:0"));
+        assert!(submit_vibe(&mut state, chat, 2, "Bob", "hi").contains("нет активного"));
+
+        // Non-host cannot stop or start round
+        assert!(stop_game(&mut state, chat, 2).contains("Только хост"));
+        assert!(start_round(&mut state, chat, 2, "p".into(), "r1".into()).contains("Только хост"));
+
+        // Start round & submit vibes
+        assert!(
+            start_round(&mut state, chat, 1, "Cyberpunk".into(), "r1".into())
+                .contains("Новый раунд")
+        );
+        assert!(submit_vibe(&mut state, chat, 1, "Alice", "neon rain").contains("записан"));
+        assert!(submit_vibe(&mut state, chat, 2, "Bob", "chrome").contains("записан"));
+        assert!(submit_vibe(&mut state, chat, 3, "Cara", "laser").contains("записан"));
+
+        // Arm round (collecting) and advance Collecting -> Voting
+        arm_round(&mut state, chat).unwrap();
+        let (vote_text, markup) = advance_round(state.games.get_mut(&chat.0).unwrap()).unwrap();
+        assert!(vote_text.contains("Cyberpunk"));
+        assert!(markup.is_some());
+        assert!(submit_vibe(&mut state, chat, 4, "Dan", "late").contains("закрыт"));
+
+        // Finalize with no votes
+        {
+            let g = state.games.get_mut(&chat.0).unwrap();
+            let empty_round = VibeRound {
+                round_id: "empty".into(),
+                prompt: "p".into(),
+                submissions: HashMap::new(),
+                voter_choice: HashMap::new(),
+                deadline: None,
+                status: RoundStatus::Voting,
+            };
+            assert!(finalize_round(&mut g.scores, &g.players, &empty_round).contains("не получены"));
+            g.round.as_mut().unwrap().voter_choice.insert(1, 2);
+            g.round.as_mut().unwrap().voter_choice.insert(3, 2);
+            g.round.as_mut().unwrap().voter_choice.insert(2, 999);
+        }
+        arm_round(&mut state, chat).unwrap();
+        let (summary, end_markup) = advance_round(state.games.get_mut(&chat.0).unwrap()).unwrap();
+        assert!(summary.contains("Bob"));
+        assert!(end_markup.is_none());
+        assert!(show_scores(&state, chat).contains("Bob — 1"));
+        assert!(advance_round(state.games.get_mut(&chat.0).unwrap()).is_none());
+        assert!(stop_game(&mut state, chat, 1).contains("остановлена"));
+
+        // Helper functions
+        assert_eq!(preview_text("short", 10), "short");
+        assert_eq!(preview_text("abcdef", 3), "abc…");
+        assert!(is_command("/vibe", "vibe"));
+        assert!(is_command("/vibe hi", "vibe"));
+        assert!(is_command("/vibe@mybot", "vibe"));
+        assert!(!is_command("/vibe_other", "vibe"));
+        assert_eq!(extract_submission("/vibe cool"), Some("cool"));
+        assert_eq!(extract_submission("/vibe   "), None);
+        assert_eq!(extract_submission("nope"), None);
+        assert!(!random_prompt().is_empty());
+
+        let u_first = User {
+            id: UserId(10),
+            is_bot: false,
+            first_name: "Alice".into(),
+            last_name: None,
+            username: Some("alice_u".into()),
+            language_code: None,
+            is_premium: false,
+            added_to_attachment_menu: false,
+        };
+        let u_user = User {
+            first_name: String::new(),
+            ..u_first.clone()
+        };
+        let u_id = User {
+            first_name: String::new(),
+            username: None,
+            ..u_first.clone()
+        };
+        assert_eq!(display_name(Some(&u_first)), "Alice");
+        assert_eq!(display_name(Some(&u_user)), "alice_u");
+        assert_eq!(display_name(Some(&u_id)), "10");
+        assert_eq!(display_name(None), "Игрок");
+
+        let _num = EnvGuard::set("TEST_GAME_NUM", "42");
+        assert_eq!(env_or_default("TEST_GAME_NUM", 5), 42);
+        let _bad = EnvGuard::set("TEST_GAME_NUM", "not-a-num");
+        assert_eq!(env_or_default("TEST_GAME_NUM", 5), 5);
+        let _users = EnvGuard::set("COMMUNITY_GAME_ALLOWED_USERS", "1, bad, 2, ");
+        let parsed = parse_allowed_users();
+        assert!(parsed.contains(&1) && parsed.contains(&2) && parsed.len() == 2);
+    }
 }

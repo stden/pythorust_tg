@@ -542,6 +542,28 @@ pub(crate) fn unreachable_url() -> String {
     format!("http://127.0.0.1:{}", port)
 }
 
+/// Starts a local HTTP server that sends headers advertising 64 bytes and
+/// closes immediately so body/bytes reads fail consistently offline.
+pub(crate) async fn spawn_truncated_http_server() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind truncated server");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nabc")
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
 static OPENAI_KEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Removes `OPENAI_API_KEY` while alive (serialized across tests) and restores it on drop.
@@ -616,4 +638,39 @@ pub(crate) fn isolated_output(vars: &[(&str, Option<&str>)]) -> Option<std::proc
         String::from_utf8_lossy(&output.stderr)
     );
     Some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn env_guards_and_log_capture_restore_state() {
+        let key = "TELEGRAM_TEST_SUPPORT_GUARD_KEY";
+        if isolated(&[
+            (key, Some("before")),
+            ("OPENAI_API_KEY", Some("initial-openai-key")),
+        ]) {
+            {
+                let _inner = EnvVarGuard::set(key, Some("during"));
+                assert_eq!(env::var(key).as_deref(), Ok("during"));
+            }
+            assert_eq!(env::var(key).as_deref(), Ok("before"));
+
+            let guard = WithoutOpenAiKey::new();
+            assert!(env::var("OPENAI_API_KEY").is_err());
+            drop(guard);
+            assert_eq!(
+                env::var("OPENAI_API_KEY").as_deref(),
+                Ok("initial-openai-key")
+            );
+        }
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut shared = SharedBuffer(buf.clone());
+        shared.write_all(b"hi").unwrap();
+        shared.flush().unwrap();
+        assert_eq!(&*buf.lock().unwrap(), b"hi");
+    }
 }

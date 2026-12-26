@@ -265,7 +265,9 @@ mod tests {
         Ok(())
     }
 
-    use crate::test_support::{message_at, offline_telegram_client, tl_channel, tl_chat, tl_user};
+    use crate::test_support::{
+        message_at, offline_telegram_client, tl_channel, tl_chat, tl_community, tl_user,
+    };
     use grammers_client::peer::User;
     use grammers_tl_types as tl;
 
@@ -299,10 +301,12 @@ mod tests {
         let channel = chat(tl_channel(1, "News"));
         let group = chat(tl_chat(2, "Family"));
         let untitled = chat(tl::types::ChatEmpty { id: 3 });
+        let community = chat(tl_community(4, "Club"));
 
         assert_eq!(sender_display_name(Some(&channel)), "News");
         assert_eq!(sender_display_name(Some(&group)), "Family");
         assert_eq!(sender_display_name(Some(&untitled)), "Group");
+        assert_eq!(sender_display_name(Some(&community)), "Club");
         assert_eq!(sender_display_name(None), "Неизвестный отправитель");
     }
 

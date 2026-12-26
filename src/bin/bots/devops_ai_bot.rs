@@ -980,4 +980,111 @@ services:
         assert!(!marker.exists());
         Ok(())
     }
+
+    fn base_svc(kind: &str) -> ServiceConfig {
+        ServiceConfig {
+            name: "svc".into(),
+            kind: kind.into(),
+            url: None,
+            expected_status: 200,
+            timeout: 2.0,
+            restart_command: None,
+            log_command: None,
+            status_command: None,
+            tcp_host: None,
+            tcp_port: None,
+            service_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_service_checks_http_tcp_command_and_unknown() -> Result<()> {
+        let client = reqwest::Client::new();
+
+        // Unknown kind
+        let unk = check_service(&client, &base_svc("bogus")).await;
+        assert!(!unk.ok && unk.detail.contains("Unknown"));
+
+        // HTTP: missing URL, 200 ok, status mismatch, connection error
+        let no_url = check_service(&client, &base_svc("http")).await;
+        assert!(!no_url.ok && no_url.detail.contains("URL not set"));
+
+        let server = httpmock::MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.path("/ok");
+            then.status(200);
+        });
+        server.mock(|when, then| {
+            when.path("/fail");
+            then.status(503);
+        });
+        let mut http_svc = base_svc("http");
+        http_svc.url = Some(format!("{}/ok", server.base_url()));
+        assert!(check_service(&client, &http_svc).await.ok);
+        http_svc.url = Some(format!("{}/fail", server.base_url()));
+        let http_bad = check_service(&client, &http_svc).await;
+        assert!(!http_bad.ok && http_bad.detail == "HTTP 503");
+        http_svc.url = Some("http://127.0.0.1:9/down".into());
+        assert!(!check_service(&client, &http_svc).await.ok);
+
+        // TCP: missing port, live listener ok, closed port err
+        let no_port = check_service(&client, &base_svc("tcp")).await;
+        assert!(!no_port.ok && no_port.detail.contains("TCP port"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let mut tcp_svc = base_svc("tcp");
+        tcp_svc.tcp_host = Some("127.0.0.1".into());
+        tcp_svc.tcp_port = Some(port);
+        assert!(check_service(&client, &tcp_svc).await.ok);
+        drop(listener);
+        assert!(!check_service(&client, &tcp_svc).await.ok);
+
+        // Command: missing status_command, active ok, inactive fail, missing binary err
+        let no_cmd = check_service(&client, &base_svc("command")).await;
+        assert!(!no_cmd.ok && no_cmd.detail.contains("not configured"));
+
+        let mut cmd_svc = base_svc("command");
+        cmd_svc.status_command = Some(CommandSpec::Exec {
+            program: "/bin/echo".into(),
+            args: vec!["active".into()],
+        });
+        assert!(check_service(&client, &cmd_svc).await.ok);
+        cmd_svc.status_command = Some(CommandSpec::Exec {
+            program: "/bin/echo".into(),
+            args: vec!["failed".into()],
+        });
+        assert!(!check_service(&client, &cmd_svc).await.ok);
+        cmd_svc.status_command = Some(CommandSpec::Exec {
+            program: "/nonexistent/binary/check".into(),
+            args: vec![],
+        });
+        assert!(!check_service(&client, &cmd_svc).await.ok);
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_config_and_expand_env_vars_edges() -> Result<()> {
+        assert_eq!(expand_env_vars("plain"), "plain");
+        assert_eq!(expand_env_vars("prefix ${UNCLOSED"), "prefix ${UNCLOSED");
+        std::env::set_var("DEVOPS_TEST_EXPAND_VAR", "val42");
+        let expanded = expand_env_vars("a=${DEVOPS_TEST_EXPAND_VAR}&b=${DEVOPS_TEST_MISSING_XYZ}");
+        std::env::remove_var("DEVOPS_TEST_EXPAND_VAR");
+        assert!(expanded.starts_with("a=val42&b="));
+
+        // Invalid allowed_users type
+        assert!(parse_config("bot:\n  allowed_users: 123\n").is_err());
+        // Invalid monitor interval
+        assert!(parse_config("monitor:\n  interval_seconds: 0\n").is_err());
+        // Invalid service name with colon
+        assert!(parse_config("services:\n  'bad:name': {}\n").is_err());
+        // Systemd default status_command
+        let cfg = parse_config("services:\n  app:\n    kind: systemd\n    service_name: my-app\n")?;
+        let app = &cfg.services["app"];
+        assert!(matches!(
+            &app.status_command,
+            Some(CommandSpec::Exec { program, args })
+                if program == "/usr/bin/systemctl" && args == &["is-active", "--", "my-app"]
+        ));
+        Ok(())
+    }
 }

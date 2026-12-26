@@ -187,4 +187,16 @@ mod tests {
             matches!(result, Err(Error::InvalidArgument(ref msg)) if msg.contains("OPENAI_API_KEY"))
         );
     }
+
+    #[tokio::test]
+    async fn test_generate_response_transient_server_error_returns_openai_error() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(503).body("upstream busy");
+        });
+
+        let result = generate_response(&mock_openai_client(&server), "m", "hi").await;
+        assert!(matches!(result, Err(Error::OpenAiError(_))));
+    }
 }

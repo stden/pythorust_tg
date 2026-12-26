@@ -409,4 +409,17 @@ mod tests {
         assert_eq!(edge.from, cloned.from);
         assert_eq!(edge.weight, cloned.weight);
     }
+
+    #[test]
+    fn self_loop_relation_is_counted_once() {
+        let mut graph = KnowledgeGraph::new();
+        graph.add_relations(&[Relation {
+            from: "alice".to_string(),
+            to: "alice".to_string(),
+            relation_type: "self".to_string(),
+            weight: 1.5,
+        }]);
+        let neighbors = graph.related_entities("alice", 5);
+        assert_eq!(neighbors, vec![("alice".to_string(), 1.5)]);
+    }
 }
