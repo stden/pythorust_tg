@@ -10,6 +10,10 @@ Rust-first toolkit for Telegram automation. High-speed chat exports, AI auto-res
 - RAG and data: LightRAG indexer over Telegram history/MySQL, chat indexing and search helpers.
 - Bots: Rust bots with MySQL logging and A/B prompts — Sales, Credit Expert, AI Project Consultant, Task Assistant, DevOps AI, Community Game.
 
+### Related reading
+
+[What gets replies in Telegram: 25,768 messages analysed (in Russian)](https://money.hara.center/communication-rules/)
+
 ## ⚡ Why Rust
 - grammers-based MTProto client: faster and leaner than Python clients.
 - Type-safe async pipeline with clear error handling.
