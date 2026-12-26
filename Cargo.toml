@@ -22,7 +22,7 @@ kubernetes = ["dep:kube", "dep:k8s-openapi"]
 python = ["dep:pyo3"]
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.4", features = ["signal", "fs"] }
+nix = { version = "0.32.0", features = ["signal", "fs"] }
 
 [dependencies]
 telegram-core = { path = "crates/telegram-core" }
