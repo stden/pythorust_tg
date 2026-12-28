@@ -3828,9 +3828,9 @@ dependencies = [
 
 [[package]]
 name = "qdrant-client"
-version = "1.20.0"
+version = "1.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc635159d58f2516c6fdb225046bc0cd4034c35bb90aed583ac6a5613054bca3"
+checksum = "e13e84079fced6adc4ebe9097db2b85d08b4e7d30171c3642f5b7247617fd2b8"
 dependencies = [
  "anyhow",
  "derive_builder",
