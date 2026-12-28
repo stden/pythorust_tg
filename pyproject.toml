@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "telethon>=1.46.0",
     "openai>=3.74.0",
-    "mcp>=2.3.0",
+    "mcp>=2.4.1",
     "requests>=2.34.2",
     "python-dotenv>=1.2.4",
     "kurigram>=2.2.28",
