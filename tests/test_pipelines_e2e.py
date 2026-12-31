@@ -129,9 +129,7 @@ def _start_local_api_server():
                                     "summary": "Planned integration tests.",
                                 }
                             ],
-                            "key_participants": [
-                                {"name": "Alice Tester", "message_count": 2, "engagement_score": 9.5}
-                            ],
+                            "key_participants": [{"name": "Alice Tester", "message_count": 2, "engagement_score": 9.5}],
                             "summary": "Team aligned on automated integration tests.",
                             "insights": ["Strong focus on verification."],
                             "recommendations": ["Keep E2E offline."],
