@@ -229,6 +229,10 @@ impl YandexTTSClient {
             .await
             .map_err(|e| Error::ProviderError(format!("Failed to write file: {}", e)))?;
 
+        file.flush()
+            .await
+            .map_err(|e| Error::ProviderError(format!("Failed to write file: {}", e)))?;
+
         Ok(())
     }
 
@@ -320,6 +324,10 @@ impl YandexTTSClient {
             .map_err(|e| Error::ProviderError(format!("Failed to create file: {}", e)))?;
 
         file.write_all(&bytes)
+            .await
+            .map_err(|e| Error::ProviderError(format!("Failed to write file: {}", e)))?;
+
+        file.flush()
             .await
             .map_err(|e| Error::ProviderError(format!("Failed to write file: {}", e)))?;
 
